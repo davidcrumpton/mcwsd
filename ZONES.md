@@ -112,9 +112,11 @@ zoneadm -z wsd-golden boot
 zlogin -C wsd-golden
 ```
 
-Complete `sysding` on the console, then install the baseline inside the zone:
+Complete setup on the console, then install the baseline inside the zone:
 
 Ensure `/etc/nsswitch.conf` has `files dns` for `hosts:` and `networks:`. If the zone has no Internet access, configure a proxy as described in §5.7.
+
+Ensure `/etc/resolv.conf` is present and contains at least one DNS server, if not provided through network configuration.
 
 ```sh
 zlogin wsd-golden pkg refresh --full
@@ -127,7 +129,7 @@ project dependencies; a missing tool only wastes the user's time later.
 
 ```sh
 # example
-zlogin wsd-golden pkg install golang system/gcc system/make
+zlogin wsd-golden pkg install golang nodejs developer/gcc-15 gnu-make
 ``` 
 
 Before using the zone as a template, clean per-instance state:
