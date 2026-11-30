@@ -219,3 +219,61 @@ it as a convenience for a single trusted tenant, not a boundary:
 - **`useradd: user … exists`** on re-provision — a leftover from a crashed
   provision. `mcwsd daemon --cleanup-orphans` (or manual `userdel -r` +
   `groupdel`) clears it.
+
+## 8. Examples
+
+An example rc script called `mcwsd`.
+
+```sh
+#!/bin/sh
+#
+# $NetBSD$
+
+# PROVIDE: mcwsd
+# REQUIRE: DAEMON LOGIN
+# KEYWORD: shutdown
+
+$_rc_subr_loaded . /etc/rc.subr
+
+name=mcwsd
+rcvar=$name
+command=/usr/pkg/bin/mcwsd
+command_args="daemon --workspace-auth-mode=strict --plugin plugins/netbsd-account.js --bind-address 0.0.0.0"
+command_user=_wsd
+required_files="/etc/mcwsd.token"
+
+load_rc_config $name
+
+export PATH=$PATH:/usr/pkg/bin
+: ${mcwsd_chdir:=/home/_wsd}
+: ${mcwsd_token_file:=/etc/mcwsd.token}
+
+start_precmd="mcwsd_prestart"
+
+mcwsd_prestart()
+{
+    if [ -z "$MCWSD_TOKEN" ] && [ -r "$mcwsd_token_file" ]; then
+        MCWSD_TOKEN=$(cat "$mcwsd_token_file")
+    fi
+    if [ -z "$MCWSD_TOKEN" ]; then
+        warn "MCWSD_TOKEN is not set and $mcwsd_token_file is unreadable"
+        return 1
+    fi
+    export MCWSD_TOKEN
+    cd "$mcwsd_chdir" || return 1
+}
+
+run_rc_command "$1"
+```
+
+
+rc.conf settings
+
+```text
+mcwsd_token_file="/etc/mcwsd.token"
+mcwsd_user="_wsd"
+mcwsd_chdir="/home/_wsd"
+mcwsd_command="/usr/pkg/bin/mcwsd"
+mcwsd_args="daemon --workspace-auth-mode=strict --plugin plugins/netbsd-account.js"
+mcwsd=YES
+```
