@@ -346,3 +346,11 @@ Consequently `commit_and_pr` clones over SSH, writes and commits, pushes the bra
 **Impact:** Medium — the commit/push half works, but no PR can be opened on any GitHub-backed workspace until the token is valid and scoped to the repo.
 
 **Proposed fix:** Replace `GITHUB_TOKEN` in `/etc/wsd/env` with a valid token that has **Contents: read** and **Pull requests: write** on `davidcrumpton/mcwsd-test-commit` (a fine-grained PAT), or a classic PAT with `repo` scope. Because clone and push use SSH (`id_ed25519`), the token is only needed for the PR API, so a minimal fine-grained token scoped to that one repo is enough.
+
+**Chosen fix (implemented — daemon side; the token itself still needs replacing):** the daemon no longer waits until the end of a commit to find out its token is dead.
+
+- `forge.Forge` gained `CheckAccess`, an identity probe of `<api-base>/user` using each provider's own scheme (`PRIVATE-TOKEN` for GitLab, `Authorization: Bearer` for GitHub, `Authorization: token` for Gitea/Forgejo), mapping HTTP 401/403 (and a missing token) onto the sentinel `forge.ErrCredentialRejected`. A 404 is reported as a wrong API base rather than a bad token, and anything else is left as a transient error.
+- At startup the daemon probes it once (10s timeout, non-fatal) and logs `forge_credentials_ok`, `forge_credentials_rejected` ("commit_and_pr will refuse to push until this is fixed; workspaces are unaffected") or `forge_unreachable_at_startup`. Startup never fails on it: workspaces do not need the forge, and it may simply be unreachable at boot.
+- `commit_and_pr` now checks the credential **before** it touches the remote. This matters because the failure used to be unrecoverable: the branch was pushed, the PR call failed, and the retry then refused with `branch "agent/..." already exists on remote — refusing to overwrite`. A rejected credential is now `refusing to push branch "..."` with the HTTP status and body, so nothing is left half-done; a transient failure (unreachable forge, 5xx) still only warns and pushes, as before.
+
+**Still open:** the token in `/etc/wsd/env` on the `freebsd` daemon. Once replaced, `forge_credentials_ok` at startup is the signal that PR creation will work, and the `commit` tier should pass.

@@ -35,6 +35,12 @@ var _ forge.Forge = (*Forge)(nil)
 // Name identifies this forge.
 func (f *Forge) Name() string { return "gitlab" }
 
+// CheckAccess asks GitLab who the token belongs to. GitLab reads the token
+// from PRIVATE-TOKEN, the same header the merge-request calls use.
+func (f *Forge) CheckAccess(ctx context.Context) error {
+	return forge.CheckAccess(ctx, f.APIBase, f.Token, "PRIVATE-TOKEN", "")
+}
+
 // OpenMergeRequest opens a GitLab merge request via the REST API, retrying
 // briefly if the source branch isn't visible yet due to eventual
 // consistency right after a push.

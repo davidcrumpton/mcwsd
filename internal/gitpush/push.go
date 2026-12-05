@@ -271,6 +271,36 @@ func PushAndOpenMR(ctx context.Context, cfg Config, req Request) (*Result, error
 		return nil, fmt.Errorf("invalid branch name %q", req.Branch)
 	}
 
+	// The forge is a daemon-level, startup-time choice (cfg.ForgeType); it is
+	// deliberately NOT taken from the request, so an agent cannot redirect a
+	// commit to a different forge than the operator configured. When
+	// cfg.ForgeType is unset we fall back to inferring it from the repo URL for
+	// backward compatibility. It is resolved here, before anything is pushed,
+	// because the credential is checked below.
+	selectedForgeType := detectForgeType(req.RepoURL, cfg.ForgeType)
+	if err := cfg.ValidateForge(selectedForgeType); err != nil {
+		return nil, fmt.Errorf("cannot open a merge request for %s using forge %q: %w", req.RepoURL, selectedForgeType, err)
+	}
+	forgeInstance, err := newForge(cfg, selectedForgeType)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build forge client: %w", err)
+	}
+
+	// A token the forge rejects is permanent until an operator fixes it, and
+	// discovering it after the push is the worst possible moment: the branch is
+	// on the remote, no merge request exists, and the retry cannot reuse the
+	// branch ("already exists — refusing to overwrite"). Ask first, and refuse
+	// to push a branch that cannot be turned into a merge request. A transient
+	// failure (unreachable forge, 5xx) is not a reason to withhold the push, so
+	// it only warns.
+	if err := forgeInstance.CheckAccess(ctx); err != nil {
+		if errors.Is(err, forge.ErrCredentialRejected) {
+			return nil, fmt.Errorf("refusing to push branch %q: %w", req.Branch, err)
+		}
+		internal.Log.Warn("forge_access_check_failed",
+			"forge_type", selectedForgeType, "repo_url", RedactRepoURL(req.RepoURL), "error", err)
+	}
+
 	scratchDir, err := os.MkdirTemp("", "wsd-push-*")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scratch dir: %w", err)
@@ -323,19 +353,8 @@ func PushAndOpenMR(ctx context.Context, cfg Config, req Request) (*Result, error
 	}
 
 	// Opening the merge request is the one hosting-provider-specific step —
-	// everything above is generic git plumbing. The forge is a daemon-level,
-	// startup-time choice (cfg.ForgeType); it is deliberately NOT taken from
-	// the request, so an agent cannot redirect a commit to a different forge
-	// than the operator configured. When cfg.ForgeType is unset we fall back
-	// to inferring it from the repo URL for backward compatibility.
-	selectedForgeType := detectForgeType(req.RepoURL, cfg.ForgeType)
-	if err := cfg.ValidateForge(selectedForgeType); err != nil {
-		return nil, fmt.Errorf("cannot open a merge request for %s using forge %q: %w", req.RepoURL, selectedForgeType, err)
-	}
-	forgeInstance, err := newForge(cfg, selectedForgeType)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build forge client: %w", err)
-	}
+	// everything above is generic git plumbing. The forge client (and its
+	// credential) was resolved and checked before the push.
 	projectPath := req.ProjectPath
 	if projectPath == "" {
 		projectPath = req.GitLabProjectPath
@@ -877,6 +896,21 @@ func detectForgeType(repoURL, cfgForgeType string) string {
 	default:
 		return "gitlab"
 	}
+}
+
+// CheckForgeAccess probes the configured forge's API with the daemon's
+// credential. It answers "will opening a merge request work at all?" at
+// startup, where an operator can still see the warning, instead of after a
+// branch has already been pushed.
+//
+// Callers must not treat a plain error as fatal: an unreachable forge at boot
+// says nothing about the credential.
+func CheckForgeAccess(ctx context.Context, cfg Config) error {
+	f, err := newForge(cfg, detectForgeType("", cfg.ForgeType))
+	if err != nil {
+		return err
+	}
+	return f.CheckAccess(ctx)
 }
 
 func newForge(cfg Config, forgeType string) (forge.Forge, error) {

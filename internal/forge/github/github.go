@@ -41,6 +41,12 @@ var prCreateRetryDelay = 2 * time.Second
 
 func (f *Forge) Name() string { return "github" }
 
+// CheckAccess asks GitHub who the token belongs to. GitHub accepts the token
+// as a bearer credential; the same header the pull-request calls use.
+func (f *Forge) CheckAccess(ctx context.Context) error {
+	return forge.CheckAccess(ctx, f.APIBase, f.Token, "Authorization", "Bearer ")
+}
+
 func (f *Forge) OpenMergeRequest(ctx context.Context, req forge.OpenMRRequest) (*forge.OpenMRResult, error) {
 	projectPath := req.ProjectPath
 	if projectPath == "" {
@@ -55,10 +61,10 @@ func (f *Forge) OpenMergeRequest(ctx context.Context, req forge.OpenMRRequest) (
 
 	base := req.BaseBranch
 	if base == "" {
-		// A workspace provisioned without an explicit ref was cloned from the
-		// repo's default branch, so that is the branch a PR must target.
-		// Assuming "main" rejects PRs for repos whose default is "master"
-		// (and vice versa) with a confusing "not all refs are readable".
+		// The request did not name a base branch, so resolve the repository's
+		// actual default branch instead of assuming "main": a wrong guess
+		// rejects PRs for repos whose default is "master" (and vice versa) with
+		// a confusing "not all refs are readable".
 		if db, err := f.defaultBranch(ctx, projectPath); err == nil && db != "" {
 			base = db
 		} else {

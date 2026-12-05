@@ -7,8 +7,11 @@ package forge
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -73,4 +76,66 @@ type Forge interface {
 	Name() string
 
 	OpenMergeRequest(ctx context.Context, req OpenMRRequest) (*OpenMRResult, error)
+
+	// CheckAccess asks the forge who the daemon's credential belongs to. It
+	// answers "will opening a merge request work at all?" without touching a
+	// repository, so a rejected token is discovered before a branch is pushed
+	// rather than after (see gitpush.PushAndOpenMR).
+	CheckAccess(ctx context.Context) error
+}
+
+// ErrCredentialRejected reports that the forge refused the daemon's credential
+// (or that none is configured). It is deliberately distinct from a transport
+// error: a rejected token is permanent until an operator fixes it, while an
+// unreachable forge is usually transient, and only the former is a reason to
+// refuse work the daemon would otherwise do.
+var ErrCredentialRejected = errors.New("forge credential rejected")
+
+// CheckAccess performs the identity request every supported forge exposes at
+// <apiBase>/user, with the provider's own auth header (GitLab uses
+// PRIVATE-TOKEN, GitHub and Gitea/Forgejo an Authorization scheme), and maps
+// the answer onto ErrCredentialRejected.
+func CheckAccess(ctx context.Context, apiBase, token, headerName, scheme string) error {
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("%w: no API token is configured for %s", ErrCredentialRejected, apiBase)
+	}
+	endpoint := strings.TrimRight(apiBase, "/") + "/user"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("build credential check for %s: %w", endpoint, err)
+	}
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set(headerName, scheme+token)
+	resp, err := HTTPClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("check credentials at %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	body, _ := ReadResponseBody(resp.Body)
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%w: %s returned HTTP %d: %s", ErrCredentialRejected, endpoint, resp.StatusCode, responseSnippet(body))
+	case http.StatusNotFound:
+		// /user is on every supported forge, so a 404 is a wrong API base
+		// rather than a bad token — a different operator mistake, and not one
+		// that makes the credential itself unusable.
+		return fmt.Errorf("%s returned HTTP 404: check the forge API base URL", endpoint)
+	default:
+		return fmt.Errorf("%s returned HTTP %d: %s", endpoint, resp.StatusCode, responseSnippet(body))
+	}
+}
+
+// responseSnippet trims a forge error body to something a log line can carry.
+func responseSnippet(body []byte) string {
+	s := strings.TrimSpace(string(body))
+	if s == "" {
+		return "(empty response)"
+	}
+	const max = 300
+	if len(s) > max {
+		return s[:max] + "..."
+	}
+	return s
 }

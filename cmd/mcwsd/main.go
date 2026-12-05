@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"github.com/davidcrumpton/mcwsd/internal/api"
 	appbackend "github.com/davidcrumpton/mcwsd/internal/backend"
 	"github.com/davidcrumpton/mcwsd/internal/capacity"
+	forgeapi "github.com/davidcrumpton/mcwsd/internal/forge"
 	"github.com/davidcrumpton/mcwsd/internal/gitpush"
 	"github.com/davidcrumpton/mcwsd/internal/jobs"
 	"github.com/davidcrumpton/mcwsd/internal/runtime"
@@ -632,6 +634,25 @@ func runDaemon(
 			"forge_type", forge,
 			"api_base", apiBase,
 			"project_path", projectPath)
+
+		// Best-effort credential probe. Without it, a rejected token is only
+		// discovered at commit_and_pr time — after a branch has been pushed and
+		// with no merge request to show for it. Startup is not failed on the
+		// result: workspaces still work without the forge, and the forge may
+		// simply be unreachable this early.
+		probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
+		probeErr := gitpush.CheckForgeAccess(probeCtx, gitCfg)
+		cancelProbe()
+		switch {
+		case probeErr == nil:
+			internal.Log.Info("forge_credentials_ok", "forge_type", forge)
+		case errors.Is(probeErr, forgeapi.ErrCredentialRejected):
+			internal.Log.Warn("forge_credentials_rejected", "forge_type", forge, "error", probeErr,
+				"detail", "commit_and_pr will refuse to push until this is fixed; workspaces are unaffected")
+		default:
+			internal.Log.Info("forge_unreachable_at_startup", "forge_type", forge, "error", probeErr,
+				"detail", "credential not verified; commit_and_pr will retry the check before pushing")
+		}
 	}
 
 	// Assemble capacity gating config. Parsing/validation happens here so a

@@ -2,10 +2,15 @@ package gitpush
 
 import (
 	"encoding/base64"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/davidcrumpton/mcwsd/internal/forge"
 )
 
 // ---------------------------------------------------------------------------
@@ -950,5 +955,59 @@ func TestCloneArgsTerminateOptionParsing(t *testing.T) {
 	}
 	if seen == 0 {
 		t.Fatal("no clone argv found; this test has stopped covering anything")
+	}
+}
+
+// TestPushAndOpenMR_RejectedCredentialDoesNotPush is the half-done-commit trap:
+// the branch used to be pushed and only then would the merge request fail, and
+// the retry cannot reuse the branch ("already exists — refusing to overwrite").
+// A credential the forge rejects must stop the operation before it touches the
+// remote at all.
+func TestPushAndOpenMR_RejectedCredentialDoesNotPush(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"message":"Bad credentials"}`))
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		AuthMode:      AuthModeToken,
+		ForgeType:     "github",
+		GitHubToken:   "ghp_invalid",
+		GitHubAPIBase: srv.URL,
+	}
+	_, err := PushAndOpenMR(t.Context(), cfg, Request{
+		Branch:  "agent/ws-123/fix",
+		RepoURL: "https://github.com/owner/repo.git",
+		Bundle:  []byte("fake bundle"),
+	})
+	if err == nil {
+		t.Fatal("expected PushAndOpenMR to refuse a rejected credential")
+	}
+	if !errors.Is(err, forge.ErrCredentialRejected) {
+		t.Fatalf("error does not carry forge.ErrCredentialRejected: %v", err)
+	}
+	if !strings.Contains(err.Error(), "refusing to push") {
+		t.Fatalf("error does not say the push was refused: %v", err)
+	}
+}
+
+// TestCheckForgeAccessReportsRejection covers the startup probe: the daemon logs
+// this instead of discovering it three steps into a commit.
+func TestCheckForgeAccessReportsRejection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		AuthMode:      AuthModeToken,
+		ForgeType:     "github",
+		GitHubToken:   "ghp_invalid",
+		GitHubAPIBase: srv.URL,
+	}
+	err := CheckForgeAccess(t.Context(), cfg)
+	if !errors.Is(err, forge.ErrCredentialRejected) {
+		t.Fatalf("CheckForgeAccess = %v, want ErrCredentialRejected", err)
 	}
 }

@@ -28,6 +28,21 @@ var _ forge.Forge = (*Forge)(nil)
 
 func (f *Forge) Name() string { return "forgejo" }
 
+// CheckAccess asks Forgejo who the token belongs to, using the "token" scheme
+// the merge-request calls use.
+func (f *Forge) CheckAccess(ctx context.Context) error {
+	return forge.CheckAccess(ctx, apiRoot(f.APIBase), f.Token, "Authorization", "token ")
+}
+
+// apiRoot returns the base that Forgejo/Gitea API paths hang off, accepting an
+// APIBase that already includes /api/v1 (some configs point straight at it).
+func apiRoot(apiBase string) string {
+	if strings.Contains(apiBase, "/api/v1") {
+		return strings.TrimRight(apiBase, "/")
+	}
+	return strings.TrimRight(apiBase, "/") + "/api/v1"
+}
+
 func (f *Forge) OpenMergeRequest(ctx context.Context, req forge.OpenMRRequest) (*forge.OpenMRResult, error) {
 	base := req.BaseBranch
 	if base == "" {
@@ -55,15 +70,7 @@ func (f *Forge) OpenMergeRequest(ctx context.Context, req forge.OpenMRRequest) (
 	if err != nil {
 		return nil, err
 	}
-	// Forgejo/Gitea expose the API under /api/v1. Accept an APIBase that
-	// already includes it (some configs point straight at .../api/v1) and
-	// add it otherwise.
-	var endpoint string
-	if strings.Contains(f.APIBase, "/api/v1") {
-		endpoint = fmt.Sprintf("%s/repos/%s/pulls", strings.TrimRight(f.APIBase, "/"), strings.TrimPrefix(projectPath, "/"))
-	} else {
-		endpoint = fmt.Sprintf("%s/api/v1/repos/%s/pulls", strings.TrimRight(f.APIBase, "/"), strings.TrimPrefix(projectPath, "/"))
-	}
+	endpoint := fmt.Sprintf("%s/repos/%s/pulls", apiRoot(f.APIBase), strings.TrimPrefix(projectPath, "/"))
 	var resp *http.Response
 	var bodyBytes []byte
 	for i := 0; i < 5; i++ {

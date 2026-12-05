@@ -80,3 +80,24 @@ func TestOpenMergeRequest_Success(t *testing.T) {
 		t.Fatalf("base = %q", gotBase)
 	}
 }
+
+// TestCheckAccessUsesAPIRoot: Forgejo serves its API under /api/v1, and an
+// operator may configure the base with or without it. Both spellings must probe
+// /api/v1/user — probing /user would 404 on a working instance.
+func TestCheckAccessUsesAPIRoot(t *testing.T) {
+	for _, base := range []string{"", "/api/v1"} {
+		var path string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path = r.URL.Path
+			w.WriteHeader(http.StatusOK)
+		}))
+		if err := New(srv.URL+base, "tok", "").CheckAccess(t.Context()); err != nil {
+			srv.Close()
+			t.Fatalf("base %q: CheckAccess: %v", base, err)
+		}
+		srv.Close()
+		if path != "/api/v1/user" {
+			t.Fatalf("base %q: path = %q, want /api/v1/user", base, path)
+		}
+	}
+}

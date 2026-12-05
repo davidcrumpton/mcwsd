@@ -307,3 +307,26 @@ func TestOpenMergeRequest_Success(t *testing.T) {
 		t.Fatalf("base = %q", gotBase)
 	}
 }
+
+// TestCheckAccessUsesUserAndBearer: the probe has to hit an endpoint every
+// GitHub instance has and use the same credential scheme the pull-request calls
+// use, or a working token would be reported as rejected (or vice versa).
+func TestCheckAccessUsesUserAndBearer(t *testing.T) {
+	var path, auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, auth = r.URL.Path, r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"login":"wsd"}`))
+	}))
+	defer srv.Close()
+
+	if err := New(srv.URL, "ghp_example", "").CheckAccess(t.Context()); err != nil {
+		t.Fatalf("CheckAccess: %v", err)
+	}
+	if path != "/user" {
+		t.Fatalf("path = %q, want /user", path)
+	}
+	if auth != "Bearer ghp_example" {
+		t.Fatalf("Authorization = %q", auth)
+	}
+}
