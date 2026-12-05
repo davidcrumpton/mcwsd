@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"hash/fnv"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/davidcrumpton/mcwsd/internal"
-	"github.com/davidcrumpton/mcwsd/internal/cache"
 	"github.com/davidcrumpton/mcwsd/internal/capacity"
 	"github.com/davidcrumpton/mcwsd/internal/gitpush"
 	"github.com/davidcrumpton/mcwsd/internal/jobs"
@@ -48,7 +48,6 @@ func (l *backendLogger) Warn(msg string, keysAndValues ...interface{}) {
 // follows this same shape, swapping only the concrete provisioner.
 type Backend struct {
 	provisioner       runtime.Provisioner
-	cacheManager      *cache.Manager
 	secretBroker      *secrets.Broker
 	workspaces        map[string]*workspaceState
 	workspaceBasePath string
@@ -98,6 +97,11 @@ type Backend struct {
 	// store and the GetProcessStatus API with in-runtime shell jobs.
 	provisionJobs map[string]*provisionJob
 	provMu        sync.Mutex
+	// inflightSync counts blocking Provision calls that are running right
+	// now. Backgrounded provisions are counted by provisionJobs; a blocking
+	// one has no job record, so without this counter it is invisible to the
+	// --max-jobs-total and --capacity-max-workspaces gates. Guarded by provMu.
+	inflightSync int
 	// provisionWaitSeconds is the daemon-wide default for how long Provision
 	// blocks before promoting the whole pipeline to a background job
 	// (--provision-wait-seconds). 0 means never promote.
@@ -121,6 +125,10 @@ type Backend struct {
 	// workspace via EnvironmentProfile.Notes. It is the same for every
 	// runtime, so it is not provisioner-specific. Empty means no hints.
 	provisioningHints string
+	// editLocks serialises concurrent SafeEdits of the same path. See
+	// lockEditPath: the table is striped rather than keyed by path so it
+	// cannot grow for the life of the daemon.
+	editLocks [editLockStripes]sync.Mutex
 }
 
 type workspaceState struct {
@@ -130,7 +138,7 @@ type workspaceState struct {
 	// workspace go through handle.Transport rather than any Docker-specific
 	// state kept here.
 	handle  *runtime.RuntimeHandle
-	secrets map[string]string // granted secrets for this workspace
+	secrets map[string]int // granted secrets for this workspace, by grant count
 	// secretsMu guards secrets. Concurrent secret-bearing Exec calls must not
 	// write the map at the same time; a concurrent map write is a fatal
 	// runtime error.
@@ -189,21 +197,27 @@ func (s *workspaceState) releaseNetwork(ctx context.Context, transport runtime.E
 
 // recordSecret remembers that a secret is currently granted to this workspace,
 // so Destroy can revoke it if the workspace goes away while the exec is still
-// running. Guarded because concurrent Execs can grant at the same time.
+// running. Guarded because concurrent Execs can grant at the same time, and
+// counted because they can grant the same ref: the record must survive until
+// the last holder releases it, or Destroy's cleanup would miss a live grant.
 func (s *workspaceState) recordSecret(ref string) {
 	s.secretsMu.Lock()
 	defer s.secretsMu.Unlock()
 	if s.secrets == nil {
-		s.secrets = make(map[string]string)
+		s.secrets = make(map[string]int)
 	}
-	s.secrets[ref] = "granted"
+	s.secrets[ref]++
 }
 
-// forgetSecret drops the record for a secret this workspace has revoked.
+// forgetSecret drops one grant of a secret this workspace has revoked.
 func (s *workspaceState) forgetSecret(ref string) {
 	s.secretsMu.Lock()
 	defer s.secretsMu.Unlock()
-	delete(s.secrets, ref)
+	if s.secrets[ref] <= 1 {
+		delete(s.secrets, ref)
+		return
+	}
+	s.secrets[ref]--
 }
 
 // secretRefs returns a snapshot of the secrets currently recorded for the
@@ -224,12 +238,7 @@ func (s *workspaceState) secretRefs() []string {
 // that decides how the daemon authenticates to the remote. commitEmail and
 // commitName are the git identity recorded on those commits; empty values
 // fall back to the built-in defaults.
-func NewBackend(provisioner runtime.Provisioner, cacheDir string, maxCacheSizeGB int, gitCfg gitpush.Config, sessionID string, stateFilePath string, workspaceBasePath string, commitEmail string, commitName string) (*Backend, error) {
-	cacheMgr, err := cache.NewManager(cacheDir, maxCacheSizeGB)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cache manager: %w", err)
-	}
-
+func NewBackend(provisioner runtime.Provisioner, gitCfg gitpush.Config, sessionID string, stateFilePath string, workspaceBasePath string, commitEmail string, commitName string) (*Backend, error) {
 	secretBroker := secrets.NewBroker("")
 
 	stateStore, err := state.NewStore(stateFilePath)
@@ -246,7 +255,6 @@ func NewBackend(provisioner runtime.Provisioner, cacheDir string, maxCacheSizeGB
 
 	return &Backend{
 		provisioner:       provisioner,
-		cacheManager:      cacheMgr,
 		secretBroker:      secretBroker,
 		workspaces:        make(map[string]*workspaceState),
 		workspaceBasePath: workspaceBasePath,
@@ -437,6 +445,12 @@ func (b *Backend) touch(workspaceID string) {
 	}
 }
 
+// pruneDestroyTimeout bounds one workspace removal during a prune. It is a
+// backstop against a wedged runtime call, not a service-level deadline: the
+// destroy is detached from the prune loop's context so a shutdown cannot abort
+// it half-way.
+const pruneDestroyTimeout = 2 * time.Minute
+
 // Prune destroys and untracks every workspace that hasn't been accessed
 // within ttl. It's the daemon's garbage collector for workspaces the agent
 // forgot to destroy: containers are force-removed (via DestroyLeftover, so
@@ -452,6 +466,14 @@ func (b *Backend) Prune(ctx context.Context, ttl time.Duration) (removed, failed
 	cutoff := time.Now().Add(-ttl)
 	entries := b.stateStore.Stale(cutoff)
 	for _, snapshot := range entries {
+		// The prune loop's context is cancelled when the daemon shuts down.
+		// Stop starting new destructions at that point — but do not abandon
+		// one already under way (below), which would leave a container
+		// half-removed with its state entry already dropped.
+		if ctx.Err() != nil {
+			logger.Info("prune_stopped", "reason", "context cancelled")
+			return removed, failed
+		}
 		// The staleness snapshot can be arbitrarily old by the time we get
 		// here. Re-read the entry and re-check immediately before destroying;
 		// an agent that touched the workspace in between must win.
@@ -478,7 +500,16 @@ func (b *Backend) Prune(ctx context.Context, ttl time.Duration) (removed, failed
 			b.finalizeJobsForWorkspace(ctx, wsState)
 		}
 
-		if err := b.DestroyLeftover(ctx, e.WorkspaceID); err != nil {
+		// Destroy on a detached context with its own deadline. The caller's
+		// context is the prune loop's, which shutdown cancels immediately
+		// before httpServer.Shutdown: a destroy that inherited it would abort
+		// mid-removal, leaving the runtime alive with its state entry gone —
+		// exactly the leftover the prune exists to prevent. The rollback path
+		// in provision.go detaches for the same reason.
+		destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pruneDestroyTimeout)
+		err := b.DestroyLeftover(destroyCtx, e.WorkspaceID)
+		cancel()
+		if err != nil {
 			logger.Warn("prune_failed", "workspace_id", e.WorkspaceID, "container_name", e.ContainerName, "error", err)
 			failed++
 			continue
@@ -544,7 +575,7 @@ func (b *Backend) RecoverWorkspaces(ctx context.Context) {
 		wsState := &workspaceState{
 			workspace: ws,
 			handle:    handle,
-			secrets:   make(map[string]string),
+			secrets:   make(map[string]int),
 		}
 
 		b.mu.Lock()
@@ -1052,6 +1083,18 @@ func (b *Backend) Destroy(ctx context.Context, ws *internal.Workspace) error {
 // entirely in Go memory via the runtime's ExecTransport — no sed, no shell,
 // no escaping hazards.
 //
+// The edit is deliberately narrow: the pattern must occur exactly once. An
+// ambiguous pattern is an error rather than a ReplaceAll, because "edit this
+// line" and "change every occurrence in the file" are different operations
+// and silently doing the second when the caller asked for the first is how a
+// targeted fix turns into a whole-file rewrite.
+//
+// Concurrent SafeEdits of the same path are serialised, so the read-modify-
+// write cannot lose an update to a sibling call. A concurrent agent Exec
+// inside the runtime is still outside that guarantee — the runtime has no
+// file lock the daemon can take — so an agent editing the same file at the
+// same moment remains last-writer-wins.
+//
 // Returns an error if the pattern is not found in the file (so the caller
 // always knows whether the edit actually took effect).
 func (b *Backend) SafeEdit(ctx context.Context, ws *internal.Workspace, filePath, pattern, replacement string) error {
@@ -1069,6 +1112,9 @@ func (b *Backend) SafeEdit(ctx context.Context, ws *internal.Workspace, filePath
 		return err
 	}
 
+	unlock := b.lockEditPath(ws.ID + "\x00" + resolved)
+	defer unlock()
+
 	// 1. Pull the file out of the runtime.
 	original, err := wsState.handle.Transport.ReadFile(ctx, resolved)
 	if err != nil {
@@ -1078,10 +1124,13 @@ func (b *Backend) SafeEdit(ctx context.Context, ws *internal.Workspace, filePath
 	// 2. Perform the replacement in Go — handles any bytes including newlines,
 	//    forward slashes, quotes, or special regex characters without escaping.
 	originalStr := string(original)
-	if !strings.Contains(originalStr, pattern) {
+	switch count := strings.Count(originalStr, pattern); {
+	case count == 0:
 		return fmt.Errorf("SafeEdit: pattern not found in %s", resolved)
+	case count > 1:
+		return fmt.Errorf("SafeEdit: pattern occurs %d times in %s; make it unique (no change made)", count, resolved)
 	}
-	modified := strings.ReplaceAll(originalStr, pattern, replacement)
+	modified := strings.Replace(originalStr, pattern, replacement, 1)
 
 	// 3. Write the modified content back, preserving the existing file mode
 	//    (mode 0 means "do not chmod"). SafeEdit must not turn an executable
@@ -1091,6 +1140,22 @@ func (b *Backend) SafeEdit(ctx context.Context, ws *internal.Workspace, filePath
 	}
 
 	return nil
+}
+
+// editLockStripes is the number of mutexes guarding concurrent SafeEdits.
+// Striping keeps the lock table a fixed size — a map keyed by path would grow
+// for the life of the daemon — at the cost of an occasional false sharing
+// between two unrelated files, which only matters if both are edited at once.
+const editLockStripes = 64
+
+// lockEditPath serialises read-modify-write edits of one path and returns the
+// release function.
+func (b *Backend) lockEditPath(key string) func() {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	m := &b.editLocks[h.Sum32()%editLockStripes]
+	m.Lock()
+	return m.Unlock
 }
 
 // Helper functions
@@ -1412,7 +1477,11 @@ func (b *Backend) WriteFile(ctx context.Context, ws *internal.Workspace, path st
 		return fmt.Errorf("WriteFile: %w", err)
 	}
 
-	if err := wsState.handle.Transport.WriteFile(ctx, resolved, []byte(content), 0644); err != nil {
+	// Mode 0 means "keep what is there": an overwrite of a 0755 script must
+	// stay executable, and a new file gets the runtime's umask default. The
+	// transport writes through a temp file and renames, so the mode is carried
+	// across the replacement rather than being re-applied afterwards.
+	if err := wsState.handle.Transport.WriteFile(ctx, resolved, []byte(content), 0); err != nil {
 		return fmt.Errorf("WriteFile: %w", err)
 	}
 	return nil

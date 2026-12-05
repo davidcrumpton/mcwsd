@@ -315,13 +315,27 @@ These control basic daemon behavior and resource management.
 
 - Type: string
 - Default: `$HOME/wsd/cache`
-- Directory used for dependency cache storage.
+- **Reserved.** Dependency caching is not implemented: the value is accepted so
+  existing service units keep working, and it is never used. The daemon logs
+  `cache_flags_ignored` when it is set explicitly.
 
 ### `--max-cache-gb`
 
 - Type: int
 - Default: `20`
-- Maximum cache size in gigabytes.
+- **Reserved.** Same as `--cache-dir`: accepted, never used.
+
+### `--trusted-proxy`
+
+- Type: string (repeatable)
+- Default: none — no peer is trusted
+- A peer address (`127.0.0.1`) or CIDR block (`10.0.0.0/8`) whose
+  `X-Forwarded-User`, `X-Remote-User` and `X-Authenticated-User` headers are
+  believed. Those headers are recorded as `authenticated_caller` in
+  `audit.jsonl`, and any client can set them, so they are ignored unless the
+  request arrives from a configured proxy. With no `--trusted-proxy` the caller
+  is recorded as `bearer_token` or `anonymous`.
+- A malformed entry stops the daemon at startup rather than being skipped.
 
 ### `--state-file`
 

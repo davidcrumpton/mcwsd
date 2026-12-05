@@ -126,8 +126,9 @@ make snapshot     # cross-build matrix into dist/ via goreleaser
 | ------ | --------- | ------------- |
 | `--port` | `8080` | HTTP port to listen on |
 | `--workspace-auth-mode` | none (required) | `scoped` or `strict`; controls per-workspace token enforcement |
-| `--cache-dir` | `~/wsd/cache` | Dependency cache directory |
-| `--max-cache-gb` | `20` | Maximum cache size in GB |
+| `--cache-dir` | `~/wsd/cache` | Reserved — dependency caching is not implemented; accepted and unused |
+| `--max-cache-gb` | `20` | Reserved — dependency caching is not implemented; accepted and unused |
+| `--trusted-proxy` | none | Peer address or CIDR whose `X-Forwarded-User`/`X-Remote-User`/`X-Authenticated-User` headers are believed for the audit trail (repeatable). Default: trust nobody, so the headers are ignored |
 | `--state-file` | `<plugin>.state.json` under the wsd dir | Workspace tracking file path |
 | `--workspace-ttl` | `24h` | Workspace TTL before auto-destruction |
 | `--prune-interval` | `1h` | How often to prune stale workspaces while running |

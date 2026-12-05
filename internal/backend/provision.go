@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,8 +37,10 @@ type provisionJob struct {
 	workspace   *internal.Workspace
 	errMsg      string
 	// log is the combined progress log in the same JSON-lines shape shell
-	// jobs use, so the same client parser reads it.
-	log         string
+	// jobs use, so the same client parser reads it. It is a byte slice rather
+	// than a string because it is appended to once per progress line: string
+	// concatenation re-copied the whole retained window every time.
+	log         []byte
 	maxLogBytes int64
 	finalized   bool
 }
@@ -68,14 +71,32 @@ func (j *provisionJob) appendLogLocked(line string) {
 	if err != nil {
 		return
 	}
-	j.log += string(rec) + "\n"
-	if j.maxLogBytes > 0 && int64(len(j.log)) > j.maxLogBytes {
-		cut := len(j.log) - int(j.maxLogBytes)
-		if i := strings.IndexByte(j.log[cut:], '\n'); i >= 0 {
-			cut += i + 1
-		}
-		j.log = j.log[cut:]
+	j.log = append(j.log, rec...)
+	j.log = append(j.log, '\n')
+	j.compactLogLocked()
+}
+
+// logCompactSlack is how far past maxLogBytes the buffer may grow before it is
+// compacted. Compacting on every append once the cap is reached would copy the
+// retained window per progress line — the same O(n^2) cost in a new costume.
+// Growing to 2x and then trimming in place amortises the copy to O(1) per
+// append, and the buffer still has a hard ceiling.
+const logCompactSlack = 2
+
+// compactLogLocked trims the log to the retained window once it has grown past
+// the slack allowance. Caller must hold j.mu.
+func (j *provisionJob) compactLogLocked() {
+	if j.maxLogBytes <= 0 || int64(len(j.log)) <= logCompactSlack*j.maxLogBytes {
+		return
 	}
+	cut := len(j.log) - int(j.maxLogBytes)
+	if i := bytes.IndexByte(j.log[cut:], '\n'); i >= 0 {
+		cut += i + 1
+	}
+	// Copy down in place: re-slicing alone would keep the discarded head
+	// referenced and let the backing array grow without bound.
+	n := copy(j.log, j.log[cut:])
+	j.log = j.log[:n]
 }
 
 // finish records the job's terminal state exactly once.
@@ -142,13 +163,58 @@ func (b *Backend) saveProvisionEntry(job *provisionJob) {
 		EndedAt:     job.endedAt,
 		// The in-memory log is bounded by --job-log-max-bytes; the persisted
 		// tail is capped much lower, like every other retained job tail.
-		LogTail: truncateLogTail(job.log),
+		LogTail: truncateLogTail(string(job.log)),
 		Kind:    jobs.KindProvision,
 	}
 	job.mu.Unlock()
 	if err := b.jobStore.Put(e); err != nil {
 		logger.Warn("save_provision_job_failed", "job_id", e.ID, "error", err)
 	}
+}
+
+// reserveSyncProvisionSlot counts a blocking Provision against the daemon-wide
+// job limit and the max-workspaces ceiling, and returns the function that
+// releases the slot.
+//
+// Only the backgrounded path used to check these: startProvisionJob enforces
+// them, but a caller that never asked to be backgrounded never got that far, so
+// N concurrent blocking provisions spawned N runtimes whatever --max-jobs-total
+// said, and overshot --capacity-max-workspaces by the number of concurrent
+// requests. The check and the increment happen under provMu so two concurrent
+// requests cannot both slip past the same slot.
+func (b *Backend) reserveSyncProvisionSlot() (func(), error) {
+	// Read the live workspace count before taking provMu. Workspaces are only
+	// added by a provision that already holds a slot, so live+inflight is
+	// conserved and the check stays exact without nesting b.mu under provMu.
+	b.mu.RLock()
+	live := len(b.workspaces)
+	b.mu.RUnlock()
+
+	b.provMu.Lock()
+	defer b.provMu.Unlock()
+
+	if b.maxWorkspaces > 0 && live+b.inflightSync >= b.maxWorkspaces {
+		logger.Warn("max_workspaces_reached", "live", live, "inflight", b.inflightSync, "limit", b.maxWorkspaces)
+		return nil, fmt.Errorf("provisioning refused: %d live + %d in-flight workspaces >= %d limit",
+			live, b.inflightSync, b.maxWorkspaces)
+	}
+	if b.jobLimits.MaxTotal > 0 {
+		shellActive, _ := b.activeJobCounts()
+		active := shellActive + b.activeProvisionJobsLocked() + b.inflightSync
+		if active >= b.jobLimits.MaxTotal {
+			return nil, fmt.Errorf("daemon already has %d active job(s); limit is %d", active, b.jobLimits.MaxTotal)
+		}
+	}
+
+	b.inflightSync++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.provMu.Lock()
+			b.inflightSync--
+			b.provMu.Unlock()
+		})
+	}, nil
 }
 
 // startProvisionJob generates the workspace ID up front, registers a tracked
@@ -183,9 +249,10 @@ func (b *Backend) startProvisionJob(ctx context.Context, spec internal.Workspace
 	if b.jobLimits.MaxTotal > 0 {
 		shellActive, _ := b.activeJobCounts()
 		provActive := b.activeProvisionJobsLocked()
-		if shellActive+provActive >= b.jobLimits.MaxTotal {
+		active := shellActive + provActive + b.inflightSync
+		if active >= b.jobLimits.MaxTotal {
 			b.provMu.Unlock()
-			return nil, fmt.Errorf("daemon already has %d active job(s); limit is %d", shellActive+provActive, b.jobLimits.MaxTotal)
+			return nil, fmt.Errorf("daemon already has %d active job(s); limit is %d", active, b.jobLimits.MaxTotal)
 		}
 	}
 	if b.provisionJobs == nil {
@@ -305,20 +372,24 @@ func (b *Backend) awaitProvisionJob(ctx context.Context, job *provisionJob, wait
 func (b *Backend) provisionJobStatus(job *provisionJob, cursor string) *internal.ProcessStatusResult {
 	cur := parseProcessCursor(cursor)
 
+	// The tail is copied while the lock is held. j.log is a byte slice that
+	// compactLogLocked rewrites in place, so handing the slice to a reader and
+	// copying it afterwards would read bytes another goroutine is moving.
 	job.mu.Lock()
-	log := job.log
 	status := job.status
 	ws := job.workspace
 	exitCode := job.exitCodeLocked()
 	command := job.command()
+	var tail string
+	if !cur.done && cur.outOffset < int64(len(job.log)) {
+		tail = string(job.log[cur.outOffset:])
+		cur.outOffset = int64(len(job.log))
+	}
 	job.mu.Unlock()
 
 	var output string
 	if !cur.done {
-		if cur.outOffset < int64(len(log)) {
-			output = log[cur.outOffset:]
-			cur.outOffset = int64(len(log))
-		}
+		output = tail
 		if isTerminalProcessStatus(status) {
 			output += exitLogRecord(exitCode)
 			cur = processCursor{done: true}
@@ -374,8 +445,15 @@ func (b *Backend) Provision(ctx context.Context, req internal.ProvisionRequest) 
 		wait = b.provisionWaitSeconds
 	}
 
-	// No backgrounding requested: preserve the original blocking behavior.
+	// No backgrounding requested: preserve the original blocking behavior,
+	// but take a slot first so it counts against the same limits as a
+	// backgrounded provision.
 	if !req.Async && wait <= 0 {
+		release, err := b.reserveSyncProvisionSlot()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		wsID, err := generateWorkspaceID()
 		if err != nil {
 			return nil, err
@@ -433,9 +511,17 @@ func (b *Backend) validateProvision(spec internal.WorkspaceSpec) error {
 		b.mu.RLock()
 		live := len(b.workspaces)
 		b.mu.RUnlock()
-		if live >= b.maxWorkspaces {
-			logger.Warn("max_workspaces_reached", "live", live, "limit", b.maxWorkspaces)
-			return fmt.Errorf("provisioning refused: %d live workspaces >= %d limit", live, b.maxWorkspaces)
+		// Count provisions already in flight: they will each add a workspace,
+		// and without them a burst of concurrent requests all see the same
+		// pre-burst count and all pass. The authoritative check is the slot
+		// reservation, which is atomic with the increment; this one exists to
+		// fail fast before any work is done.
+		b.provMu.Lock()
+		inflight := b.inflightSync
+		b.provMu.Unlock()
+		if live+inflight >= b.maxWorkspaces {
+			logger.Warn("max_workspaces_reached", "live", live, "inflight", inflight, "limit", b.maxWorkspaces)
+			return fmt.Errorf("provisioning refused: %d live + %d in-flight workspaces >= %d limit", live, inflight, b.maxWorkspaces)
 		}
 	}
 
@@ -731,7 +817,7 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	b.workspaces[wsID] = &workspaceState{
 		workspace: ws,
 		handle:    handle,
-		secrets:   make(map[string]string),
+		secrets:   make(map[string]int),
 	}
 	b.mu.Unlock()
 

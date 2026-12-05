@@ -91,7 +91,17 @@ func (t *localTransport) WriteFile(_ context.Context, path string, content []byt
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, content, os.FileMode(mode))
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		return err
+	}
+	// The real ExecTransport carries an existing file's bits across its
+	// temp-file rename, so mode 0 means "preserve"; anything else is applied
+	// explicitly. Modelling that here is what lets a test catch a caller that
+	// asks for 0644 and silently strips a script's exec bit.
+	if mode != 0 {
+		return os.Chmod(path, os.FileMode(mode))
+	}
+	return nil
 }
 
 // newJobTestBackend builds a Backend with one workspace backed by a
@@ -116,7 +126,7 @@ func newJobTestBackend(t *testing.T) (*Backend, *internal.Workspace) {
 	}
 	b := &Backend{
 		workspaces: map[string]*workspaceState{
-			"ws-test": {workspace: ws, handle: handle, secrets: map[string]string{}},
+			"ws-test": {workspace: ws, handle: handle, secrets: map[string]int{}},
 		},
 		processes:    make(map[string]*managedProcess),
 		secretBroker: secrets.NewBroker(""),

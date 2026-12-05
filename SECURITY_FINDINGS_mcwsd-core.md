@@ -1122,3 +1122,265 @@ milliseconds rather than waiting out the grandchild),
 ### Verification
 
 `go build ./...`, `go vet ./...`, `gofmt -l .` and `go test ./...` pass.
+
+## Remediation — L1–L14
+
+Applied after the M1–M7 round. Same rule: a code change, plus a regression
+test that fails on the old code where the old behaviour is observable from a
+test at all. Two findings (L12's positional bug, L8's dead configuration) are
+structural rather than behavioural, and the tests there pin the shape of the
+fix instead — that is called out in place rather than glossed over.
+
+### L1 — the artifact digest is streamed, not read whole
+
+`verifySHA256` now opens the file, `io.Copy`s it through `sha256.New()` and
+compares the hex digest, instead of `os.ReadFile` + `sha256.Sum256`. `download`
+is called with `limit = 0` for artifacts, so a jail or zone template could be
+arbitrarily large and was being read into the daemon heap purely to hash it.
+
+Tests: `TestVerifySHA256StreamsTheFile` (asserts cumulative allocation stays
+under a quarter of the file size while hashing a 32 MiB file — on the old code
+it allocated 33.5 MB, so the test fails loudly rather than marginally),
+`TestVerifySHA256DetectsMismatch`.
+
+### L2 — an overwrite keeps the file's mode and cannot truncate
+
+`ExecTransport.WriteFile` now writes through a sibling temp file and renames it
+into place, carrying the existing file's permission bits across the replacement
+with `cp -p`. Mode `0` therefore means "keep what is there" for both the
+in-place case and the rename case; `Backend.WriteFile` passes `0` instead of a
+hard-coded `0644`, so `PUT /workspaces/{id}/file` no longer turns a `0755`
+script into a `0644` one.
+
+Two deliberate details:
+
+- a symlink is written *through* (`cat > "$target"`) rather than replaced, so a
+  link into a mounted directory does not silently become a regular file;
+- the mode is applied to the temp file before the rename, so the path never
+  exists with the wrong bits.
+
+Tests: `TestWriteFileScriptPreservesMode`, `TestWriteFileScriptExplicitMode`,
+`TestWriteFileScriptLeavesNoTempFile`, `TestWriteFileScriptWritesThroughSymlink`
+(these run the real shell program the transport executes),
+`TestWriteFilePreservesExecutableBit` (the backend path). The backend test also
+needed `localTransport.WriteFile` to model the real transport's mode semantics
+instead of passing the mode straight to `os.WriteFile`, which ignores it for an
+existing file — otherwise the test could not have failed on the old code.
+
+### L3 — a SafeEdit is one targeted edit, and it is serialised
+
+`SafeEdit` counts occurrences before replacing: zero is the existing
+"pattern not found" error, more than one is a new refusal that names the count
+and makes no change, and exactly one is replaced with `strings.Replace(…, 1)`.
+The read-modify-write is also taken under a per-path lock (64 striped mutexes,
+so the lock table is a fixed size and cannot grow for the life of the daemon).
+
+Residual, unchanged and now documented in the method: a concurrent agent `Exec`
+editing the same file inside the runtime is still last-writer-wins. The runtime
+offers no file lock the daemon can take.
+
+Tests: `TestSafeEditRefusesAmbiguousPattern` (also asserts the file was not
+modified), `TestSafeEditReplacesTheSingleMatch`,
+`TestSafeEditSerialisesConcurrentEdits`, `TestSafeEditReportsMissingPattern`.
+
+### L4 — audit identity comes from a trusted proxy or from the token
+
+`requestCaller` became a method on `Server` and consults
+`--trusted-proxy` (repeatable; an address or a CIDR block). The three identity
+headers are only read when the request's peer address is in that set; otherwise
+the caller is recorded as `bearer_token` or `anonymous`. The default is an empty
+set, so out of the box the headers are ignored — fail closed, and the daemon
+says so at startup (`trusted_proxies_none`).
+
+A malformed `--trusted-proxy` entry fails startup rather than being skipped: a
+typo that quietly stopped trusting the proxy would look exactly like the feature
+working. Header values are trimmed, stripped of control characters and capped at
+128 bytes, because they are written to `audit.jsonl` on every request.
+
+Tests: `TestRequestCallerIgnoresHeadersFromUntrustedPeers`,
+`TestRequestCallerHonoursHeadersFromTrustedProxy` (IPv4 range, single host, IPv6
+loopback), `TestRequestCallerSanitisesHeaderValues`,
+`TestWithTrustedProxiesRejectsMalformedSpecs`.
+
+### L5 — the generated loopback token goes to the operator, not the log
+
+`internal.Log.UnsanitizedInfo("generated_token", …)` is gone. The token is
+written once to stderr by `announceGeneratedToken`, with the instruction to set
+`MCWSD_TOKEN` for a stable value. The log file is rotated, retained and often
+shipped off-host, so a bearer token in it outlives the process that owns it;
+stderr is the operator's terminal, or the supervisor's log, which is
+access-controlled as a unit.
+
+This is a mitigation, not an elimination: a supervisor that captures stderr to a
+world-readable file still sees it. The durable answer is `MCWSD_TOKEN`, which
+the banner says.
+
+Tests: `TestGeneratedTokenIsAnnouncedNotLogged` (the banner contains the token;
+`cmd/mcwsd` no longer contains the `generated_token` log event at all).
+
+### L6 — the provision log is a bounded buffer, not a per-line string copy
+
+`provisionJob.log` is a `[]byte` appended to directly, compacted in place only
+when it reaches twice `--job-log-max-bytes`. Compacting on every append at the
+cap would have re-created the same O(n²) copying in a different costume, so the
+slack allowance is what makes the cost amortised O(1) per line while keeping a
+hard ceiling of 2× the cap.
+
+Because the compaction now rewrites the buffer in place, `provisionJobStatus`
+copies the tail it returns *while holding the job lock* — handing the slice to
+the caller and converting it afterwards would read bytes another goroutine is
+moving. That is not hypothetical: `TestProvisionJobStatusDoesNotRaceLogCompaction`
+reports a data race under `-race` against the naive version.
+
+Tests: `TestProvisionLogIsBoundedAndCheap` (5000 lines: bounds the retained
+window *and* asserts cumulative allocation stays under 20 MiB — the old code
+allocated 355 MB), `TestProvisionLogKeepsTheTail` (a compaction must not cut
+mid-record; the tail is parsed as newline-delimited JSON),
+`TestProvisionJobStatusDoesNotRaceLogCompaction`.
+
+### L7 — a blocking provision takes a slot like any other job
+
+`Provision` now reserves a slot before running the blocking path: the daemon-wide
+`--max-jobs-total` check and the `--capacity-max-workspaces` check happen
+together, under `provMu`, and the reservation is released when the call returns.
+Backgrounded provisions are already counted by their job records; a blocking one
+has no record, which is why it was invisible to both gates.
+
+`--capacity-max-workspaces` now counts live *plus* in-flight provisions in both
+the pre-check and the reservation. The live count is read before `provMu` is
+taken and the in-flight count under it: workspaces are only added by a provision
+that already holds a slot, so `live + inflight` is conserved and the check is
+exact without nesting `b.mu` under `provMu`.
+
+Tests: `TestSyncProvisionCountsAgainstJobLimit`,
+`TestSyncProvisionCountsAgainstMaxWorkspaces`, `TestSyncProvisionReleasesItsSlot`.
+
+### L8 — the cache flags are marked reserved and the dead wiring is gone
+
+Dependency caching was never implemented: `runProvision` hard-coded
+`cacheHit = false` and never called `Manager.Get`/`Save`. What remained was a
+created directory, a 10-minute eviction goroutine and two flags that looked
+functional.
+
+The `cache.Manager` is no longer constructed — `NewBackend` lost its `cacheDir`
+and `maxCacheSizeGB` parameters, so the daemon no longer creates the directory or
+starts the eviction loop. The flags stay (removing them would break existing
+service units, several of which are documented in this tree) but their `--help`
+text says "Reserved: dependency caching is not implemented", `README.md` says the
+same, and the daemon logs `cache_flags_ignored` when either is explicitly set.
+`internal/cache` is kept as the implementation waiting to be wired, and its tests
+still pass.
+
+Test: `TestCacheFlagsAreDocumentedAsReserved`. This is a removal, so there is no
+behavioural regression to catch — the test pins that the flags still parse and
+that they cannot quietly stop advertising themselves as reserved.
+
+### L9 — a prune destroy outlives the shutdown that cancelled the prune
+
+The per-workspace destroy now runs on
+`context.WithTimeout(context.WithoutCancel(ctx), 2m)`, matching the provisioning
+rollback. `--prune-interval`'s loop context is cancelled immediately before
+`httpServer.Shutdown`, and a destroy that inherited it aborted mid-removal,
+leaving a live runtime whose state entry was already gone — exactly the leftover
+the prune exists to prevent.
+
+Detaching the destroy does not mean the prune keeps working through a shutdown:
+the loop checks `ctx.Err()` at the top of each iteration and stops starting new
+destructions.
+
+Tests: `TestPruneDestroySurvivesShutdownCancellation` (the stub cancels the prune
+context from inside `DestroyByID` and then honours its own context — old code:
+`removed=0 failed=1`), `TestPruneStopsStartingNewDestroysAfterCancellation` (old
+code destroyed both workspaces after cancellation).
+
+### L10 — both clone call sites terminate option parsing
+
+`PushAndOpenMR` now builds `git clone --no-checkout -- <url> <dir>`, the same
+shape `backend.cloneRepo` uses. `ValidateRepoURL` already rejects a leading dash,
+so this is defence in depth — but defence in depth that only one of two call
+sites has is not depth at all.
+
+Test: `TestCloneArgsTerminateOptionParsing` scans the package's sources for a
+`[]string{"clone", …}` literal without a `--`, and fails if none is found (so the
+test cannot rot into a no-op).
+
+### L11 — grants are reference-counted and expiry timers are generation-guarded
+
+The broker now keeps a `refs` count per `(workspace, ref)` and a `timerGen`
+per entry:
+
+- a second `Grant` of the same ref shares the entry instead of replacing it, so
+  the first caller's deferred `Revoke` no longer deletes the second caller's
+  secret;
+- `Revoke` decrements and only removes the entry on the last release;
+- the expiry timer is bound to the entry *and* to the generation it was armed
+  at, so a timer that fires just as the entry was re-granted recognises itself
+  as stale and does nothing;
+- a re-grant with a longer TTL re-arms the timer. The entry lives as long as any
+  grant is entitled to it — expiring at the *earlier* deadline would revoke a
+  caller's secret before the TTL it asked for, which is the same bug facing the
+  other way.
+
+`workspaceState.recordSecret`/`forgetSecret` are counted for the same reason: the
+record Destroy uses to find live grants must survive until the last holder
+releases it.
+
+Tests: `TestGrantIsReferenceCounted`, `TestStaleTimerDoesNotRevokeNewerGrant`,
+`TestExpiryStillWorks`, `TestRevokeAllDropsEveryReference`.
+
+### L12 — the root check belongs to the commands that touch state
+
+`main()` no longer exits before cobra runs. `requireNonRoot` is called from the
+`RunE` of `daemon` and `cleanup`; `version`, `token` and `status` run as root,
+which is what an operator needs when diagnosing why the daemon will not start.
+
+`isRoot` reads through a package variable so a test can simulate a root
+invocation without being root.
+
+Tests: `TestRequireNonRoot`, `TestRootCheckDoesNotBlockReadOnlyCommands`,
+`TestStateMutatingCommandsRefuseRoot`, and `TestRootCheckIsNotInMain`, which
+inspects `main()`'s source — the bug was positional, and a unit test cannot call
+`main()`, so the shape of the fix is what gets pinned.
+
+### L13 — one definition of "read at most N bytes, portably"
+
+Both call sites now go through `internal.CapReadCommand(limit)`, which renders a
+`dd bs=… count=…` invocation. The two comments that contradicted each other are
+gone; the surviving one says why `dd` and where the short-block behaviour comes
+from.
+
+This does not settle whether OpenBSD's `head(1)` has `-c` — it removes the need
+to know. `dd` with POSIX `bs`/`count` is available on every userland mcwsd
+targets, and the job-stream tail already relied on it.
+
+Tests: `TestCapReadCommandUsesDdBlocks`, `TestCapReadCommandActuallyCaps` (runs
+the rendered command against `/dev/zero`), and `TestReadCapHasOneDefinition`,
+which fails if `head -c` or a bare `dd bs=` reappears anywhere in `internal/`,
+`internal/script` or `internal/backend`.
+
+### L14 — the error boundary is a decision, and it is now written down
+
+Every `http.Error(w, err.Error(), 500)` goes through `Server.writeBackendError`,
+which logs the full error (host paths, container names, raw git stderr) with the
+request's correlation ID and returns the message to the caller with URL userinfo
+stripped.
+
+The decision, stated plainly: the API's callers are authenticated agents inside
+the trust boundary, and several operations document the error text *as* the
+answer — safe-edit says whether the pattern was found, commit-and-pr says whether
+the branch already exists. Replacing that with a generic 500 would remove the
+only signal the agent has and would break a documented contract. What changes is
+that the choice is explicit, the full detail always reaches the operator tagged
+with the same correlation ID the response carries, and a credential embedded in
+a remote URL can no longer be echoed back.
+
+Tests: `TestWriteBackendErrorRedactsURLCredentials` (https and ssh userinfo, and
+a message with no URL at all), `TestWriteBackendErrorLogsFullDetail`.
+
+### Verification
+
+`go build ./...`, `go vet ./...`, `gofmt -l cmd internal pkg` (clean),
+`go test ./...`, `go test -race` on `internal/secrets`, `internal/api` and
+`internal/script`, and `GOOS` cross-builds for windows, freebsd, openbsd, netbsd,
+solaris, darwin and linux all pass. No TypeScript or plugin sources were touched
+in this round.

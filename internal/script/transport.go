@@ -203,10 +203,12 @@ func (t *ExecTransport) CopyDirIn(ctx context.Context, hostSrcDir, destPath stri
 const maxReadFileBytes = 64 << 20
 
 func (t *ExecTransport) ReadFile(ctx context.Context, path string) ([]byte, error) {
-	// Read one byte past the cap so an oversized file is detected without
-	// pulling the whole thing into memory. The path is passed as an argument
-	// to sh so it is never interpreted as an option.
-	script := fmt.Sprintf(`head -c %d "$1"`, maxReadFileBytes+1)
+	// Read past the cap so an oversized file is detected without pulling the
+	// whole thing into memory. The path is passed as an argument to sh so it
+	// is never interpreted as an option, and the read cap comes from the
+	// shared helper so this and the job-stream tail cannot disagree about what
+	// is portable.
+	script := fmt.Sprintf(`%s < "$1"`, internal.CapReadCommand(maxReadFileBytes+1))
 	res, err := t.run(ctx, []string{"sh", "-c", script, "sh", path}, "", nil, nil, true)
 	if err != nil {
 		return nil, err
@@ -220,6 +222,34 @@ func (t *ExecTransport) ReadFile(ctx context.Context, path string) ([]byte, erro
 	return []byte(res.Stdout), nil
 }
 
+// writeFileScript writes stdin to $1 and applies $2 as the file mode.
+//
+// The content is written to a sibling temp file and renamed into place, so a
+// crash or a killed transport mid-write cannot leave the target truncated.
+// When the target already exists its permission bits are carried over to the
+// replacement (cp -p), which is what makes mode "0" mean "preserve" — the
+// earlier `cat > "$1"` preserved the mode only because it truncated in place,
+// and that is exactly what made it non-atomic.
+//
+// A symlink is written through rather than replaced: turning an agent's link
+// into a regular file would silently change what the path means.
+const writeFileScript = `set -e
+target=$1
+mode=$2
+if [ -L "$target" ]; then
+	cat > "$target"
+	[ "$mode" = 0 ] || chmod "$mode" "$target"
+	exit 0
+fi
+tmp="$target.wsd-tmp.$$"
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+if [ -e "$target" ]; then cp -p "$target" "$tmp"; fi
+cat > "$tmp"
+[ "$mode" = 0 ] || chmod "$mode" "$tmp"
+mv -f "$tmp" "$target"
+trap - EXIT HUP INT TERM
+`
+
 func (t *ExecTransport) WriteFile(ctx context.Context, path string, content []byte, mode int64) error {
 	if res, err := t.run(ctx, []string{"mkdir", "-p", filepath.Dir(path)}, "", nil, nil, true); err != nil {
 		return fmt.Errorf("mkdir parent: %w", err)
@@ -227,24 +257,16 @@ func (t *ExecTransport) WriteFile(ctx context.Context, path string, content []by
 		return fmt.Errorf("mkdir parent (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 
-	res, err := t.run(ctx, []string{"sh", "-c", `cat > "$1"`, "sh", path}, "", nil, content, true)
+	// mode 0 means "keep whatever the file already has" — for a new file that
+	// is the umask default, for an existing one its current bits (including
+	// the exec bit of a script). Passing an explicit 0644 here used to strip
+	// the exec bit off every script the API overwrote.
+	res, err := t.run(ctx, []string{"sh", "-c", writeFileScript, "sh", path, fmt.Sprintf("%o", mode)}, "", nil, content, true)
 	if err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	if res.ExitCode != 0 {
 		return fmt.Errorf("write %s (exit %d): %s", path, res.ExitCode, strings.TrimSpace(res.Stderr))
-	}
-
-	// mode 0 means "preserve the existing file's mode". Redirection above
-	// truncates the file in place, so its permission bits (including exec)
-	// survive; explicitly chmod-ing to 0644 would silently drop them.
-	if mode == 0 {
-		return nil
-	}
-	if res, err := t.run(ctx, []string{"chmod", fmt.Sprintf("%o", mode), path}, "", nil, nil, true); err != nil {
-		return fmt.Errorf("chmod %s: %w", path, err)
-	} else if res.ExitCode != 0 {
-		return fmt.Errorf("chmod %s (exit %d): %s", path, res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 	return nil
 }

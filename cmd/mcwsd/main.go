@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -50,8 +51,24 @@ var (
 	scriptPluginErr     error
 )
 
+// currentUID is a variable so a test can exercise the root guard without
+// actually running as root.
+var currentUID = os.Getuid
+
 func isRoot() bool {
-	return os.Getuid() == 0
+	return currentUID() == 0
+}
+
+// requireNonRoot refuses to run a command that creates or destroys workspaces
+// as root. It is called from the RunE of the commands that touch state rather
+// than from main(), so read-only and informational subcommands (`version`,
+// `token`, `status`) still work under sudo — they are the ones an operator
+// reaches for while diagnosing why the daemon will not start.
+func requireNonRoot() error {
+	if !isRoot() {
+		return nil
+	}
+	return fmt.Errorf("%s is not designed to run as root: run it as the user that owns the workspaces", ApplicationName)
 }
 
 func currentUserHomeDir() (string, error) {
@@ -136,11 +153,6 @@ func (c auditFlags) options() internal.AuditOptions {
 func main() {
 	var debug bool
 	var auditCfg auditFlags
-	// Error and exit if running as root
-	if isRoot() {
-		internal.Log.Error("ERROR: This program is not designed to run as root.\n")
-		os.Exit(1)
-	}
 	daemonCmd := newDaemonCmd()
 	root := &cobra.Command{
 		Use:           "mcwsd",
@@ -196,6 +208,7 @@ func newDaemonCmd() *cobra.Command {
 		provisioningHintsFile string
 		workspaceBasePath     string
 		workspaceAuthMode     string
+		trustedProxies        []string
 		bindAddress           string
 		port                  int
 		cacheDir              string
@@ -280,6 +293,18 @@ Flags are grouped into four concerns:
   Auth         -- per-workspace authorization (--workspace-auth-mode, required)
   Forge        -- git forge auth for commit_and_pr (optional; omit to disable)`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireNonRoot(); err != nil {
+				return err
+			}
+			// The cache flags are accepted but do nothing (dependency caching
+			// is not implemented). Say so only when the operator actually set
+			// one, so a default start stays quiet — but never let a value that
+			// looks configured go unmentioned.
+			if cmd.Flags().Changed("cache-dir") || cmd.Flags().Changed("max-cache-gb") {
+				internal.Log.Warn("cache_flags_ignored",
+					"detail", "dependency caching is not implemented; --cache-dir and --max-cache-gb are accepted but have no effect",
+					"cache_dir", cacheDir, "max_cache_gb", maxCacheGB)
+			}
 			if scriptPluginErr != nil {
 				return scriptPluginErr
 			}
@@ -297,7 +322,7 @@ Flags are grouped into four concerns:
 				return err
 			}
 			return runDaemon(
-				provisioningHintsFile, workspaceBasePath, bindAddress, port, cacheDir, maxCacheGB,
+				provisioningHintsFile, workspaceBasePath, bindAddress, port,
 				stateFile, workspaceTTL, pruneInterval, pruneOnStartup,
 				tlsCertFile, tlsKeyFile,
 				capacityMemoryPercent, capacitySwapPercent, capacityCPUPercent, capacityFilesystems, capacityMaxWorkspaces,
@@ -320,6 +345,7 @@ Flags are grouped into four concerns:
 				execWaitSeconds,
 				provisionWaitSeconds, provisionTimeout,
 				workspaceAuthMode,
+				trustedProxies,
 			)
 		},
 	}
@@ -340,12 +366,15 @@ Flags are grouped into four concerns:
 	f.StringVar(&workspaceAuthMode, "workspace-auth-mode", os.Getenv("MCWSD_WORKSPACE_AUTH_MODE"),
 		`Workspace authorization mode (required): "scoped" (workspace token for its own workspace; admin token also accepted as break-glass) or "strict" (workspace token only on /workspaces/{id} routes)`)
 
+	f.StringArrayVar(&trustedProxies, "trusted-proxy", nil,
+		"Peer address or CIDR block whose X-Forwarded-User / X-Remote-User / X-Authenticated-User headers are believed for the audit trail (repeatable; default: trust nobody, so the headers are ignored)")
+
 	f.IntVar(&port, "port", 8080,
 		"HTTP port to listen on")
 	f.StringVar(&cacheDir, "cache-dir", filepath.Join(baseDir, "cache"),
-		"Directory for dependency cache")
+		"Reserved: dependency caching is not implemented, so this path is accepted and never used")
 	f.IntVar(&maxCacheGB, "max-cache-gb", 20,
-		"Maximum cache size in GB")
+		"Reserved: dependency caching is not implemented, so this limit is accepted and never used")
 	f.StringVar(&stateFile, "state-file", "",
 		"Path to the workspace tracking file used to find and clean up leftover containers (empty derives <plugin>.state.json under the daemon's wsd directory)")
 	f.StringVar(&jobsFile, "jobs-file", "",
@@ -454,7 +483,7 @@ Flags are grouped into four concerns:
 
 func runDaemon(
 	provisioningHintsFile, workspaceBasePath string,
-	bindAddress string, port int, cacheDir string, maxCacheGB int,
+	bindAddress string, port int,
 	stateFile string, workspaceTTL, pruneInterval time.Duration, pruneOnStartup bool,
 	tlsCertFile, tlsKeyFile string,
 	capacityMemoryPercent, capacitySwapPercent, capacityCPUPercent float64,
@@ -472,6 +501,7 @@ func runDaemon(
 	execWaitSeconds int,
 	provisionWaitSeconds int, provisionTimeout time.Duration,
 	workspaceAuthMode string,
+	trustedProxies []string,
 ) error {
 	authMode, err := api.ParseWorkspaceAuthMode(workspaceAuthMode)
 	if err != nil {
@@ -533,7 +563,7 @@ func runDaemon(
 		}
 		authToken = token
 		internal.Log.Warn("MCWSD_TOKEN not set, generating random token for loopback listener")
-		internal.Log.UnsanitizedInfo("generated_token", "token", authToken)
+		announceGeneratedToken(os.Stderr, authToken)
 	}
 
 	// Assemble git push config. Note the secret *values* come from the
@@ -626,11 +656,11 @@ func runDaemon(
 		"max_workspaces", capacityMaxWorkspaces)
 
 	// Log the resolved paths once at startup so an operator can see at a
-	// glance where state, jobs, cache, workspaces, and hints live. All of
-	// these were fully resolved before runDaemon was entered.
+	// glance where state, jobs, workspaces, and hints live. All of these were
+	// fully resolved before runDaemon was entered. There is no cache path:
+	// dependency caching is not implemented (see the --cache-dir flag text).
 	internal.Log.Info("paths_configured",
 		"workspace_base_path", workspaceBasePath,
-		"cache_dir", cacheDir,
 		"state_file", stateFile,
 		"jobs_file", jobsFile,
 		"provisioning_hints_file", provisioningHintsFile)
@@ -666,7 +696,7 @@ func runDaemon(
 	}
 
 	// Create backend
-	backend, err := appbackend.NewBackend(provisioner, cacheDir, maxCacheGB, gitCfg, sessionID, stateFile, workspaceBasePath, gitCommitEmail, gitCommitName)
+	backend, err := appbackend.NewBackend(provisioner, gitCfg, sessionID, stateFile, workspaceBasePath, gitCommitEmail, gitCommitName)
 	if err != nil {
 		return fmt.Errorf("failed to create backend: %w", err)
 	}
@@ -748,6 +778,18 @@ func runDaemon(
 
 	// Create API server
 	server := api.NewServer(backend, authToken, authMode)
+	if len(trustedProxies) > 0 {
+		// A malformed entry fails startup rather than silently not trusting
+		// the proxy: either the identity headers work or the daemon refuses
+		// to run, never "it started, so it must be recording identities".
+		if _, err := server.WithTrustedProxies(trustedProxies); err != nil {
+			return err
+		}
+		internal.Log.Info("trusted_proxies_configured", "proxies", trustedProxies)
+	} else {
+		internal.Log.Info("trusted_proxies_none",
+			"detail", "no --trusted-proxy configured; X-Forwarded-User/X-Remote-User/X-Authenticated-User are ignored in the audit trail")
+	}
 	if authMode == api.WorkspaceAuthScoped {
 		internal.Log.Warn("workspace_auth_mode_scoped",
 			"detail", "the admin token can access all workspaces; use --workspace-auth-mode=strict for cross-workspace isolation")
@@ -857,6 +899,9 @@ func newCleanupCmd() *cobra.Command {
 
 Both flags may be combined. Neither requires forge configuration.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireNonRoot(); err != nil {
+				return err
+			}
 			if scriptPluginErr != nil {
 				return scriptPluginErr
 			}
@@ -929,7 +974,6 @@ func runCleanup(stateFile, jobsFile string, workspaceTTL, jobRetention time.Dura
 	// Use empty gitCfg — cleanup never touches forge auth.
 	backend, err := appbackend.NewBackend(
 		provisioner,
-		"", 0,
 		gitpush.Config{},
 		sessionID,
 		stateFile,
@@ -1119,6 +1163,20 @@ func newVersionCmd() *cobra.Command {
 // receivedShutdown reports whether a termination signal is already queued.
 // It never blocks, so startup can check between expensive phases without
 // waiting for the next signal.
+// announceGeneratedToken writes the one-shot banner for a token the daemon
+// generated itself because MCWSD_TOKEN was unset.
+//
+// The token goes to the operator's stream and deliberately never to the log:
+// the log file is rotated, retained and often shipped off-host, so a bearer
+// token in it outlives the process that owns it. stderr is the operator's own
+// terminal, or the supervisor's log, which is access-controlled as a unit.
+// Anything more durable than a one-shot banner belongs in MCWSD_TOKEN.
+func announceGeneratedToken(w io.Writer, token string) {
+	fmt.Fprintf(w,
+		"\n%s: MCWSD_TOKEN is not set. Generated an admin token for this run only:\n\n    %s\n\nSet MCWSD_TOKEN to use a stable token instead.\n\n",
+		ApplicationName, token)
+}
+
 func receivedShutdown(ch <-chan os.Signal) bool {
 	select {
 	case <-ch:

@@ -124,6 +124,6 @@ func (s *Server) rejectUnauthorized(w http.ResponseWriter, r *http.Request) {
 	internal.Log.Error("unauthorized_access",
 		"remote_addr", r.RemoteAddr,
 		"workspace_id", requestWorkspaceID(r),
-		"authenticated_caller", requestCaller(r),
+		"authenticated_caller", s.requestCaller(r),
 		"correlation_id", requestCorrelationID(r))
 }

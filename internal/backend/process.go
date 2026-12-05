@@ -1191,15 +1191,17 @@ func (b *Backend) readProcessStream(ctx context.Context, wsState *workspaceState
 		offset = 0
 	}
 	path := jobDir + "/" + name
-	// tail -c +N is 1-based, so +1 starts at the beginning. Cap the read with
-	// dd (POSIX bs/count) rather than head -c: OpenBSD's head(1) has no -c.
+	// tail -c +N is 1-based, so +1 starts at the beginning. The read cap comes
+	// from internal.CapReadCommand, which is the single definition of "read at
+	// most N bytes, portably" for the whole daemon — the transport's whole-file
+	// read uses the same helper.
 	//
-	// dd reads from a pipe, so it can return a short block (the pipe buffer,
-	// typically 64 KiB, not maxProcessReadBytes). That is fine: the caller
-	// consumes whatever arrives and polls again from the returned cursor, so
-	// a short read costs an extra poll, not a stalled stream.
-	script := fmt.Sprintf("tail -c +%d %s 2>/dev/null | dd bs=%d count=1 2>/dev/null",
-		offset+1, shellQuote(path), maxProcessReadBytes)
+	// The cap is applied on a pipe, so dd can return a short block (the pipe
+	// buffer, typically 64 KiB, not maxProcessReadBytes). That is fine: the
+	// caller consumes whatever arrives and polls again from the returned
+	// cursor, so a short read costs an extra poll, not a stalled stream.
+	script := fmt.Sprintf("tail -c +%d %s 2>/dev/null | %s",
+		offset+1, shellQuote(path), internal.CapReadCommand(maxProcessReadBytes))
 	res, err := wsState.handle.Transport.Exec(ctx, []string{"sh", "-c", script}, wsState.handle.WorkDir, nil)
 	if err != nil || res == nil {
 		return nil

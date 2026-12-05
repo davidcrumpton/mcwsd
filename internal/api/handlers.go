@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,10 @@ type Server struct {
 	tokens            *tokenAuthority
 	workspaceAuthMode WorkspaceAuthMode
 	mux               *http.ServeMux
+	// trustedProxies, when non-empty, is the set of peer addresses whose
+	// identity headers are believed. Empty (the default) means no peer is
+	// trusted, so the headers are ignored entirely.
+	trustedProxies []*net.IPNet
 }
 
 // NewServer creates a new API server. workspaceAuthMode must be a valid mode
@@ -105,20 +111,150 @@ func requestCorrelationID(r *http.Request) string {
 	return ""
 }
 
-func requestCaller(r *http.Request) string {
-	if v := r.Header.Get("X-Forwarded-User"); v != "" {
-		return v
+// urlUserinfoRe matches the userinfo part of a URL (scheme://user:pass@host).
+// An error string that quotes a remote URL can carry a credential in it.
+var urlUserinfoRe = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s]+@`)
+
+// redactURLCredentials strips userinfo from every URL in an error message, so
+// a token embedded in a remote URL cannot be echoed back to the caller.
+func redactURLCredentials(msg string) string {
+	return urlUserinfoRe.ReplaceAllString(msg, "$1[redacted]@")
+}
+
+// writeBackendError reports a failed backend call.
+//
+// The API's callers are authenticated agents inside the trust boundary, and
+// several operations document the error text as the answer — safe-edit says
+// whether the pattern was found, commit-and-pr says whether the branch already
+// exists. Replacing that with a generic 500 would take away the only signal
+// the agent has. So this is a deliberate decision rather than a default: the
+// error text crosses the boundary (with credential-bearing URL userinfo
+// stripped), and the full error — host paths, container names, raw git
+// stderr — goes to the log tagged with the request's correlation ID, which is
+// also returned in the X-Correlation-ID header. An operator joins the two;
+// a caller cannot enumerate the host.
+func (s *Server) writeBackendError(w http.ResponseWriter, r *http.Request, err error) {
+	internal.Log.Warn("api_backend_error",
+		"correlation_id", requestCorrelationID(r),
+		"method", r.Method,
+		"path", r.URL.Path,
+		"workspace_id", requestWorkspaceID(r),
+		"error", err)
+	http.Error(w, redactURLCredentials(err.Error()), http.StatusInternalServerError)
+}
+
+// WithTrustedProxies names the peers whose identity headers are believed.
+// Each entry is an IP address ("127.0.0.1") or a CIDR block ("10.0.0.0/8").
+// An empty or nil list leaves every peer untrusted, which is the default and
+// the fail-closed direction: the headers are then ignored rather than being
+// recorded as an identity nobody verified.
+//
+// A malformed entry is an error rather than a silently skipped rule — a typo
+// that quietly stops trusting the proxy would be indistinguishable from the
+// feature working, and a typo that quietly started trusting "*" would be
+// worse.
+func (s *Server) WithTrustedProxies(specs []string) (*Server, error) {
+	if len(specs) == 0 {
+		return s, nil
 	}
-	if v := r.Header.Get("X-Remote-User"); v != "" {
-		return v
+	parsed := make([]*net.IPNet, 0, len(specs))
+	for _, spec := range specs {
+		spec = strings.TrimSpace(spec)
+		if spec == "" {
+			continue
+		}
+		if !strings.Contains(spec, "/") {
+			ip := net.ParseIP(spec)
+			if ip == nil {
+				return nil, fmt.Errorf("invalid trusted proxy %q: not an IP address or CIDR block", spec)
+			}
+			bits := 8 * net.IPv6len
+			if ip.To4() != nil {
+				ip = ip.To4()
+				bits = 8 * net.IPv4len
+			}
+			parsed = append(parsed, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+			continue
+		}
+		_, network, err := net.ParseCIDR(spec)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy %q: %w", spec, err)
+		}
+		parsed = append(parsed, network)
 	}
-	if v := r.Header.Get("X-Authenticated-User"); v != "" {
-		return v
+	s.trustedProxies = parsed
+	return s, nil
+}
+
+// callerIdentityHeaders are the reverse-proxy headers that name the end user.
+// Any client can set them, so they are only believed when the request arrives
+// from a configured trusted proxy — they are written verbatim into every
+// audit record as the authenticated caller, and an unverified value there is
+// worse than no value.
+var callerIdentityHeaders = []string{"X-Forwarded-User", "X-Remote-User", "X-Authenticated-User"}
+
+// maxCallerLen bounds a caller identity. The value ends up in audit.jsonl on
+// every request, so an oversized header would be a cheap way to bloat the
+// audit trail.
+const maxCallerLen = 128
+
+// requestCaller names the principal behind a request for the audit trail. The
+// result is one of: the verified proxy-supplied user, "bearer_token" (a token
+// was presented; the token authority has already authorised it by the time
+// this is recorded), or "anonymous".
+func (s *Server) requestCaller(r *http.Request) string {
+	if s.peerIsTrustedProxy(r) {
+		for _, header := range callerIdentityHeaders {
+			if v := sanitizeCaller(r.Header.Get(header)); v != "" {
+				return v
+			}
+		}
 	}
 	if r.Header.Get("Authorization") != "" {
 		return "bearer_token"
 	}
 	return "anonymous"
+}
+
+// sanitizeCaller trims a header value and strips control characters, so a
+// caller cannot inject newlines into the audit log through a proxy header.
+func sanitizeCaller(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	clean := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
+	if len(clean) > maxCallerLen {
+		clean = clean[:maxCallerLen]
+	}
+	return clean
+}
+
+// peerIsTrustedProxy reports whether the request's peer address is one of the
+// configured trusted proxies.
+func (s *Server) peerIsTrustedProxy(r *http.Request) bool {
+	if len(s.trustedProxies) == 0 {
+		return false
+	}
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, network := range s.trustedProxies {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func requestWorkspaceID(r *http.Request) string {
@@ -163,7 +299,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"path", r.URL.Path,
 			"status", status,
 			"workspace_id", requestWorkspaceID(r),
-			"authenticated_caller", requestCaller(r),
+			"authenticated_caller", s.requestCaller(r),
 			"correlation_id", correlationID,
 			"remote_addr", r.RemoteAddr,
 			"duration_ms", time.Since(started).Milliseconds())
@@ -274,7 +410,7 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		internal.Log.Error("provision_failed", "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -381,7 +517,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	result, err := s.backend.Exec(r.Context(), ws, execReq)
 	if err != nil {
 		internal.Log.Error("exec_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -426,7 +562,7 @@ func (s *Server) handleArtifacts(w http.ResponseWriter, r *http.Request) {
 	artifacts, err := s.backend.Artifacts(r.Context(), ws, paths)
 	if err != nil {
 		internal.Log.Error("artifacts_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -469,7 +605,7 @@ func (s *Server) handleSafeEdit(w http.ResponseWriter, r *http.Request) {
 	err := s.backend.SafeEdit(r.Context(), ws, req.FilePath, req.Pattern, req.Replacement)
 	if err != nil {
 		internal.Log.Error("safe_edit_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -528,7 +664,7 @@ func (s *Server) handleCommitAndPR(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		internal.Log.Error("commit_and_pr_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -549,7 +685,7 @@ func (s *Server) handleDestroy(w http.ResponseWriter, r *http.Request) {
 	ws := &internal.Workspace{ID: id}
 	if err := s.backend.Destroy(r.Context(), ws); err != nil {
 		internal.Log.Error("destroy_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -644,7 +780,7 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	result, err := s.backend.ListFiles(r.Context(), ws, path)
 	if err != nil {
 		internal.Log.Error("list_files_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -673,7 +809,7 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 	result, err := s.backend.ReadFile(r.Context(), ws, path)
 	if err != nil {
 		internal.Log.Error("read_file_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -703,7 +839,7 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 	ws := &internal.Workspace{ID: id}
 	if err := s.backend.WriteFile(r.Context(), ws, req.Path, req.Content); err != nil {
 		internal.Log.Error("write_file_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -750,7 +886,7 @@ func (s *Server) handleStartProcess(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		internal.Log.Error("start_process_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -788,7 +924,7 @@ func (s *Server) handleListProcesses(w http.ResponseWriter, r *http.Request) {
 	procs, err := s.backend.ListProcesses(r.Context(), ws)
 	if err != nil {
 		internal.Log.Error("list_processes_failed", "workspace_id", id, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -835,7 +971,7 @@ func (s *Server) handleGetProcessStatus(w http.ResponseWriter, r *http.Request) 
 	result, err := s.backend.GetProcessStatus(r.Context(), ws, pid, cursor)
 	if err != nil {
 		internal.Log.Error("get_process_status_failed", "workspace_id", id, "job_id", pid, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 
@@ -887,7 +1023,7 @@ func (s *Server) handleKillProcess(w http.ResponseWriter, r *http.Request) {
 	ws := &internal.Workspace{ID: id}
 	if err := s.backend.KillProcess(r.Context(), ws, pid); err != nil {
 		internal.Log.Error("kill_process_failed", "workspace_id", id, "job_id", pid, "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.writeBackendError(w, r, err)
 		return
 	}
 

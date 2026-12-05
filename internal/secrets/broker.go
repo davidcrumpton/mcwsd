@@ -42,6 +42,14 @@ type secretEntry struct {
 	value     string
 	expiresAt time.Time
 	timer     *time.Timer
+	// timerGen increments whenever timer is replaced, so a callback from a
+	// stopped-but-already-firing timer can recognise itself as stale.
+	timerGen int
+	// refs counts the live grants for this (workspace, ref) pair. Two
+	// concurrent execs asking for the same secret share one entry, so the
+	// first one to finish must not revoke the secret out from under the
+	// second.
+	refs int
 }
 
 // NewBroker creates a new secret broker. envPrefix is the environment-variable
@@ -101,26 +109,38 @@ func (b *Broker) Grant(ctx context.Context, workspaceID string, secretRef string
 	if b.secrets[workspaceID] == nil {
 		b.secrets[workspaceID] = make(map[string]*secretEntry)
 	}
-	// Re-granting the same ref replaces the entry; stop the old timer so it
-	// cannot revoke the new grant early.
-	if old, ok := b.secrets[workspaceID][secretRef]; ok && old.timer != nil {
-		old.timer.Stop()
+
+	// A second grant of the same ref shares the existing entry rather than
+	// replacing it: the entry is reference-counted so the first caller's
+	// deferred Revoke cannot delete the second caller's secret, and the timer
+	// is re-armed under a generation guard so a callback that has already
+	// fired cannot revoke the grant that replaced it.
+	if entry, ok := b.secrets[workspaceID][secretRef]; ok {
+		entry.refs++
+		// The entry lives while any grant is entitled to it, so a later grant
+		// with a longer TTL extends the timer rather than being cut short by
+		// the earlier one. Expiring at the *earlier* deadline would revoke a
+		// caller's secret before the TTL it asked for, which is the same bug
+		// in the other direction.
+		if ttl > 0 {
+			deadline := time.Now().Add(ttl)
+			if entry.expiresAt.IsZero() || deadline.After(entry.expiresAt) {
+				entry.expiresAt = deadline
+				b.armTimerLocked(workspaceID, secretRef, entry, ttl)
+			}
+		}
+		internal.Log.Debug("secret_granted", "workspace_id", workspaceID, "secret_ref", secretRef,
+			"ttl", ttl, "refs", entry.refs)
+		return nil
 	}
 
-	entry := &secretEntry{value: value}
+	entry := &secretEntry{value: value, refs: 1}
 	// A non-positive TTL means "for the duration of the call": the caller
 	// revokes it when the exec finishes. Scheduling a timer for 0 (or a
 	// negative duration) would revoke the secret before it could be used.
 	if ttl > 0 {
 		entry.expiresAt = time.Now().Add(ttl)
-		entry.timer = time.AfterFunc(ttl, func() {
-			// A secret that fails to revoke outlives its TTL, so surface the
-			// error instead of dropping it; there is no caller to return to.
-			if err := b.Revoke(context.Background(), workspaceID, secretRef); err != nil {
-				internal.Log.Error("secret_revoke_failed",
-					"workspace_id", workspaceID, "secret_ref", secretRef, "error", err)
-			}
-		})
+		b.armTimerLocked(workspaceID, secretRef, entry, ttl)
 	}
 
 	b.secrets[workspaceID][secretRef] = entry
@@ -129,20 +149,69 @@ func (b *Broker) Grant(ctx context.Context, workspaceID string, secretRef string
 	return nil
 }
 
-// Revoke removes a secret from the workspace.
+// armTimerLocked (re)arms the expiry timer for an entry. Caller must hold
+// b.mu. The callback is bound to this entry and to the generation it was
+// armed at, so it expires the grant it was scheduled for and nothing else.
+func (b *Broker) armTimerLocked(workspaceID, secretRef string, entry *secretEntry, ttl time.Duration) {
+	if entry.timer != nil {
+		entry.timer.Stop()
+	}
+	entry.timerGen++
+	gen := entry.timerGen
+	entry.timer = time.AfterFunc(ttl, func() {
+		b.expire(workspaceID, secretRef, entry, gen)
+	})
+}
+
+// expire drops a grant whose TTL elapsed. It is a no-op when the entry has
+// been replaced or revoked in the meantime, which is what makes a timer that
+// fired just as the entry was re-granted harmless.
+func (b *Broker) expire(workspaceID, secretRef string, entry *secretEntry, gen int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	ws, ok := b.secrets[workspaceID]
+	if !ok {
+		return
+	}
+	current, ok := ws[secretRef]
+	if !ok || current != entry || current.timerGen != gen {
+		return
+	}
+	delete(ws, secretRef)
+	if len(ws) == 0 {
+		delete(b.secrets, workspaceID)
+	}
+	internal.Log.Debug("secret_expired", "workspace_id", workspaceID, "secret_ref", secretRef)
+}
+
+// Revoke removes one grant of a secret from the workspace. The secret is
+// actually dropped when the last grant goes away.
 func (b *Broker) Revoke(ctx context.Context, workspaceID string, secretRef string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if ws, ok := b.secrets[workspaceID]; ok {
-		if entry, ok := ws[secretRef]; ok {
-			if entry.timer != nil {
-				entry.timer.Stop()
-			}
-			delete(ws, secretRef)
-			internal.Log.Debug("secret_revoked", "workspace_id", workspaceID, "secret_ref", secretRef)
-		}
+	ws, ok := b.secrets[workspaceID]
+	if !ok {
+		return nil
 	}
+	entry, ok := ws[secretRef]
+	if !ok {
+		return nil
+	}
+	if entry.refs > 1 {
+		entry.refs--
+		internal.Log.Debug("secret_released", "workspace_id", workspaceID, "secret_ref", secretRef, "refs", entry.refs)
+		return nil
+	}
+	if entry.timer != nil {
+		entry.timer.Stop()
+	}
+	delete(ws, secretRef)
+	if len(ws) == 0 {
+		delete(b.secrets, workspaceID)
+	}
+	internal.Log.Debug("secret_revoked", "workspace_id", workspaceID, "secret_ref", secretRef)
 	return nil
 }
 

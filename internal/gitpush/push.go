@@ -285,7 +285,10 @@ func PushAndOpenMR(ctx context.Context, cfg Config, req Request) (*Result, error
 	// The credential rides in the environment, never in argv (see GitAuthEnv).
 	authEnv := GitAuthEnv(cfg, pushRepoURL, GitEnv(cfg))
 
-	cloneArgs := []string{"clone", "--no-checkout", pushRepoURL, cloneDir}
+	// "--" terminates option parsing, so the URL can never be read as a flag
+	// however it was validated upstream. backend.cloneRepo does the same; the
+	// two call sites must not disagree about this.
+	cloneArgs := []string{"clone", "--no-checkout", "--", pushRepoURL, cloneDir}
 	if err := runGit(ctx, "", authEnv, cloneArgs...); err != nil {
 		return nil, fmt.Errorf("failed to clone repo: %w", err)
 	}

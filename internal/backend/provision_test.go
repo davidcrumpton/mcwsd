@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/davidcrumpton/mcwsd/internal"
-	"github.com/davidcrumpton/mcwsd/internal/cache"
 	"github.com/davidcrumpton/mcwsd/internal/gitpush"
 	"github.com/davidcrumpton/mcwsd/internal/jobs"
 	"github.com/davidcrumpton/mcwsd/internal/runtime"
@@ -61,14 +60,8 @@ func newProvisionTestBackend(t *testing.T) *Backend {
 	if err != nil {
 		t.Fatalf("state store: %v", err)
 	}
-	cacheMgr, err := cache.NewManager(filepath.Join(root, "cache"), 1)
-	if err != nil {
-		t.Fatalf("cache manager: %v", err)
-	}
-
 	return &Backend{
 		provisioner:   &provisionStub{root: root},
-		cacheManager:  cacheMgr,
 		workspaces:    make(map[string]*workspaceState),
 		processes:     make(map[string]*managedProcess),
 		provisionJobs: make(map[string]*provisionJob),
@@ -191,14 +184,8 @@ func TestProvisionBlanksBaseImageForNonContainerRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("state store: %v", err)
 	}
-	cacheMgr, err := cache.NewManager(filepath.Join(root, "cache"), 1)
-	if err != nil {
-		t.Fatalf("cache manager: %v", err)
-	}
-
 	b := &Backend{
 		provisioner:   &provisionStub{root: root, isolation: runtime.IsolationJail},
-		cacheManager:  cacheMgr,
 		workspaces:    make(map[string]*workspaceState),
 		processes:     make(map[string]*managedProcess),
 		provisionJobs: make(map[string]*provisionJob),

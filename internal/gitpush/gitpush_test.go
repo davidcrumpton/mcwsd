@@ -918,3 +918,37 @@ func TestGitEnv_RestrictsProtocols(t *testing.T) {
 		t.Fatalf("override left %d GIT_ALLOW_PROTOCOL entries, want 1", count)
 	}
 }
+
+// TestCloneArgsTerminateOptionParsing is the L10 regression. `git clone` here
+// omitted the `--` that backend.cloneRepo uses, so the two call sites disagreed
+// about whether a repository URL can be read as an option. ValidateRepoURL
+// already rejects a leading dash, which makes this defence in depth — but
+// defence in depth that only one of two call sites has is not depth at all.
+func TestCloneArgsTerminateOptionParsing(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	seen := 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if !strings.Contains(line, `"clone"`) || !strings.Contains(line, "[]string{") {
+				continue
+			}
+			seen++
+			if !strings.Contains(line, `"--"`) {
+				t.Errorf("%s: clone argv %q does not terminate option parsing with \"--\"", name, strings.TrimSpace(line))
+			}
+		}
+	}
+	if seen == 0 {
+		t.Fatal("no clone argv found; this test has stopped covering anything")
+	}
+}
