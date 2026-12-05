@@ -32,7 +32,7 @@ import (
 
 var (
 	ApplicationName = "mcwsd"
-	Version         = "0.5.006"
+	Version         = "0.5.09"
 )
 
 // Script plugins are the future of the runtime layer: one goja-backed .js
