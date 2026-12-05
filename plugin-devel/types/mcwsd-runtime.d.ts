@@ -304,6 +304,16 @@ export interface ExecArgsOptions {
    *  WriteFile/CopyDirIn), so the plugin can run those as root while leaving
    *  user commands at the image default user. */
   root: boolean;
+  /** Which core operation produced this call: "exec" (an agent command),
+   *  "write_file", "read_file" or "copy_in". */
+  op: "exec" | "write_file" | "read_file" | "copy_in";
+  /** Destination path of a "write_file" or "read_file" operation; "" for the
+   *  other operations. A plugin that cannot pass core's argv straight through
+   *  (zlogin re-parses it through a shell, so it writes file content with
+   *  tee(1) instead) must take the destination from here rather than guess it
+   *  from an argv element: core's write command is an implementation detail
+   *  whose shape has already changed once. */
+  path: string;
 }
 
 export interface RuntimePlugin {

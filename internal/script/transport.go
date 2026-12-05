@@ -35,24 +35,46 @@ var (
 	_ runtime.Bootstrapper  = (*ExecTransport)(nil)
 )
 
-// execArgs invokes the plugin's execArgs(handle, cmd, workDir, env, opts) and
-// returns the resulting argv. opts carries {stdin, root}: core sets root=true
-// for its own privileged file I/O (ReadFile/WriteFile/CopyDirIn) and false for
-// user Exec, so a plugin can run file operations as root while leaving user
-// commands at the image's default user.
+// The operations core asks a transport to perform. They are reported to the
+// plugin in execArgs' opts so a plugin can map an operation onto the runtime's
+// own primitives (tee(1), tar(1), ...) instead of reverse-engineering core's
+// argv. That guesswork is what silently broke WriteFile on zones: core changed
+// its write command from ["sh","-c","cat > \"$1\"","sh",path] to a
+// temp-file-and-rename script whose last argument is the *mode*, and a plugin
+// that assumed "the last argv element is the destination" started writing every
+// file to a file called "0".
+const (
+	opExec      = "exec"
+	opWriteFile = "write_file"
+	opReadFile  = "read_file"
+	opCopyIn    = "copy_in"
+)
+
+// execOp describes one transport operation.
+type execOp struct {
+	kind string // one of the op* constants
+	path string // destination of opWriteFile / opReadFile
+	root bool   // core's own privileged file I/O rather than an agent command
+}
+
 // execArgs invokes the plugin's execArgs(handle, cmd, workDir, env, opts) and
 // returns the resulting argv plus an optional stdin payload. opts carries
-// {stdin, root}: core sets root=true for its own privileged file I/O
-// (ReadFile/WriteFile/CopyDirIn) and false for user Exec, so a plugin can run
-// file operations as root while leaving user commands at the image's default
-// user.
+// {stdin, root, op, path}:
+//
+//   - root is true for core's own privileged file I/O (ReadFile/WriteFile/
+//     CopyDirIn) and false for user Exec, so a plugin can run file operations as
+//     root while leaving user commands at the image's default user;
+//   - op names the operation and path its destination, so a plugin that has to
+//     run the operation through its own primitive (zones streams WriteFile
+//     content through tee(1) because zlogin re-parses argv through a shell)
+//     never has to guess which argv element is the target.
 //
 // A plugin may return either a plain argv array or {argv, stdin}; the stdin
 // form exists for runtimes that stream the command script on stdin rather than
 // embedding it in argv (e.g. zlogin's `sh -s`, which avoids su -c argument
 // mangling). When the plugin supplies a stdin payload it overrides the data
 // stdin core would otherwise stream.
-func (t *ExecTransport) execArgs(cmd []string, workDir string, env []string, stdin, root bool) ([]string, *string, error) {
+func (t *ExecTransport) execArgsOp(op execOp, cmd []string, workDir string, env []string, stdin bool) ([]string, *string, error) {
 	t.runtime.transport.mu.Lock()
 	defer t.runtime.transport.mu.Unlock()
 	vm := t.runtime.transport.vm
@@ -61,12 +83,23 @@ func (t *ExecTransport) execArgs(cmd []string, workDir string, env []string, std
 		vm.ToValue(cmd),
 		vm.ToValue(workDir),
 		vm.ToValue(env),
-		vm.ToValue(map[string]interface{}{"stdin": stdin, "root": root}),
+		vm.ToValue(map[string]interface{}{
+			"stdin": stdin,
+			"root":  op.root,
+			"op":    op.kind,
+			"path":  op.path,
+		}),
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("execArgs: %w", err)
 	}
 	return argvResultFromJS(out)
+}
+
+// execArgs is execArgsOp for a plain, unprivileged command: the historical
+// signature, kept for callers that only need an exec mapping.
+func (t *ExecTransport) execArgs(cmd []string, workDir string, env []string, stdin, root bool) ([]string, *string, error) {
+	return t.execArgsOp(execOp{kind: opExec, root: root}, cmd, workDir, env, stdin)
 }
 
 func argvFromJS(val goja.Value) ([]string, error) {
@@ -116,9 +149,10 @@ func argvSlice(raw []interface{}) ([]string, error) {
 }
 
 // run executes a command inside the runtime via execArgs, returning the raw
-// host result. root selects whether core runs it as a privileged file op.
-func (t *ExecTransport) run(ctx context.Context, cmd []string, workDir string, env []string, stdin []byte, root bool) (hostResult, error) {
-	argv, cmdStdin, err := t.execArgs(cmd, workDir, env, stdin != nil, root)
+// host result. op selects whether core runs it as a privileged file op and
+// tells the plugin which operation this is.
+func (t *ExecTransport) run(ctx context.Context, op execOp, cmd []string, workDir string, env []string, stdin []byte) (hostResult, error) {
+	argv, cmdStdin, err := t.execArgsOp(op, cmd, workDir, env, stdin != nil)
 	if err != nil {
 		return hostResult{}, err
 	}
@@ -140,7 +174,7 @@ func (t *ExecTransport) Exec(ctx context.Context, cmd []string, workDir string, 
 	internal.Log.Debug("transport_exec_start", "transport", "script:"+t.runtime.Name,
 		"native_id", t.nativeID, "command", fmt.Sprintf("%q", cmd), "work_dir", workDir, "env_count", len(env))
 
-	res, err := t.run(ctx, cmd, workDir, env, nil, false)
+	res, err := t.run(ctx, execOp{kind: opExec}, cmd, workDir, env, nil)
 	if err != nil {
 		internal.Log.Debug("transport_exec_failed", "transport", "script:"+t.runtime.Name,
 			"native_id", t.nativeID, "error", err)
@@ -166,7 +200,7 @@ func (t *ExecTransport) SetNetwork(ctx context.Context, enabled bool) error {
 }
 
 func (t *ExecTransport) CopyDirIn(ctx context.Context, hostSrcDir, destPath string) error {
-	if res, err := t.run(ctx, []string{"mkdir", "-p", destPath}, "", nil, nil, true); err != nil {
+	if res, err := t.run(ctx, execOp{kind: opExec, root: true}, []string{"mkdir", "-p", destPath}, "", nil, nil); err != nil {
 		return fmt.Errorf("mkdir %s: %w", destPath, err)
 	} else if res.ExitCode != 0 {
 		return fmt.Errorf("mkdir %s (exit %d): %s", destPath, res.ExitCode, strings.TrimSpace(res.Stderr))
@@ -184,7 +218,7 @@ func (t *ExecTransport) CopyDirIn(ctx context.Context, hostSrcDir, destPath stri
 	}
 	defer f.Close()
 
-	argv, _, err := t.execArgs([]string{"tar", "-xf", "-", "-C", destPath}, "", nil, true, true)
+	argv, _, err := t.execArgsOp(execOp{kind: opCopyIn, path: destPath, root: true}, []string{"tar", "-xf", "-", "-C", destPath}, "", nil, true)
 	if err != nil {
 		return err
 	}
@@ -209,7 +243,7 @@ func (t *ExecTransport) ReadFile(ctx context.Context, path string) ([]byte, erro
 	// shared helper so this and the job-stream tail cannot disagree about what
 	// is portable.
 	script := fmt.Sprintf(`%s < "$1"`, internal.CapReadCommand(maxReadFileBytes+1))
-	res, err := t.run(ctx, []string{"sh", "-c", script, "sh", path}, "", nil, nil, true)
+	res, err := t.run(ctx, execOp{kind: opReadFile, path: path, root: true}, []string{"sh", "-c", script, "sh", path}, "", nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +285,7 @@ trap - EXIT HUP INT TERM
 `
 
 func (t *ExecTransport) WriteFile(ctx context.Context, path string, content []byte, mode int64) error {
-	if res, err := t.run(ctx, []string{"mkdir", "-p", filepath.Dir(path)}, "", nil, nil, true); err != nil {
+	if res, err := t.run(ctx, execOp{kind: opExec, root: true}, []string{"mkdir", "-p", filepath.Dir(path)}, "", nil, nil); err != nil {
 		return fmt.Errorf("mkdir parent: %w", err)
 	} else if res.ExitCode != 0 {
 		return fmt.Errorf("mkdir parent (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
@@ -261,7 +295,7 @@ func (t *ExecTransport) WriteFile(ctx context.Context, path string, content []by
 	// is the umask default, for an existing one its current bits (including
 	// the exec bit of a script). Passing an explicit 0644 here used to strip
 	// the exec bit off every script the API overwrote.
-	res, err := t.run(ctx, []string{"sh", "-c", writeFileScript, "sh", path, fmt.Sprintf("%o", mode)}, "", nil, content, true)
+	res, err := t.run(ctx, execOp{kind: opWriteFile, path: path, root: true}, []string{"sh", "-c", writeFileScript, "sh", path, fmt.Sprintf("%o", mode)}, "", nil, content)
 	if err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}

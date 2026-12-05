@@ -17,7 +17,7 @@ const plugin = pluginModule as unknown as {
   destroyByID: (id: string) => void;
   recover: (id: string, workDir: string) => Record<string, unknown>;
   cleanupOrphans: (keep: string[]) => number;
-  execArgs: (h: Record<string, unknown>, cmd: string[], wd: string, env: string[], o: { stdin: boolean; root: boolean }) => string[] | { argv: string[]; stdin?: string };
+  execArgs: (h: Record<string, unknown>, cmd: string[], wd: string, env: string[], o: { stdin: boolean; root: boolean; op?: string; path?: string }) => string[] | { argv: string[]; stdin?: string };
   setNetwork: (h: Record<string, unknown>, enabled: boolean) => void;
   bootstrapCmd: () => string[] | null;
 };
@@ -109,11 +109,29 @@ describe("zones plugin", () => {
   it("maps WriteFile to zlogin tee and CopyDirIn to zlogin tar", () => {
     installMockHost({ options: { ...defaultOptions } });
     const handle = { native_id: "wsd-ac-ztest", vnic: "" };
-    const write = plugin.execArgs(handle, ["sh", "-c", 'cat > "$1"', "sh", "/w/file"], "", [], { stdin: true, root: true }) as string[];
+    // The argv core actually sends for WriteFile: a temp-file-and-rename script
+    // whose last argument is the MODE, not the path. Regression guard: taking
+    // the destination from the last argv element wrote every file to a file
+    // named "0" in the zone's home directory and still returned success.
+    const write = plugin.execArgs(
+      handle,
+      ["sh", "-c", 'set -e\ntarget=$1\nmode=$2\ncat > "$tmp"', "sh", "/w/file", "0"],
+      "",
+      [],
+      { stdin: true, root: true, op: "write_file", path: "/w/file" },
+    ) as string[];
     expect(write).toEqual(["pfexec", "zlogin", "wsd-ac-ztest", "tee", "/w/file"]);
 
-    const tar = plugin.execArgs(handle, ["tar", "-xf", "-", "-C", "/w"], "", [], { stdin: true, root: true }) as string[];
+    const tar = plugin.execArgs(handle, ["tar", "-xf", "-", "-C", "/w"], "", [], { stdin: true, root: true, op: "copy_in", path: "/w" }) as string[];
     expect(tar).toEqual(["pfexec", "zlogin", "wsd-ac-ztest", "tar", "-xf", "-", "-C", "/w"]);
+  });
+
+  it("refuses a streamed write with no destination path", () => {
+    installMockHost({ options: { ...defaultOptions } });
+    const handle = { native_id: "wsd-ac-ztest", vnic: "" };
+    expect(() =>
+      plugin.execArgs(handle, ["sh", "-c", "cat > \"$1\"", "sh", "/w/file", "0"], "", [], { stdin: true, root: true, op: "write_file" }),
+    ).toThrow(/no destination path/);
   });
 
   it("omits escalation when none is configured", () => {
@@ -221,6 +239,52 @@ describe("zones plugin", () => {
     expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ac-ztest uninstall -F") !== -1)).toBe(true);
     expect(joined.some((c) => c.indexOf("pfexec zonecfg -z wsd-ac-ztest delete -F") !== -1)).toBe(true);
     expect(joined.some((c) => c.indexOf("pfexec dladm delete-vnic") !== -1)).toBe(true);
+  });
+
+  it("treats an already-unmounted zone as a benign teardown step", () => {
+    // After `zoneadm halt` the root is already unmounted, so the following
+    // `zoneadm unmount` fails with "must be mounted before unmount". That is
+    // not a problem worth a warning on every destroy: the warning buried real
+    // failures in the daemon log.
+    const runs: RunCall[] = [];
+    const host = installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        const eff = argv[0] === "pfexec" ? argv.slice(1) : argv;
+        if (eff[0] === "zoneadm" && eff.indexOf("unmount") !== -1) {
+          return {
+            stdout: "",
+            stderr: "zoneadm: zone 'wsd-ac-ztest': must be mounted before unmount.",
+            exit_code: 1,
+          };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+
+    expect(() => plugin.destroyByID("wsd-ac-ztest")).not.toThrow();
+    expect(host.log).not.toHaveBeenCalled();
+  });
+
+  it("still reports a teardown failure that is not benign", () => {
+    const runs: RunCall[] = [];
+    const host = installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        const eff = argv[0] === "pfexec" ? argv.slice(1) : argv;
+        if (eff[0] === "zoneadm" && eff.indexOf("unmount") !== -1) {
+          return { stdout: "", stderr: "zoneadm: permission denied", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+
+    plugin.destroyByID("wsd-ac-ztest");
+    expect(host.log).toHaveBeenCalled();
   });
 
   it("rejects an invalid network mode", () => {

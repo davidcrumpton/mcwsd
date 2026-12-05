@@ -50,7 +50,15 @@ function num(v: unknown, def: number): number {
 // --- constants (mirroring the native provisioner/transport) ---
 
 const zonesPath = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin";
-const bootstrapScript = "pkg install git system/ca-certificates && git config --system --add safe.directory '*'";
+// pkg(1) exits 4 ("no changes were made - nothing to do") when the packages are
+// already present, which is the normal case on a golden zone. Left unhandled it
+// short-circuited the && chain, so the safe.directory configuration never ran
+// and every provision logged "bootstrap failed (exit 4)". The --add is guarded
+// so repeated provisions do not pile up duplicate entries.
+const bootstrapScript =
+  "(pkg install git system/ca-certificates || [ $? -eq 4 ]) && " +
+  "{ git config --system --get-all safe.directory 2>/dev/null | grep -qxF '*' || " +
+  "git config --system --add safe.directory '*'; }";
 const zoneNamePrefix = "wsd-";
 const defaultBrand = "ipkg";
 const defaultBrandDir = "/usr/lib/brand";
@@ -456,7 +464,10 @@ function isBenignZoneError(stderr: string): boolean {
   if (s.indexOf("executable file not found") !== -1) {
     return false;
   }
-  const markers = ["not found", "no such zone", "does not exist", "not installed", "not running", "already stopped", "already halted", "is not configured"];
+  // "must be mounted before unmount" is what zoneadm(1) says after a halt (the
+  // root is already unmounted), so a plain destroy used to log a warning on
+  // every workspace teardown and bury real problems in the noise.
+  const markers = ["not found", "no such zone", "does not exist", "not installed", "not running", "already stopped", "already halted", "is not configured", "must be mounted before unmount", "not mounted"];
   for (const marker of markers) {
     if (s.indexOf(marker) !== -1) return true;
   }
@@ -839,7 +850,7 @@ function buildZloginPayload(cmd: string[], workDir: string, env: string[]): stri
 const zonesPlugin: RuntimePlugin = {
   name: "zones",
   description: "illumos / OpenIndiana zones, driven through zonecfg(8)/zoneadm(8)/zlogin(1)",
-  version: "1.0.0",
+  version: "1.0.1",
   os: "illumos",
   isolation: "zone",
   binaries: [
@@ -1167,13 +1178,24 @@ const zonesPlugin: RuntimePlugin = {
   execArgs(handle: Handle, cmd: string[], workDir: string, env: string[], opts: ExecArgsOptions): string[] | { argv: string[]; stdin?: string } {
     const zone = str(handle.native_id);
     if (opts.stdin) {
-      // Core is streaming data (WriteFile content or CopyDirIn tar).
-      if (cmd.length >= 2 && cmd[0] === "tar" && cmd[1] === "-xf") {
+      // Core is streaming data: either a tar for CopyDirIn or file content for
+      // WriteFile. zlogin re-parses its argv through the zone's shell, so an
+      // argv element holding a script or a path with spaces/metacharacters does
+      // not survive; only CopyDirIn's simple-token argv can be passed straight
+      // through.
+      if (str(opts.op) === "copy_in" || (cmd.length >= 2 && cmd[0] === "tar" && cmd[1] === "-xf")) {
         return escalate(["zlogin", zone].concat(cmd));
       }
-      // WriteFile: core runs ["sh","-c","cat > \"$1\"","sh",path]; zones uses
-      // tee(1) instead so the content lands verbatim without a shell.
-      const path = cmd[cmd.length - 1];
+      // WriteFile: tee(1) copies the content from stdin to the destination with
+      // no shell in between. The destination comes from opts.path, never from
+      // an argv element: core's write command is a temp-file-and-rename script
+      // whose last argument is the file mode, so the old "last argv element is
+      // the path" guess wrote every file to a file literally named "0" in the
+      // zone's home directory and still reported success.
+      const path = str(opts.path);
+      if (path === "") {
+        throw new Error("zones: execArgs got streamed stdin for op " + JSON.stringify(str(opts.op)) + " with no destination path");
+      }
       return escalate(["zlogin", zone, "tee", path]);
     }
     // Plain command: zlogin re-parses argv through su -c and mangles shell

@@ -18,7 +18,7 @@ function num(v, def) {
   return def;
 }
 const zonesPath = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin";
-const bootstrapScript = "pkg install git system/ca-certificates && git config --system --add safe.directory '*'";
+const bootstrapScript = "(pkg install git system/ca-certificates || [ $? -eq 4 ]) && { git config --system --get-all safe.directory 2>/dev/null | grep -qxF '*' || git config --system --add safe.directory '*'; }";
 const zoneNamePrefix = "wsd-";
 const defaultBrand = "ipkg";
 const defaultBrandDir = "/usr/lib/brand";
@@ -319,7 +319,7 @@ function isBenignZoneError(stderr) {
   if (s.indexOf("executable file not found") !== -1) {
     return false;
   }
-  const markers = ["not found", "no such zone", "does not exist", "not installed", "not running", "already stopped", "already halted", "is not configured"];
+  const markers = ["not found", "no such zone", "does not exist", "not installed", "not running", "already stopped", "already halted", "is not configured", "must be mounted before unmount", "not mounted"];
   for (const marker of markers) {
     if (s.indexOf(marker) !== -1) return true;
   }
@@ -635,7 +635,7 @@ function buildZloginPayload(cmd, workDir, env) {
 const zonesPlugin = {
   name: "zones",
   description: "illumos / OpenIndiana zones, driven through zonecfg(8)/zoneadm(8)/zlogin(1)",
-  version: "1.0.0",
+  version: "1.0.1",
   os: "illumos",
   isolation: "zone",
   binaries: [
@@ -932,10 +932,13 @@ const zonesPlugin = {
   execArgs(handle, cmd, workDir, env, opts) {
     const zone = str(handle.native_id);
     if (opts.stdin) {
-      if (cmd.length >= 2 && cmd[0] === "tar" && cmd[1] === "-xf") {
+      if (str(opts.op) === "copy_in" || cmd.length >= 2 && cmd[0] === "tar" && cmd[1] === "-xf") {
         return escalate(["zlogin", zone].concat(cmd));
       }
-      const path = cmd[cmd.length - 1];
+      const path = str(opts.path);
+      if (path === "") {
+        throw new Error("zones: execArgs got streamed stdin for op " + JSON.stringify(str(opts.op)) + " with no destination path");
+      }
       return escalate(["zlogin", zone, "tee", path]);
     }
     return {

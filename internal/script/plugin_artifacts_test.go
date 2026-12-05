@@ -403,8 +403,11 @@ func TestDeployedZonesPlugin(t *testing.T) {
 		}
 	}
 
-	// WriteFile maps to `zlogin <zone> tee <path>`; CopyDirIn maps to tar.
-	argv, stdin, err = tr.execArgs([]string{"sh", "-c", `cat > "$1"`, "sh", "/w/file"}, "", nil, true, true)
+	// WriteFile maps to `zlogin <zone> tee <path>`; CopyDirIn maps to tar. The
+	// destination comes from the operation metadata, not from an argv element:
+	// core's write command ends with the file mode, not the path.
+	argv, stdin, err = tr.execArgsOp(execOp{kind: opWriteFile, path: "/w/file", root: true},
+		[]string{"sh", "-c", writeFileScript, "sh", "/w/file", "0"}, "", nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,5 +422,12 @@ func TestDeployedZonesPlugin(t *testing.T) {
 	}
 	if stdin != nil {
 		t.Fatalf("write execArgs returned an unexpected stdin payload: %q", *stdin)
+	}
+
+	// A streamed write with no destination is a programming error, not a file
+	// called after the last argv element.
+	if _, _, err := tr.execArgsOp(execOp{kind: opWriteFile, root: true},
+		[]string{"sh", "-c", writeFileScript, "sh", "/w/file", "0"}, "", nil, true); err == nil {
+		t.Fatal("expected execArgs to reject a streamed write with no destination path")
 	}
 }
