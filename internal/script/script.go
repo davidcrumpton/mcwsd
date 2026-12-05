@@ -43,6 +43,14 @@ type Runtime struct {
 	// must still ask per request, so an operator option stays authoritative.
 	HTTPInsecureTLS bool
 
+	// NetAllow narrows the destinations host.net.tcpProbe may reach. Entries
+	// are CIDRs ("100.64.0.0/10"), bare addresses, or "$flag" references
+	// resolved against the operator's option values. An empty list leaves the
+	// destination policy at its default: any unicast address except loopback,
+	// link-local, multicast and unspecified. See host_net.go for why this gate
+	// is shaped differently from http_domains.
+	NetAllow []string
+
 	src string
 
 	// transport holds the pure argv-mapping functions. It is a separate VM
@@ -114,6 +122,13 @@ func Load(path string) (*Runtime, error) {
 	}
 	r.HTTPInsecureTLS = boolOrFalse(obj, "http_insecure_tls")
 	if err := r.validateHTTPManifest(); err != nil {
+		return nil, err
+	}
+
+	if r.NetAllow, err = stringSliceField(obj, "net_allow"); err != nil {
+		return nil, err
+	}
+	if err := r.validateNetManifest(); err != nil {
 		return nil, err
 	}
 

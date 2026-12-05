@@ -29,6 +29,11 @@ type callState struct {
 	// declares no http_domains, which makes every host.http call fail closed.
 	http *httpAllow
 
+	// net is the plugin's resolved destination policy for host.net.tcpProbe.
+	// It is nil when the plugin declares no net_allow, which leaves only the
+	// unconditional denials in force.
+	net *netAllow
+
 	// scratchRoot is a per-call temporary directory handed to the plugin as
 	// its confined fs root. It is removed when the call finishes.
 	scratchRoot string
@@ -87,6 +92,10 @@ func makeHostObject(c *callState) map[string]interface{} {
 		// applies the plugin's http_domains/http_methods gate to the
 		// requested URL and to every redirect hop.
 		"http": c.httpNamespace(),
+		// host.net is a reachability probe: connect, close, exchange nothing.
+		// It replaces the nc(1) invocations that waited for a guest's SSH port,
+		// whose flags and exit codes differ between netcat implementations.
+		"net": c.netNamespace(),
 		// Pure helpers: no I/O, so no allow-list.
 		"url":    urlNamespace(),
 		"path":   pathNamespace(),

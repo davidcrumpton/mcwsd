@@ -456,8 +456,7 @@ function waitForSSH(ip, expectedHostname) {
     if (Date.now() > deadline) {
       throw new Error("timed out waiting for TCP " + ip + ":" + port + " to open");
     }
-    const res = host.run(["nc", "-z", "-w", "3", ip, String(port)]);
-    if (res.exit_code === 0) {
+    if (host.net.tcpProbe(ip, port, { timeoutMs: 3e3 }).open) {
       break;
     }
     lastWarn = waitingWarn(lastWarn, "TCP " + ip + ":" + port + " to open");
@@ -527,7 +526,7 @@ const proxmoxLXCPlugin = {
   version: "1.1.0",
   os: "linux",
   isolation: "container",
-  binaries: ["ssh", "nc", "cat", "test"],
+  binaries: ["ssh", "cat", "test"],
   // host.http may reach exactly the endpoint the operator configured: "$flag"
   // resolves to the host and port of that option's value, so changing
   // --proxmox-api-url changes the allow-list with it. No literal hostname is

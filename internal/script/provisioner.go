@@ -36,6 +36,10 @@ type Provisioner struct {
 	// configured value. Resolved once here so a plugin cannot widen it at call
 	// time.
 	http *httpAllow
+
+	// net is the plugin's resolved host.net destination policy, resolved the
+	// same way and for the same reason.
+	net *netAllow
 }
 
 func newProvisioner(r *Runtime, options *OptionValues) (*Provisioner, error) {
@@ -44,6 +48,7 @@ func newProvisioner(r *Runtime, options *OptionValues) (*Provisioner, error) {
 		runtime: r,
 		options: obj,
 		http:    resolveHTTPAllow(r, obj),
+		net:     resolveNetAllow(r, obj),
 	}
 	if base, ok := obj[optionIPBaseNetwork].(string); ok && base != "" {
 		size, _ := obj[optionIPPoolSize].(int64)
@@ -187,6 +192,7 @@ func (p *Provisioner) newCall(ctx context.Context) (*callState, error) {
 		binaries:    p.runtime.binaries,
 		ipam:        p.ipam,
 		http:        p.http,
+		net:         p.net,
 		scratchRoot: scratch,
 	}, nil
 }
@@ -273,6 +279,7 @@ func (cs *callState) unwind() {
 		binaries: cs.binaries,
 		ipam:     cs.ipam,
 		http:     cs.http,
+		net:      cs.net,
 	}
 	for i := len(cs.undo) - 1; i >= 0; i-- {
 		if _, err := cleanup.run(cs.undo[i], nil); err != nil {

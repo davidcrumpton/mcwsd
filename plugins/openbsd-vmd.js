@@ -207,8 +207,7 @@ function waitForSSH(ip) {
     if (Date.now() > deadline) {
       throw new Error("timed out waiting for TCP " + ip + ":" + port + " to open");
     }
-    const res = host.run(["nc", "-z", "-w", "3", ip, String(port)]);
-    if (res.exit_code === 0) {
+    if (host.net.tcpProbe(ip, port, { timeoutMs: 3e3 }).open) {
       break;
     }
     host.sleep(2e3);
@@ -245,7 +244,11 @@ const openbsdVMDPlugin = {
   version: "1.0.0",
   os: "openbsd",
   isolation: "vm",
-  binaries: ["vmctl", "ssh", "arp", "nc", "mkdir", "rm", "ls", "test", "doas", "sudo"],
+  binaries: ["vmctl", "ssh", "arp", "mkdir", "rm", "ls", "test", "doas", "sudo"],
+  // The only address a VM is probed at is its vmd(8) local interface,
+  // 100.64.<id>.3 (see localNetworkPrefix). 100.64.0.0/10 is the whole CGNAT
+  // block vmd allocates from, so this covers every VM id without naming one.
+  net_allow: ["100.64.0.0/10"],
   options: [
     {
       flag: "openbsd-vm-root",

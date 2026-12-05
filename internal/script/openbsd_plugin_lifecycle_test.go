@@ -5,16 +5,23 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/davidcrumpton/mcwsd/internal/runtime"
 	"github.com/spf13/pflag"
 )
 
 // TestOpenBSDVMDPluginLifecycle drives the deployed openbsd-vmd.js through a
-// set of fake host binaries (vmctl/ssh/arp/nc/doas) to confirm the goja-hosted
+// set of fake host binaries (vmctl/ssh/arp/doas) to confirm the goja-hosted
 // lifecycle path (clone -> start -> parse VM id -> ARP/TCP/SSH readiness)
 // works end-to-end, not just the pure execArgs mapping.
 func TestOpenBSDVMDPluginLifecycle(t *testing.T) {
+	// The TCP readiness stage is a real host.net probe of the guest's derived
+	// vmd(8) address, where nothing is listening in a test. Stub the connect so
+	// the lifecycle completes; the probe's own behaviour is covered by
+	// TestTCPProbeReportsOpenAndRefused.
+	stubDialProbe(t, true)
+
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bin")
 	if err := os.MkdirAll(bin, 0o755); err != nil {
@@ -26,7 +33,6 @@ func TestOpenBSDVMDPluginLifecycle(t *testing.T) {
 	writeScript(t, filepath.Join(bin, "ls"), "#!/bin/sh\nexit 1\n")
 	writeScript(t, filepath.Join(bin, "test"), "#!/bin/sh\nexit 0\n")
 	writeScript(t, filepath.Join(bin, "arp"), "#!/bin/sh\nprintf '? (100.64.6.3) at 00:00:00:00:00:00 on tap0\\n'\n")
-	writeScript(t, filepath.Join(bin, "nc"), "#!/bin/sh\nexit 0\n")
 	writeScript(t, filepath.Join(bin, "ssh"), "#!/bin/sh\nprintf '%s\\n' \"$*\"\nexit 0\n")
 	writeScript(t, filepath.Join(bin, "vmctl"), "#!/bin/sh\ncase \"$*\" in\n  *start*) printf 'vmctl: started vm 6 successfully, tty /dev/ttyp3\\n' >&2 ;;\nesac\nexit 0\n")
 
@@ -92,6 +98,21 @@ func TestOpenBSDVMDPluginRecoverUsesStatus(t *testing.T) {
 	if h.NativeID != "wsd-ws-abc" {
 		t.Fatalf("NativeID = %q", h.NativeID)
 	}
+}
+
+// stubDialProbe replaces the host.net connect implementation for one test. The
+// gate still runs, so a plugin that probes an address outside its net_allow
+// list fails here exactly as it would in production.
+func stubDialProbe(t *testing.T, open bool) {
+	t.Helper()
+	previous := dialProbeHook
+	dialProbeHook = func(ctx context.Context, address string, timeout time.Duration) (time.Duration, string, bool, error) {
+		if open {
+			return time.Millisecond, "", true, nil
+		}
+		return time.Millisecond, "refused", false, nil
+	}
+	t.Cleanup(func() { dialProbeHook = previous })
 }
 
 func writeScript(t *testing.T, path, body string) {

@@ -100,6 +100,34 @@ export interface HostHTTP {
   patch(url: string, headers: Record<string, string> | undefined, body?: string | Record<string, unknown> | unknown[]): HTTPResponse;
 }
 
+/** The result of one host.net.tcpProbe. A refused or timed-out connect is a
+ *  result (open: false), not a throw: the callers poll a booting guest. */
+export interface TCPProbeResult {
+  /** True when the TCP handshake completed. Nothing is sent or read. */
+  open: boolean;
+  /** The probed "ip:port", for logging. */
+  address: string;
+  elapsedMs: number;
+  /** "" when open; otherwise "refused", "reset", "timeout",
+   *  "host-unreachable", "network-unreachable" or "unreachable". */
+  reason: string;
+}
+
+export interface TCPProbeOptions {
+  /** Per-attempt timeout in milliseconds (default 3000, clamped to 30000). */
+  timeoutMs?: number;
+}
+
+/** TCP reachability probes, replacing `nc -z` in the plugin's `binaries` list.
+ *
+ *  `host` must be a literal IP address: host.net does not resolve names.
+ *  Destinations that are loopback, link-local (which covers the cloud metadata
+ *  endpoints), multicast or unspecified are refused with a throw, and the
+ *  manifest's optional `net_allow` CIDR list narrows the rest. */
+export interface HostNet {
+  tcpProbe(host: string, port: number, opts?: TCPProbeOptions): TCPProbeResult;
+}
+
 /** URLSearchParams. get() returns null when the name is absent. */
 export interface HostURLSearchParams {
   get(name: string): string | null;
@@ -211,6 +239,8 @@ export interface Host {
   fs: HostFS;
   /** In-process HTTP, gated by the manifest's http_domains. */
   http: HostHTTP;
+  /** In-process TCP reachability probes, gated by net_allow. */
+  net: HostNet;
   url: HostURL;
   path: HostPath;
   crypto: HostCrypto;
@@ -283,6 +313,13 @@ export interface RuntimePlugin {
   /** Permit requests to pass `insecure_tls: true` (self-signed endpoints such
    *  as the Proxmox API on :8006). Without this, such a request throws. */
   http_insecure_tls?: boolean;
+  /** Destinations host.net.tcpProbe may reach. Entries are CIDRs
+   *  ("100.64.0.0/10"), bare addresses, or "$flag" references resolved against
+   *  that option's value (which may hold a comma-separated list). Omitting this
+   *  leaves the default policy: any unicast address except loopback,
+   *  link-local, multicast and unspecified, which are refused regardless. A
+   *  declared list whose option is unset permits nothing. */
+  net_allow?: string[];
 
   init?(): void;
   validate?(): void;

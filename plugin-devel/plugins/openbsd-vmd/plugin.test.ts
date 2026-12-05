@@ -11,6 +11,7 @@ const plugin = pluginModule as unknown as {
   os: string;
   isolation: string;
   binaries: string[];
+  net_allow?: string[];
   options: { flag: string; type: string; default?: string }[];
   provision: (spec: Record<string, unknown>) => Record<string, unknown>;
   destroy: (h: { native_id: string }) => void;
@@ -23,6 +24,12 @@ const plugin = pluginModule as unknown as {
 
 interface RunCall {
   argv: string[];
+}
+
+// These tests are about the argv the plugin builds, not boot timing, so every
+// readiness probe reports the port open.
+function probeOpen(host: string, port: number) {
+  return { open: true, address: host + ":" + String(port), elapsedMs: 1, reason: "" };
 }
 
 const defaultOptions = {
@@ -40,9 +47,14 @@ const defaultOptions = {
   "openbsd-ssh-probe-timeout": 20,
 };
 
-function captureHost(runs: RunCall[]) {
+function captureHost(runs: RunCall[], probes: Array<{ host: string; port: number }> = []) {
   return installMockHost({
     options: { ...defaultOptions },
+    netAllow: plugin.net_allow,
+    tcpProbe: (host: string, port: number) => {
+      probes.push({ host, port });
+      return { open: true, address: host + ":" + String(port), elapsedMs: 1, reason: "" };
+    },
     run: (argv: string[]) => {
       runs.push({ argv });
       const joined = argv.join(" ");
@@ -51,9 +63,6 @@ function captureHost(runs: RunCall[]) {
       }
       if (joined.indexOf("arp -an") !== -1) {
         return { stdout: "? (100.64.6.3) at 00:00:00:00:00:00 on tap0\n", stderr: "", exit_code: 0 };
-      }
-      if (joined.indexOf("nc -z") !== -1) {
-        return { stdout: "", stderr: "", exit_code: 0 };
       }
       if (argv[0] === "ssh") {
         return { stdout: "", stderr: "", exit_code: 0 };
@@ -142,7 +151,8 @@ describe("openbsd-vmd plugin", () => {
 
   it("provisions a VM: mkdir, clone, start, then waits for SSH", () => {
     const runs: RunCall[] = [];
-    captureHost(runs);
+    const probes: Array<{ host: string; port: number }> = [];
+    captureHost(runs, probes);
     const handle = plugin.provision({ workspace_id: "ws-abc", work_dir: "/workspace/repo" });
 
     expect(handle.native_id).toBe("wsd-ws-abc");
@@ -154,8 +164,18 @@ describe("openbsd-vmd plugin", () => {
     expect(joined.some((c) => c.indexOf("doas vmctl create -b") !== -1)).toBe(true);
     expect(joined.some((c) => c.indexOf("doas vmctl start -L -B disk") !== -1)).toBe(true);
     expect(joined.some((c) => c.indexOf("arp -an") !== -1)).toBe(true);
-    expect(joined.some((c) => c.indexOf("nc -z") !== -1)).toBe(true);
     expect(runs.some((r) => r.argv[0] === "ssh")).toBe(true);
+    // The TCP readiness check is a host.net probe against the guest's vmd(8)
+    // local-interface address, not an nc(1) invocation.
+    expect(probes).toContainEqual({ host: "100.64.6.3", port: 22 });
+    expect(runs.some((r) => r.argv[0] === "nc")).toBe(false);
+  });
+
+  it("declares no netcat dependency and a net_allow covering vmd local interfaces", () => {
+    // nc is not installed on every supported host and its -z/-w flags differ
+    // between implementations; host.net.tcpProbe replaces it.
+    expect(plugin.binaries).not.toContain("nc");
+    expect(plugin.net_allow).toEqual(["100.64.0.0/10"]);
   });
 
   it("does not accept a substring ARP match for a different guest address", () => {
@@ -165,6 +185,7 @@ describe("openbsd-vmd plugin", () => {
     const runs: RunCall[] = [];
     installMockHost({
       options: { ...defaultOptions, "openbsd-boot-timeout": 0.02 },
+      tcpProbe: probeOpen,
       run: (argv: string[]) => {
         runs.push({ argv });
         const joined = argv.join(" ");
@@ -184,6 +205,7 @@ describe("openbsd-vmd plugin", () => {
     const runs: RunCall[] = [];
     installMockHost({
       options: { ...defaultOptions, "openbsd-processors": 4 },
+      tcpProbe: probeOpen,
       run: (argv: string[]) => {
         runs.push({ argv });
         const joined = argv.join(" ");
@@ -206,6 +228,7 @@ describe("openbsd-vmd plugin", () => {
     const runs: RunCall[] = [];
     installMockHost({
       options: { ...defaultOptions, "openbsd-processors": 1 },
+      tcpProbe: probeOpen,
       run: (argv: string[]) => {
         runs.push({ argv });
         const joined = argv.join(" ");
@@ -227,6 +250,7 @@ describe("openbsd-vmd plugin", () => {
     const runs: RunCall[] = [];
     installMockHost({
       options: { ...defaultOptions },
+      tcpProbe: probeOpen,
       run: (argv: string[]) => {
         runs.push({ argv });
         const joined = argv.join(" ");
@@ -253,6 +277,7 @@ describe("openbsd-vmd plugin", () => {
     const runs: RunCall[] = [];
     installMockHost({
       options: { ...defaultOptions },
+      tcpProbe: probeOpen,
       run: (argv: string[]) => {
         runs.push({ argv });
         return { stdout: "", stderr: "", exit_code: 0 };
@@ -267,6 +292,7 @@ describe("openbsd-vmd plugin", () => {
   it("cleanupOrphans removes untracked disk directories only", () => {
     installMockHost({
       options: { ...defaultOptions },
+      tcpProbe: probeOpen,
       run: (argv: string[]) => {
         const joined = argv.join(" ");
         if (joined === "ls -1 /var/wsd/vms/openbsd") {
@@ -298,6 +324,7 @@ describe("openbsd-vmd plugin", () => {
     const runs: string[][] = [];
     installMockHost({
       options: { ...defaultOptions },
+      tcpProbe: probeOpen,
       run: (argv: string[]) => {
         runs.push(argv);
         const joined = argv.join(" ");

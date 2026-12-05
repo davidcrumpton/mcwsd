@@ -82,6 +82,46 @@ describe("mock-host", () => {
     expect(() => host.http.get("https://pve.example/api2/json")).toThrow(/refused port 443/);
   });
 
+  it("throws from host.net.tcpProbe when no handler is supplied", () => {
+    const host = buildMockHost();
+    expect(() => host.net.tcpProbe("10.0.0.5", 22)).toThrow(/no `tcpProbe` handler/);
+  });
+
+  it("refuses a hostname, because host.net does not resolve names", () => {
+    const host = buildMockHost({ tcpProbe: () => ({ open: true, address: "", elapsedMs: 0, reason: "" }) });
+    expect(() => host.net.tcpProbe("guest.example", 22)).toThrow(/literal IP address/);
+    expect(() => host.net.tcpProbe("10.0.0.5", 22)).not.toThrow();
+    expect(() => host.net.tcpProbe("fd00::5", 22)).not.toThrow();
+  });
+
+  it("refuses the destinations the Go host always refuses", () => {
+    const host = buildMockHost({ tcpProbe: () => ({ open: true, address: "", elapsedMs: 0, reason: "" }) });
+    for (const addr of ["127.0.0.1", "127.9.9.9", "::1", "169.254.169.254", "fe80::1", "224.0.0.1", "0.0.0.0"]) {
+      expect(() => host.net.tcpProbe(addr, 22)).toThrow(/refused/);
+    }
+    expect(() => host.net.tcpProbe("203.0.113.9", 22)).not.toThrow();
+  });
+
+  it("enforces net_allow, including a $flag entry", () => {
+    const host = buildMockHost({
+      options: { pool: "10.20.0.0/24, 192.168.5.0/24" },
+      netAllow: ["$pool"],
+      tcpProbe: () => ({ open: true, address: "", elapsedMs: 0, reason: "" }),
+    });
+    expect(host.net.tcpProbe("10.20.0.7", 22).open).toBe(true);
+    expect(host.net.tcpProbe("192.168.5.9", 22).open).toBe(true);
+    expect(() => host.net.tcpProbe("8.8.8.8", 53)).toThrow(/outside the declared net_allow list/);
+  });
+
+  it("permits nothing when a declared net_allow option is unset", () => {
+    const host = buildMockHost({
+      options: { pool: "" },
+      netAllow: ["$pool"],
+      tcpProbe: () => ({ open: true, address: "", elapsedMs: 0, reason: "" }),
+    });
+    expect(() => host.net.tcpProbe("10.20.0.7", 22)).toThrow(/outside the declared net_allow list/);
+  });
+
   it("queryEscape matches Go's url.QueryEscape, not encodeURIComponent", () => {
     // A space is "+" and "!" is escaped; encodeURIComponent would leave "!".
     expect(queryEscape("a b")).toBe("a+b");

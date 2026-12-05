@@ -632,14 +632,15 @@ function waitForSSH(ip: string, expectedHostname: string): void {
   const key = sshKey();
   const escalation = user === "root" ? "" : guestEscalation();
 
-  // Stage 1: the SSH port must accept a TCP connection.
+  // Stage 1: the SSH port must accept a TCP connection. host.net.tcpProbe
+  // replaces nc(1): the container address is assigned by Proxmox or supplied
+  // per workspace, so no binary and no address list is needed to check it.
   let lastWarn = Date.now();
   for (;;) {
     if (Date.now() > deadline) {
       throw new Error("timed out waiting for TCP " + ip + ":" + port + " to open");
     }
-    const res = host.run(["nc", "-z", "-w", "3", ip, String(port)]);
-    if (res.exit_code === 0) {
+    if (host.net.tcpProbe(ip, port, { timeoutMs: 3000 }).open) {
       break;
     }
     lastWarn = waitingWarn(lastWarn, "TCP " + ip + ":" + port + " to open");
@@ -737,7 +738,7 @@ const proxmoxLXCPlugin: RuntimePlugin = {
   version: "1.1.0",
   os: "linux",
   isolation: "container",
-  binaries: ["ssh", "nc", "cat", "test"],
+  binaries: ["ssh", "cat", "test"],
   // host.http may reach exactly the endpoint the operator configured: "$flag"
   // resolves to the host and port of that option's value, so changing
   // --proxmox-api-url changes the allow-list with it. No literal hostname is

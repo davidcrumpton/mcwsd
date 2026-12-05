@@ -130,6 +130,7 @@ functions via `host.options`):
 | `host.url.parse/canParse/resolve/searchParams/encode/decode/buildQuery` | Pure URL helpers, including a Go-compatible `encode` (a space becomes `+`) and `buildQuery([[name, value], ...])`. |
 | `host.path.join/dirname/basename/extname/normalize/resolve/isAbs` | Pure path algebra. |
 | `host.crypto.randomBytes/sha256/sha512/hmacSha256/base64*` | Hashing, HMAC, randomness (hex) and base64 (standard and URL-safe). |
+| `host.net.tcpProbe(host, port, { timeoutMs })` | TCP reachability probe returning `{ open, address, elapsedMs, reason }`. Connects and closes; sends nothing. `host` must be a literal IP. Gated by the plugin's `net_allow` (see below). |
 
 `host.run` never accepts shell strings — argv only — and rejects any binary
 outside the plugin's `binaries` list. That is the gate that makes a
@@ -144,7 +145,7 @@ it may reach in the manifest:
 ```js
 module.exports = {
   // ...
-  binaries: ["ssh", "nc"],              // no curl
+  binaries: ["ssh"],                    // no curl
   http_domains: ["$proxmox-api-url"],   // resolved from that option's value
   http_insecure_tls: true,              // permit per-request insecure_tls
 };
@@ -177,6 +178,48 @@ Two consequences worth knowing:
 `host.fetch` remains the right call for *downloading a file* (it verifies a
 checksum and an OpenPGP signature and returns a path); `host.http` is for
 *asking a question* and reading the response.
+
+### Waiting for a guest: `host.net.tcpProbe`, not `nc`
+
+A plugin that waits for a guest's SSH port uses `host.net.tcpProbe`:
+
+```js
+for (;;) {
+  if (Date.now() > deadline) throw new Error("timed out waiting for SSH on " + ip);
+  if (host.net.tcpProbe(ip, port, { timeoutMs: 3000 }).open) break;
+  host.sleep(2000);
+}
+```
+
+`nc -z -w 3` was the previous spelling, and it was three problems in one line:
+`nc` is not installed by default on every supported host, its flags differ
+between the BSD, OpenBSD, nmap-ncat and BusyBox implementations, and its exit
+code cannot distinguish "refused" from "binary missing". A probe reports
+`open` plus a `reason` (`refused`, `timeout`, `host-unreachable`, …), so a
+readiness loop can tell a booting guest from a broken plugin.
+
+The probe is a reachability check, not a channel: it connects, closes, and
+exchanges no bytes. Its gate is therefore shaped differently from
+`http_domains`:
+
+- `host` must be a **literal IP address**. `host.net` never resolves a name,
+  so there is no DNS round trip to an attacker-chosen server.
+- Loopback, link-local (which covers `169.254.169.254`), multicast,
+  broadcast and unspecified destinations are **refused unconditionally** —
+  even by a plugin that declares `0.0.0.0/0` — so a probe cannot map the
+  daemon's own listeners or reach a cloud metadata endpoint.
+- The optional `net_allow` list narrows the rest, and an unset `$flag` in it
+  permits nothing:
+
+```js
+module.exports = {
+  // ...
+  net_allow: ["100.64.0.0/10"],   // vmd(8) local-interface block
+};
+```
+
+Omit `net_allow` when the destination is genuinely dynamic (a container
+address assigned by a remote API); the unconditional denials still apply.
 
 ## Options bubble up to `--help`
 

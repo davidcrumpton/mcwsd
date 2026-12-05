@@ -19,6 +19,7 @@ const plugin = pluginModule as unknown as {
   binaries: string[];
   http_domains?: string[];
   http_insecure_tls?: boolean;
+  net_allow?: string[];
   options: { flag: string; type: string; default?: string }[];
   init: () => void;
   provision: (spec: Record<string, unknown>) => Record<string, unknown>;
@@ -169,6 +170,7 @@ function sshResponse(argv: string[]): { stdout: string; stderr: string; exit_cod
 interface Setup {
   calls: HTTPCall[];
   runs: RunCall[];
+  probes: Array<{ host: string; port: number }>;
 }
 
 /**
@@ -183,11 +185,17 @@ function setup(
 ): Setup {
   const calls: HTTPCall[] = [];
   const runs: RunCall[] = [];
+  const probes: Array<{ host: string; port: number }> = [];
 
   const mockOptions: MockHostOptions = {
     options: { ...defaultOptions, ...(opts.overrides ?? {}) },
     binaries: plugin.binaries,
     httpDomains: plugin.http_domains,
+    netAllow: plugin.net_allow,
+    tcpProbe: (host: string, port: number) => {
+      probes.push({ host, port });
+      return { open: true, address: host + ":" + String(port), elapsedMs: 1, reason: "" };
+    },
     http: (o) => {
       calls.push({
         url: o.url,
@@ -209,7 +217,7 @@ function setup(
     },
   };
   installMockHost(mockOptions);
-  return { calls, runs };
+  return { calls, runs, probes };
 }
 
 function findCall(calls: HTTPCall[], method: string, path: string): HTTPCall | undefined {
@@ -229,9 +237,12 @@ describe("proxmox-lxc plugin", () => {
     expect(plugin.name).toBe("proxmox-lxc");
     expect(plugin.os).toBe("linux");
     expect(plugin.isolation).toBe("container");
-    for (const b of ["ssh", "nc", "cat", "test"]) {
+    for (const b of ["ssh", "cat", "test"]) {
       expect(plugin.binaries).toContain(b);
     }
+    // nc(1) is gone: the SSH readiness check is host.net.tcpProbe, which needs
+    // no binary and no implementation-specific -z/-w flags.
+    expect(plugin.binaries).not.toContain("nc");
     // The API is reached in-process; curl must not be in the allow-list any
     // more, so the daemon cannot be made to spawn it.
     expect(plugin.binaries).not.toContain("curl");
@@ -370,7 +381,7 @@ describe("proxmox-lxc plugin", () => {
   });
 
   it("auto-assigns an IP from the shared pool and uses the pool gateway", () => {
-    const { calls } = setup({
+    const { calls, probes } = setup({
       overrides: { "ip-base-network": "192.168.1.200/24", "ip-pool-size": 50 },
     });
     const ipam = {
@@ -388,6 +399,8 @@ describe("proxmox-lxc plugin", () => {
     expect(ipam.gateway).toHaveBeenCalled();
     const create = findCall(calls, "POST", "/api2/json/nodes/pve1/lxc")!;
     expect(formOf(create).net0).toBe("name=eth0,bridge=vmbr0,ip=192.168.1.200/24,gw=192.168.1.1");
+    // Readiness is a host.net probe of the address just assigned, not nc(1).
+    expect(probes).toContainEqual({ host: "192.168.1.200", port: 22 });
   });
 
   it("destroys a container: stop, delete, and release the pooled IP", () => {

@@ -28,6 +28,7 @@
 
 import { vi } from "vitest";
 import * as nodeCrypto from "node:crypto";
+import * as nodeNet from "node:net";
 import * as nodePath from "node:path";
 import type {
   CommandResult,
@@ -36,6 +37,7 @@ import type {
   HTTPResponse,
   HostURLObject,
   HostURLSearchParams,
+  TCPProbeResult,
 } from "../types/mcwsd-runtime";
 
 export interface MockHostOptions {
@@ -54,6 +56,20 @@ export interface MockHostOptions {
   httpDomains?: string[];
   /** Handler for host.http. When omitted, every host.http call throws. */
   http?: (opts: HTTPRequestOptions) => HTTPResponse;
+  /**
+   * The plugin's declared `net_allow` list. When supplied, host.net.tcpProbe
+   * refuses a destination outside it and refuses the addresses the Go host
+   * always refuses (loopback, link-local, multicast, unspecified), exactly as
+   * production does.
+   */
+  netAllow?: string[];
+  /**
+   * Handler for host.net.tcpProbe. When omitted, every probe reports
+   * `open: false` with reason "unreachable", so a plugin's retry loop keeps
+   * looping and its deadline is what the test observes — not a silent success
+   * that would hide a missing stub.
+   */
+  tcpProbe?: (host: string, port: number, opts?: { timeoutMs?: number }) => TCPProbeResult;
   /** Override the per-workspace address allocation. */
   allocate?: (id: string) => string;
   /** Body returned by host.fetch. Defaults to a plausible archive path. */
@@ -137,6 +153,119 @@ function resolveHTTPGate(
     }
   }
   return { hosts, ports };
+}
+
+/** True when the string is a literal IPv4 or IPv6 address. host.net accepts
+ *  nothing else: it never resolves a name, in the mock or in production. */
+export function isLiteralIP(value: string): boolean {
+  const v = value.trim();
+  if (nodeNet.isIP(v) !== 0) return true;
+  // net.isIP rejects a bracketed IPv6 literal, which a plugin may pass through
+  // from a URL's hostname component.
+  const bracketed = /^\[(.+)]$/.exec(v);
+  return bracketed !== null && nodeNet.isIP(bracketed[1]) === 6;
+}
+
+/** The unconditional denials, mirroring netAllow.checkDestination in Go. They
+ *  hold even when net_allow covers the address, because "0.0.0.0/0" is not
+ *  consent to probe the daemon's own listeners or a metadata endpoint. */
+export function deniedDestination(value: string): string {
+  const v = value.trim().replace(/^\[(.+)]$/, "$1");
+  const ip = nodeNet.isIP(v);
+  if (ip === 0) return "not an IP address";
+  const addr = v.toLowerCase();
+  if (ip === 4) {
+    const [a, b] = addr.split(".").map((n) => Number(n));
+    if (a === 127) return "loopback";
+    if (a === 169 && b === 254) return "link-local";
+    if (a >= 224 && a <= 239) return "multicast";
+    if (a === 255 && b === 255) return "broadcast";
+    if (a === 0) return "unspecified";
+    return "";
+  }
+  if (addr === "::1") return "loopback";
+  if (addr === "::") return "unspecified";
+  if (/^fe[89ab]/.test(addr)) return "link-local";
+  if (/^ff/.test(addr)) return "multicast";
+  return "";
+}
+
+/** Parse "10.0.0.0/24", "10.0.0.7" or "::1" into a range test. */
+function cidrTest(entry: string): ((addr: string) => boolean) | undefined {
+  const value = entry.trim();
+  if (value === "") return undefined;
+  const slash = value.indexOf("/");
+  if (slash < 0) {
+    const want = normalizeIP(value);
+    if (want === "") return undefined;
+    return (addr) => normalizeIP(addr) === want;
+  }
+  const base = normalizeIP(value.slice(0, slash));
+  const bits = Number(value.slice(slash + 1));
+  if (base === "" || !Number.isInteger(bits)) return undefined;
+  const width = nodeNet.isIP(base) === 4 ? 32 : 128;
+  if (bits < 0 || bits > width) return undefined;
+  const baseNum = ipToBigInt(base);
+  const one = BigInt(1);
+  const mask = ((one << BigInt(bits)) - one) << BigInt(width - bits);
+  return (addr) => {
+    const norm = normalizeIP(addr);
+    if (norm === "" || nodeNet.isIP(norm) !== nodeNet.isIP(base)) return false;
+    return (ipToBigInt(norm) & mask) === (baseNum & mask);
+  };
+}
+
+function normalizeIP(value: string): string {
+  const v = value.trim().replace(/^\[(.+)]$/, "$1");
+  return nodeNet.isIP(v) === 0 ? "" : v;
+}
+
+function ipToBigInt(addr: string): bigint {
+  const buf = nodeNet.isIP(addr) === 4 ? Buffer.from(addr.split(".").map((n) => Number(n))) : ipv6Bytes(addr);
+  let out = BigInt(0);
+  for (const byte of buf) out = (out << BigInt(8)) | BigInt(byte);
+  return out;
+}
+
+/** Expand a canonical IPv6 address to its 16 bytes. net.isIP has already
+ *  validated the shape, so this only has to handle "::" compression. */
+function ipv6Bytes(addr: string): Buffer {
+  const [head, tail = ""] = addr.split("::");
+  const left = head === "" ? [] : head.split(":");
+  const right = tail === "" ? [] : tail.split(":");
+  const groups = [...left, ...new Array(8 - left.length - right.length).fill("0"), ...right];
+  const bytes = Buffer.alloc(16);
+  groups.forEach((group, i) => {
+    const n = parseInt(group === "" ? "0" : group, 16);
+    bytes.writeUInt16BE(n, i * 2);
+  });
+  return bytes;
+}
+
+/** Resolve `net_allow` entries against the operator's options, mirroring the Go
+ *  host: a declared list whose option is unset permits nothing. */
+function resolveNetGate(
+  entries: string[],
+  options: Record<string, unknown>,
+): { contains: (addr: string) => boolean } {
+  const tests: Array<(addr: string) => boolean> = [];
+  const addValue = (raw: string): void => {
+    for (const field of raw.split(/[,\s]+/)) {
+      const test = cidrTest(field);
+      if (test) tests.push(test);
+    }
+  };
+  for (const entry of entries) {
+    const ref = entry.trim();
+    if (ref === "") continue;
+    if (ref.startsWith("$")) {
+      const value = options[ref.slice(1)];
+      if (typeof value === "string") addValue(value);
+      continue;
+    }
+    addValue(ref);
+  }
+  return { contains: (addr) => tests.some((t) => t(addr)) };
 }
 
 function urlObject(u: URL): HostURLObject {
@@ -256,6 +385,42 @@ export function buildMockHost(options: MockHostOptions = {}): Host {
   const envMap = options.env ?? {};
   const fetchBody = options.fetch === undefined ? DEFAULT_FETCH : options.fetch;
 
+  const netGate = options.netAllow ? resolveNetGate(options.netAllow, options.options ?? {}) : undefined;
+  const probeImpl = options.tcpProbe;
+  const tcpProbe = (host: string, port: number, opts?: { timeoutMs?: number }): TCPProbeResult => {
+    if (!isLiteralIP(host)) {
+      throw new Error(
+        "mock-host: host.net.tcpProbe requires a literal IP address (host.net does not resolve names), got " +
+          JSON.stringify(host),
+      );
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error("mock-host: host.net.tcpProbe port out of range: " + String(port));
+    }
+    const denied = deniedDestination(host);
+    if (denied !== "") {
+      throw new Error("mock-host: host.net.tcpProbe refused " + host + ": " + denied);
+    }
+    if (netGate && !netGate.contains(host)) {
+      throw new Error(
+        "mock-host: host.net.tcpProbe refused " +
+          host +
+          ", which is outside the declared net_allow list " +
+          JSON.stringify(options.netAllow),
+      );
+    }
+    if (!probeImpl) {
+      throw new Error(
+        "mock-host: host.net.tcpProbe(" +
+          JSON.stringify(host) +
+          ", " +
+          String(port) +
+          ") was called but no `tcpProbe` handler was supplied to buildMockHost/installMockHost",
+      );
+    }
+    return probeImpl(host, port, opts);
+  };
+
   return {
     run,
     sleep: vi.fn(() => {}),
@@ -284,6 +449,9 @@ export function buildMockHost(options: MockHostOptions = {}): Host {
       post: (url, headers, body) => httpRequest({ url, method: "POST", headers, body }),
       put: (url, headers, body) => httpRequest({ url, method: "PUT", headers, body }),
       patch: (url, headers, body) => httpRequest({ url, method: "PATCH", headers, body }),
+    },
+    net: {
+      tcpProbe,
     },
     url: {
       parse: (href, base) => urlObject(new URL(href, base)),
