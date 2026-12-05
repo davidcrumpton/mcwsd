@@ -209,13 +209,25 @@ HOME_DAEMONS = [
 # place to teach the harness a new host.
 FIXED_VMS = [
     # name,     ssh host,   dport, esc,    token_cmd (run on the VM, prints the token)
-    ("netbsd",  "netbsd",   8060,  "sudo", "cat /etc/mcwsd.token"),
-    # openwsd binds 0.0.0.0:8080 but keeps no MCWSD_TOKEN in rc.d/mcwsd or
-    # rc.conf.local -- the daemon generates one at startup -- so it cannot be
-    # read here. Empty token_cmd => SKIP with a clear reason.
-    ("openwsd", "openwsd",  8080,  "doas", ""),
+    # netbsd's /etc/rc.d/mcwsd passes no --port, so the daemon uses its own
+    # default (8080). It is NOT 8060: that is the *home* daemon convention on
+    # bbgamer, and a hand-started console daemon with `--port 8060` was the only
+    # thing that ever listened there. Observed 2026-12-05 on a fresh start.
+    ("netbsd",  "netbsd",   8080,  "sudo", "cat /etc/mcwsd.token"),
+    # openwsd binds 0.0.0.0:8080 and keeps its admin token in an OpenBSD login
+    # class, /etc/login.conf.d/mcwsd (`setenv=MCWSD_TOKEN=...`), which rc.subr's
+    # `daemon -u _wsd` applies to the process environment -- that is where
+    # `auth_token_set=true` comes from. It is not in rc.conf.local.
+    ("openwsd", "openwsd",  8080,  "doas",
+     "sed -n 's/.*setenv=MCWSD_TOKEN=\\([^:]*\\).*/\\1/p' /etc/login.conf.d/mcwsd"),
     ("illumos", "illumos",  9080,  "sudo", "sed -n 's/^MCWSD_TOKEN=//p' /etc/mcwsd/env"),
-    ("vnetbsd", "vnetbsd",  8060,  "doas", "sed -n 's/.*MCWSD_TOKEN=//p' /etc/rc.conf"),
+    # vnetbsd runs freebsd-jail on the port its rc.d default names
+    # (`mcwsd_port:=9080`), not 8060. Verified on the listening socket
+    # 2026-12-05: 8060 refused, 9080 answered. Its admin token is the
+    # `mcwsd_token` rc.conf variable (rc.d exports it as MCWSD_TOKEN); it is
+    # not in /usr/local/etc/wsd/env, which only carries the forge tokens.
+    ("vnetbsd", "vnetbsd",  9080,  "doas",
+     "sed -n 's/^mcwsd_token=\"\\(.*\\)\"/\\1/p' /etc/rc.conf"),
     ("freebsd", "freebsd",  9080,  "sudo", "sed -n 's/.*MCWSD_TOKEN=//p' /etc/wsd/env"),
 ]
 
@@ -633,9 +645,12 @@ def read_vm_token(jump, host, esc, token_cmd, *, timeout=30):
     if not token_cmd:
         return ""
     encoded = base64.b64encode(token_cmd.encode()).decode()
+    # OpenBSD has no base64(1); it carries the same decoder in openssl(1). Try
+    # the portable name first so a failure there falls through to openssl
+    # instead of silently feeding `sh` an empty script.
     remote = (
         f"ssh -o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new {host} "
-        f"\"{esc} -n sh -c 'echo {encoded} | base64 -d | sh'\""
+        f"\"{esc} -n sh -c 'echo {encoded} | {{ base64 -d 2>/dev/null || openssl base64 -d -A; }} | sh'\""
     )
     rc, out = ssh(jump, remote, timeout=timeout)
     if rc != 0:
