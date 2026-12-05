@@ -402,6 +402,7 @@ function copyHostResolvConf(jailRoot) {
     throw new Error("failed to write jail resolv.conf");
   }
 }
+const notMountedRE = /not a file system root directory|not a mount point|not mounted|no such file or directory|not a directory/i;
 function unmountJailRoot(jailRoot, strict) {
   const mounts = [
     jailRoot + "/workspace/repo",
@@ -409,16 +410,23 @@ function unmountJailRoot(jailRoot, strict) {
     jailRoot + "/tmp",
     jailRoot + "/dev"
   ];
+  const stuck = [];
   for (const mp of mounts) {
     if (!pathExists(mp)) continue;
     const res = host.run(escalate(["umount", "-f", mp]));
-    if (strict && res.exit_code !== 0) {
-      throw new Error("failed to unmount " + mp + ", refusing to remove the jail root: " + str(res.stderr).trim());
-    }
+    if (res.exit_code === 0 || notMountedRE.test(str(res.stderr))) continue;
+    stuck.push("failed to unmount " + mp + ": " + str(res.stderr).trim());
+  }
+  if (strict && stuck.length > 0) {
+    throw new Error(stuck.join("; ") + ", refusing to remove the jail root " + jailRoot);
   }
 }
 function removeJailRoot(jailRoot) {
-  const res = host.run(escalate(["rm", "-rf", jailRoot]));
+  let res = host.run(escalate(["rm", "-rf", jailRoot]));
+  if (res.exit_code !== 0) {
+    host.run(escalate(["chflags", "-R", "0", jailRoot]));
+    res = host.run(escalate(["rm", "-rf", jailRoot]));
+  }
   if (res.exit_code !== 0) {
     throw new Error("failed to remove jail root " + jailRoot + ": " + str(res.stderr).trim());
   }
@@ -700,7 +708,7 @@ function handleFor(jailName, workDir, vnetInterface) {
 const freebsdJailPlugin = {
   name: "freebsd-jail",
   description: "FreeBSD jails, driven through jail(8)/jexec(8)",
-  version: "1.0.0",
+  version: "1.0.1",
   os: "freebsd",
   isolation: "jail",
   binaries: [
@@ -710,6 +718,7 @@ const freebsdJailPlugin = {
     "tar",
     "chroot",
     "umount",
+    "chflags",
     "rm",
     "mkdir",
     "chmod",

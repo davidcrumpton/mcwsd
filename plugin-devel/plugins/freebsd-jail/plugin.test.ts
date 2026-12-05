@@ -278,6 +278,120 @@ describe("freebsd-jail plugin", () => {
     expect(released).toContain(instanceID);
   });
 
+  // Regression: a jail provisioned by this release has no host-/tmp mount, and
+  // a shared-mode jail with no workspace mount has no nullfs at all — only
+  // devfs. umount(8) therefore answers "not a file system root directory" for
+  // most of unmountJailRoot's fixed list, and destroy used to turn that into
+  // "refusing to remove the jail root": the root, its devfs mount and its
+  // address were left behind on every single destroy.
+  it("destroys a jail whose candidate mount points are not mounted", () => {
+    const runs: RunCall[] = [];
+    const released: string[] = [];
+    installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "mdo" || argv[0] === "sudo" || argv[0] === "doas" ? argv.slice(1) : argv;
+        if (eff[0] === "umount") {
+          // Only the workspace nullfs is real; /tmp, /cache and /dev are not
+          // mount points for this jail.
+          if (eff[2] === jailRoot + "/workspace/repo") {
+            return { stdout: "", stderr: "", exit_code: 0 };
+          }
+          return {
+            stdout: "",
+            stderr: "umount: " + eff[2] + ": not a file system root directory",
+            exit_code: 1,
+          };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: { release: (id: string) => void } } }).host.ipam.release = (id) => released.push(id);
+
+    expect(() => plugin.destroyByID(jailName)).not.toThrow();
+    // Every candidate was still attempted, including /dev after the earlier
+    // "failures", so no mount outlives the root it belongs to.
+    const umounts = runs.map((r) => r.argv.join(" ")).filter((c) => c.indexOf("umount -f") !== -1);
+    expect(umounts).toContain("mdo umount -f " + jailRoot + "/tmp");
+    expect(umounts).toContain("mdo umount -f " + jailRoot + "/dev");
+    expect(runs.some((r) => r.argv.join(" ") === "mdo rm -rf " + jailRoot)).toBe(true);
+    expect(released).toContain(instanceID);
+  });
+
+  // Regression: the base template ships FreeBSD's schg flags (ld-elf.so.1),
+  // tar -xp restores them, and rm -rf cannot unlink an immutable file even as
+  // root. destroy used to fail with EPERM there, after the jail was stopped,
+  // leaving the root, the state entry and the address behind.
+  it("clears immutable flags and retries when rm cannot unlink the jail root", () => {
+    const runs: RunCall[] = [];
+    const released: string[] = [];
+    let flagsCleared = false;
+    installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "mdo" || argv[0] === "sudo" || argv[0] === "doas" ? argv.slice(1) : argv;
+        if (eff[0] === "chflags") {
+          flagsCleared = true;
+          return { stdout: "", stderr: "", exit_code: 0 };
+        }
+        if (eff[0] === "rm" && eff[1] === "-rf" && eff[2] === jailRoot && !flagsCleared) {
+          return {
+            stdout: "",
+            stderr: "rm: " + jailRoot + "/libexec/ld-elf.so.1: Operation not permitted",
+            exit_code: 1,
+          };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: { release: (id: string) => void } } }).host.ipam.release = (id) => released.push(id);
+
+    expect(() => plugin.destroyByID(jailName)).not.toThrow();
+    const joined = runs.map((r) => r.argv.join(" "));
+    expect(joined).toContain("mdo chflags -R 0 " + jailRoot);
+    // The retry comes after the flag clear, and it is what makes the root go.
+    expect(joined.lastIndexOf("mdo rm -rf " + jailRoot)).toBeGreaterThan(joined.indexOf("mdo chflags -R 0 " + jailRoot));
+    expect(released).toContain(instanceID);
+  });
+
+  it("does not run chflags when the jail root removes cleanly", () => {
+    const runs: RunCall[] = [];
+    installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.destroyByID(jailName);
+    expect(runs.some((r) => r.argv.includes("chflags"))).toBe(false);
+  });
+
+  it("refuses to remove a jail root whose mount will not unmount", () => {
+    const runs: RunCall[] = [];
+    const released: string[] = [];
+    installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "mdo" || argv[0] === "sudo" || argv[0] === "doas" ? argv.slice(1) : argv;
+        if (eff[0] === "umount" && eff[2] === jailRoot + "/workspace/repo") {
+          return { stdout: "", stderr: "umount: " + eff[2] + ": Device busy", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: { release: (id: string) => void } } }).host.ipam.release = (id) => released.push(id);
+
+    expect(() => plugin.destroyByID(jailName)).toThrow(/refusing to remove the jail root/);
+    // The root is a live mount of tenant data: it must not be rm -rf'd, and its
+    // address must not be handed to the next workspace.
+    expect(runs.some((r) => r.argv.join(" ") === "mdo rm -rf " + jailRoot)).toBe(false);
+    expect(released).not.toContain(instanceID);
+  });
+
   it("never runs bare 'mount' during destroy (L2)", () => {
     // unmountJailRoot used to call host.run(["mount"]) and discard the output.
     // Nothing read it, so it was a privileged no-op on every destroy; "mount"

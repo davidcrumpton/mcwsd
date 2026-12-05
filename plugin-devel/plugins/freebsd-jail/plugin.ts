@@ -568,6 +568,18 @@ function copyHostResolvConf(jailRoot: string): void {
 // the root is still in use and must not be deleted. The provision-time call is
 // best-effort: it runs before the root is repopulated, and a leftover mount
 // there is cleared by the extraction that follows.
+//
+// The list is a superset of what any release mounts, not a list of the mounts
+// that exist right now: <root>/tmp is in it only because releases before the
+// host-/tmp removal mounted it there, and <root>/workspace/repo is absent from
+// a jail provisioned without a workspace mount. umount(8) answers a path that
+// is not a mount point with "not a file system root directory" (or "not
+// mounted", or ENOENT if a concurrent destroy already cleared it). That is the
+// expected answer for a superset entry and means "nothing to unmount" — it must
+// not be read as "still in use", or every destroy of a jail without a
+// host-/tmp mount fails, leaving the root and its address behind.
+const notMountedRE = /not a file system root directory|not a mount point|not mounted|no such file or directory|not a directory/i;
+
 function unmountJailRoot(jailRoot: string, strict?: boolean): void {
   const mounts = [
     jailRoot + "/workspace/repo",
@@ -575,17 +587,33 @@ function unmountJailRoot(jailRoot: string, strict?: boolean): void {
     jailRoot + "/tmp",
     jailRoot + "/dev",
   ];
+  const stuck: string[] = [];
   for (const mp of mounts) {
     if (!pathExists(mp)) continue;
     const res = host.run(escalate(["umount", "-f", mp]));
-    if (strict && res.exit_code !== 0) {
-      throw new Error("failed to unmount " + mp + ", refusing to remove the jail root: " + str(res.stderr).trim());
-    }
+    if (res.exit_code === 0 || notMountedRE.test(str(res.stderr))) continue;
+    // A real failure (a busy mount, say) is collected rather than thrown so the
+    // remaining mounts are still cleared; the root is not removed either way.
+    stuck.push("failed to unmount " + mp + ": " + str(res.stderr).trim());
+  }
+  if (strict && stuck.length > 0) {
+    throw new Error(stuck.join("; ") + ", refusing to remove the jail root " + jailRoot);
   }
 }
 
 function removeJailRoot(jailRoot: string): void {
-  const res = host.run(escalate(["rm", "-rf", jailRoot]));
+  let res = host.run(escalate(["rm", "-rf", jailRoot]));
+  if (res.exit_code !== 0) {
+    // A FreeBSD base system marks /libexec/ld-elf.so.1 (and a few neighbours)
+    // schg — system-immutable — and tar -xp restores those flags into the jail
+    // root. An immutable file cannot be unlinked even by root, so rm -rf stops
+    // with EPERM and the root survives the destroy: the workspace's state entry
+    // and its address leak with it. Clear the flags and retry once. This runs
+    // only after rm has already started deleting, so it never touches a path
+    // the removal was not going to reach anyway.
+    host.run(escalate(["chflags", "-R", "0", jailRoot]));
+    res = host.run(escalate(["rm", "-rf", jailRoot]));
+  }
   if (res.exit_code !== 0) {
     throw new Error("failed to remove jail root " + jailRoot + ": " + str(res.stderr).trim());
   }
@@ -970,11 +998,11 @@ function handleFor(jailName: string, workDir: string, vnetInterface: string): Ha
 const freebsdJailPlugin: RuntimePlugin = {
   name: "freebsd-jail",
   description: "FreeBSD jails, driven through jail(8)/jexec(8)",
-  version: "1.0.0",
+  version: "1.0.1",
   os: "freebsd",
   isolation: "jail",
   binaries: [
-    "jail", "jexec", "jls", "tar", "chroot", "umount", "rm", "mkdir",
+    "jail", "jexec", "jls", "tar", "chroot", "umount", "chflags", "rm", "mkdir",
     "chmod", "chown", "cat", "test", "ls", "tee", "cp",
     "mdo", "sudo", "doas",
   ],
