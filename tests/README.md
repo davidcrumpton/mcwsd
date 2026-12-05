@@ -159,3 +159,31 @@ venv/bin/python -m unittest tests.test_live -v
 Without `MCWSD_LIVE_REPO` the live tests use a blank workspace, which needs no
 forge credentials. They provision real workspaces and destroy them in
 `addCleanup`, including when an assertion fails.
+
+### Running the live tests from your LLMCF config
+
+The four values above are the same ones the `wsd` plugin already keeps, under
+different names. `run_live_full_test.py` reads them from
+`~/.config/llmcf/plugins.json` (layered over `plugin_options` in `config.json`
+and the plugin manifest defaults) and runs the live stages with them:
+
+```sh
+tests/run_live_full_test.py --check     # probe the daemon, change nothing
+tests/run_live_full_test.py --print     # show the resolved values
+tests/run_live_full_test.py             # CLI full-test (prepare .. destroy)
+tests/run_live_full_test.py --all       # offline suite + full-test + tests.test_live
+eval "$(tests/run_live_full_test.py --print)"   # or export into this shell
+```
+
+| LLMCF option | exported as |
+|--------------|-------------|
+| `wsd_base_url` | `MCWSD_BASE_URL`, `MCWSD_LIVE_BASE_URL` |
+| `wsd_token` | `MCWSD_TOKEN`, `MCWSD_LIVE_TOKEN` |
+| `wsd_timeout_seconds` | `MCWSD_TIMEOUT` |
+| `wsd_provision_timeout_seconds` | `MCWSD_PROVISION_TIMEOUT`, `MCWSD_LIVE_TIMEOUT` |
+
+`wsd_token: "env:MCWSD_TOKEN"` works here too. If several plugin instances
+disagree about the daemon, the script refuses to guess and lists them; pick one
+with `--instance wsd.wsd`. Exit codes: `0` passed, `1` a stage failed, `2` the
+config could not be resolved, `3` the daemon is unreachable or rejected the
+token. It is not collected by `python -m tests` (the pattern is `test_*.py`).
