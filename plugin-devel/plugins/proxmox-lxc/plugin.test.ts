@@ -371,4 +371,100 @@ describe("proxmox-lxc plugin", () => {
     installMockHost({ options: { ...defaultOptions, "proxmox-ip-address": "not-a-cidr" } });
     expect(() => plugin.provision({ workspace_id: "bad", work_dir: "/w" })).toThrow(/CIDR|invalid/);
   });
+
+  it("keeps the API token off argv and sends it on stdin", () => {
+    const runs: Array<{ argv: string[]; stdin?: string }> = [];
+    const token = "root@pam!wsd=super-secret-token";
+    installMockHost({
+      options: { ...defaultOptions, "proxmox-ip-address": "192.168.1.50/24" },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        if (argv[0] === "curl") return apiResponse(argv);
+        if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { env: unknown } }).host.env = (name: string) =>
+      name === "PVE_API_TOKEN" ? token : "";
+
+    plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" });
+
+    const curls = runs.filter((r) => r.argv[0] === "curl");
+    expect(curls.length).toBeGreaterThan(0);
+    for (const c of curls) {
+      expect(c.argv.join(" ")).not.toContain(token);
+      expect(c.argv).toContain("-K");
+      expect(c.stdin).toContain("Authorization: PVEAPIToken=" + token);
+    }
+  });
+
+  it("rolls back a failed provision without registering a token-bearing undo step", () => {
+    const runs: Array<{ argv: string[]; stdin?: string }> = [];
+    const token = "root@pam!wsd=super-secret-token";
+    const onFail = vi.fn();
+    installMockHost({
+      options: { ...defaultOptions, "proxmox-ip-address": "192.168.1.50/24" },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        if (argv[0] === "curl") {
+          // Every task reports failure, so provision throws downstream of create.
+          if (url(argv).indexOf("/tasks/") !== -1) {
+            return { stdout: '{"data":{"status":"stopped","exitstatus":"ERROR"}}', stderr: "", exit_code: 0 };
+          }
+          return apiResponse(argv);
+        }
+        if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { env: unknown; onFail: unknown } }).host.env = (name: string) =>
+      name === "PVE_API_TOKEN" ? token : "";
+    (globalThis as unknown as { host: { onFail: unknown } }).host.onFail = onFail;
+
+    expect(() => plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" })).toThrow();
+
+    // No undo step, so core's unwind can never log a token-bearing argv.
+    expect(onFail).not.toHaveBeenCalled();
+    // The rollback still ran, authenticated on stdin.
+    const deletes = runs.filter((r) => r.argv[0] === "curl" && curlMethod(r.argv) === "DELETE");
+    expect(deletes.length).toBeGreaterThan(0);
+    for (const d of deletes) {
+      expect(d.argv.join(" ")).not.toContain(token);
+      expect(d.stdin).toContain("PVEAPIToken=" + token);
+    }
+  });
+
+  it("returns the pooled address when the create call itself fails", () => {
+    const ipam = {
+      allocate: vi.fn(() => "192.168.1.210/24"),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    installMockHost({
+      options: {
+        ...defaultOptions,
+        "proxmox-ip-address": "",
+        "ip-base-network": "192.168.1.200/24",
+        "ip-pool-size": 50,
+      },
+      run: (argv: string[]) => {
+        if (argv[0] === "curl") {
+          // The container-creation POST never reaches the API.
+          if (curlMethod(argv) === "POST" && url(argv).indexOf("/nodes/pve1/lxc") !== -1) {
+            return { stdout: "", stderr: "curl: (7) Failed to connect", exit_code: 7 };
+          }
+          return apiResponse(argv);
+        }
+        if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+
+    expect(() => plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" })).toThrow();
+    expect(ipam.allocate).toHaveBeenCalledWith("ws-abc");
+    expect(ipam.release).toHaveBeenCalledWith("ws-abc");
+  });
 });

@@ -189,6 +189,19 @@ function isIPv4(addr: string): boolean {
   return true;
 }
 
+// isCIDRIPv4 matches "address/prefix" with a valid prefix length. Core's IPAM
+// hands pooled addresses out in this form (addr/prefix), and FreeBSD's
+// ip4.addr accepts it, so the shared-mode validator must accept it too.
+function isCIDRIPv4(addr: string): boolean {
+  const slash = addr.indexOf("/");
+  if (slash < 0) return false;
+  const prefix = addr.slice(slash + 1);
+  if (!/^\d{1,2}$/.test(prefix)) return false;
+  const p = parseInt(prefix, 10);
+  if (p < 0 || p > 32) return false;
+  return isIPv4(addr.slice(0, slash));
+}
+
 function validateIP4Address(addr: string): void {
   if (addr === "") {
     throw new Error("freebsd jail ip4 address is required (set ip4_address in the prepare request or -freebsd-ip4-address)");
@@ -755,75 +768,92 @@ const freebsdJailPlugin: RuntimePlugin = {
 
     // Auto-assign an IP from the shared pool when one is configured and no
     // explicit address was supplied.
+    let allocated = false;
     if (ip4 === "" && hasIPPool()) {
       const assigned = host.ipam.allocate(workspaceID);
       ip4 = assigned;
+      allocated = true;
       if (gateway === "" && mode === "vnet") {
         gateway = host.ipam.gateway();
       }
     }
 
-    validateReleaseName(releaseName);
-    if (mode === "") {
-      mode = "shared";
-    }
-    if (mode !== "shared" && mode !== "vnet") {
-      throw new Error("unsupported freebsd jail network mode " + JSON.stringify(mode) + " (want shared or vnet)");
-    }
-    if (mode === "vnet") {
-      if (ip4 !== "") {
-        validateVNETIP4Address(ip4);
-        validateIP4Address(gateway);
-        if (dnsServers().length === 0) {
-          throw new Error("static freebsd VNET requires explicit DNS servers");
-        }
-      } else if (gateway !== "") {
-        throw new Error("freebsd VNET gateway provided without an IPv4 address; provide a CIDR address or omit both for DHCP");
+    // Everything past the allocation can fail; a failed provision must hand the
+    // pooled address back, or repeated attempts exhaust the pool permanently.
+    try {
+      validateReleaseName(releaseName);
+      if (mode === "") {
+        mode = "shared";
       }
+      if (mode !== "shared" && mode !== "vnet") {
+        throw new Error("unsupported freebsd jail network mode " + JSON.stringify(mode) + " (want shared or vnet)");
+      }
+      if (mode === "vnet") {
+        if (ip4 !== "") {
+          validateVNETIP4Address(ip4);
+          validateIP4Address(gateway);
+          if (dnsServers().length === 0) {
+            throw new Error("static freebsd VNET requires explicit DNS servers");
+          }
+        } else if (gateway !== "") {
+          throw new Error("freebsd VNET gateway provided without an IPv4 address; provide a CIDR address or omit both for DHCP");
+        }
+      }
+      if (mode === "vnet") {
+        validateInterfaceName(iface);
+      } else if (ip4 === "") {
+        // DHCP: the jail inherits the host's addresses.
+      } else {
+        validateInterfaceName(iface);
+        // ip4.addr accepts an optional /prefix, and core's IPAM hands pooled
+        // addresses out as "addr/prefix", so shared mode must accept both
+        // forms. validateIP4Address stays strict for the VNET gateway, which
+        // must be a bare address.
+        if (!isIPv4(ip4) && !isCIDRIPv4(ip4)) {
+          throw new Error("invalid freebsd jail IPv4 address " + JSON.stringify(ip4));
+        }
+      }
+
+      const jailName = "wsd-" + workspaceID;
+      const jibName = jibNameForJail(jailName);
+      const vnetInterface = "e0b_" + jibName;
+
+      const jailRoot = jailRootPath(jailName);
+      validateJailRoot(jailRoot);
+
+      let workspaceHostDir = "";
+      if (str(spec.workspace_base_path) !== "") {
+        workspaceHostDir = str(spec.workspace_base_path) + "/" + workspaceID;
+      }
+
+      const rootExisted = pathExists(jailRoot);
+      const baseArchive = ensureBaseArchive(releaseName);
+
+      populateJailRoot(jailRoot, baseArchive);
+      if (!rootExisted) {
+        // Undo the root removal if anything downstream fails.
+        host.onFail(escalate(["rm", "-rf", jailRoot]));
+      }
+
+      ensureJailMountPoints(jailRoot, str(spec.work_dir), str(spec.cache_mount_path), workspaceHostDir);
+
+      const config = buildJailConfig(jailName, jailRoot, mode, iface, ip4, gateway, str(spec.work_dir), str(spec.cache_mount_path), workspaceHostDir);
+      writeJailConfig(jailName, config);
+      host.onFail(["rm", "-f", jailConfigPath(jailName)]);
+
+      host.onFail(escalate(["jail", "-r", jailName]));
+      const start = host.run(escalate(["jail", "-c", "-f", jailConfigPath(jailName)]));
+      if (start.exit_code !== 0) {
+        throw new Error("failed to start jail: " + start.stderr);
+      }
+
+      return handleFor(jailName, str(spec.work_dir), vnetInterface);
+    } catch (e) {
+      if (allocated) {
+        host.ipam.release(workspaceID);
+      }
+      throw e;
     }
-    if (mode === "vnet") {
-      validateInterfaceName(iface);
-    } else if (ip4 === "") {
-      // DHCP: the jail inherits the host's addresses.
-    } else {
-      validateInterfaceName(iface);
-      validateIP4Address(ip4);
-    }
-
-    const jailName = "wsd-" + workspaceID;
-    const jibName = jibNameForJail(jailName);
-    const vnetInterface = "e0b_" + jibName;
-
-    const jailRoot = jailRootPath(jailName);
-    validateJailRoot(jailRoot);
-
-    let workspaceHostDir = "";
-    if (str(spec.workspace_base_path) !== "") {
-      workspaceHostDir = str(spec.workspace_base_path) + "/" + workspaceID;
-    }
-
-    const rootExisted = pathExists(jailRoot);
-    const baseArchive = ensureBaseArchive(releaseName);
-
-    populateJailRoot(jailRoot, baseArchive);
-    if (!rootExisted) {
-      // Undo the root removal if anything downstream fails.
-      host.onFail(escalate(["rm", "-rf", jailRoot]));
-    }
-
-    ensureJailMountPoints(jailRoot, str(spec.work_dir), str(spec.cache_mount_path), workspaceHostDir);
-
-    const config = buildJailConfig(jailName, jailRoot, mode, iface, ip4, gateway, str(spec.work_dir), str(spec.cache_mount_path), workspaceHostDir);
-    writeJailConfig(jailName, config);
-    host.onFail(["rm", "-f", jailConfigPath(jailName)]);
-
-    host.onFail(escalate(["jail", "-r", jailName]));
-    const start = host.run(escalate(["jail", "-c", "-f", jailConfigPath(jailName)]));
-    if (start.exit_code !== 0) {
-      throw new Error("failed to start jail: " + start.stderr);
-    }
-
-    return handleFor(jailName, str(spec.work_dir), vnetInterface);
   },
 
   destroy(handle: Handle): void {

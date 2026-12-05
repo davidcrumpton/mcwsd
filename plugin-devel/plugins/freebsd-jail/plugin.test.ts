@@ -249,4 +249,64 @@ describe("freebsd-jail plugin", () => {
     installMockHost({ options: { ...defaultOptions, "freebsd-release": "../etc" } });
     expect(() => plugin.provision({ workspace_id: "bad", work_dir: "/w" })).toThrow(/release/);
   });
+
+  it("provisions a shared-mode jail from the IP pool (CIDR address)", () => {
+    const runs: RunCall[] = [];
+    const ipam = {
+      allocate: vi.fn(() => "192.168.1.200/24"),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    installMockHost({
+      options: {
+        ...defaultOptions,
+        "freebsd-ip4-address": "",
+        "ip-base-network": "192.168.1.200/24",
+        "ip-pool-size": 50,
+      },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+
+    expect(() => plugin.provision({ workspace_id: "pooled", work_dir: "/workspace/repo" })).not.toThrow();
+
+    // The pool hands out "addr/prefix"; shared mode must emit it verbatim.
+    const tee = runs.find((r) => r.argv[0] === "tee");
+    expect(tee?.stdin).toContain('ip4.addr += "192.168.1.200/24";');
+    expect(ipam.release).not.toHaveBeenCalled();
+  });
+
+  it("returns the pooled address when a jail provision fails", () => {
+    const ipam = {
+      allocate: vi.fn(() => "192.168.1.201/24"),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    installMockHost({
+      options: {
+        ...defaultOptions,
+        "freebsd-ip4-address": "",
+        "ip-base-network": "192.168.1.200/24",
+        "ip-pool-size": 50,
+      },
+      run: (argv: string[]) => {
+        const eff = argv[0] === "mdo" ? argv.slice(1) : argv;
+        if (eff[0] === "jail" && eff[1] === "-c") {
+          return { stdout: "", stderr: "jail: cannot start", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+
+    expect(() => plugin.provision({ workspace_id: "failing", work_dir: "/workspace/repo" })).toThrow(/failed to start jail/);
+    expect(ipam.release).toHaveBeenCalledWith("failing");
+  });
 });

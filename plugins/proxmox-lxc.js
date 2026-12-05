@@ -187,8 +187,17 @@ function encodeQueryPart(s) {
   }
   return out;
 }
+function authConfig() {
+  const token = apiToken();
+  if (/[\r\n"\\]/.test(token)) {
+    throw new Error(
+      "proxmox API token contains a character (quote, backslash, or newline) that cannot be passed safely in a curl config"
+    );
+  }
+  return 'header = "Authorization: PVEAPIToken=' + token + '"\n';
+}
 function apiArgs(method, path, form) {
-  const args = ["curl", "-sS"];
+  const args = ["curl", "-sS", "-K", "-"];
   if (insecureTLS()) {
     args.push("-k");
   }
@@ -196,7 +205,6 @@ function apiArgs(method, path, form) {
   if (method !== "GET") {
     args.push("-X", method);
   }
-  args.push("-H", "Authorization: PVEAPIToken=" + apiToken());
   let url = apiBase() + path;
   if (method === "GET" || method === "DELETE") {
     const qs = [];
@@ -218,7 +226,7 @@ function apiCall(method, path, form, quiet) {
   if (!quiet) {
     logInfo("proxmox-api " + method + " " + path);
   }
-  const res = host.run(apiArgs(method, path, form));
+  const res = host.run(apiArgs(method, path, form), { stdin: authConfig() });
   if (res.exit_code !== 0) {
     logWarn("proxmox-api " + method + " " + path + " failed (curl exit " + res.exit_code + "): " + str(res.stderr));
     throw new Error("proxmox API " + method + " " + path + " failed (curl exit " + res.exit_code + "): " + str(res.stderr));
@@ -682,75 +690,83 @@ const proxmoxLXCPlugin = {
     validateWorkspaceID(workspaceID);
     let ip4 = str(spec.ip4_address) !== "" ? str(spec.ip4_address) : ipAddress();
     let gw = gateway();
-    if (ip4 === "" && hasIPPool()) {
-      ip4 = host.ipam.allocate(workspaceID);
-      if (gw === "") {
-        gw = host.ipam.gateway();
-      }
-    }
     if (ip4 !== "" && !isCIDR(ip4)) {
       throw new Error("invalid container IPv4 address " + JSON.stringify(ip4) + " (want address/prefix)");
     }
     if (gw !== "" && !isIPv4(gw)) {
       throw new Error("invalid container gateway " + JSON.stringify(gw));
     }
-    let net0 = "name=eth0,bridge=" + bridge();
-    if (ip4 !== "") {
-      net0 += ",ip=" + ip4;
-      if (gw !== "") {
-        net0 += ",gw=" + gw;
-      }
-    } else {
-      net0 += ",ip=dhcp";
-    }
     const hostname = hostnamePrefix + workspaceID;
     validateHostname(hostname);
-    const pubkey = readPublicKey();
-    logInfo("proxmox: provisioning " + hostname + " on node " + nodeName() + " (net0=" + net0 + ")");
     const vmid = String(workspaceVMID(workspaceID));
-    logInfo("proxmox: using VMID " + vmid + " for " + hostname);
-    const form = [
-      ["vmid", vmid],
-      ["hostname", hostname],
-      ["ostemplate", ostemplate()],
-      ["ostype", ostype()],
-      ["storage", storage()],
-      ["rootfs", storage() + ":" + String(rootfsSize())],
-      ["memory", String(memory())],
-      ["swap", String(swap())],
-      ["cores", String(cores())],
-      ["net0", net0],
-      ["ssh-public-keys", pubkey],
-      ["unprivileged", "1"],
-      ["features", "nesting=1"]
-    ];
-    const dns = dnsServers();
-    if (dns.length > 0) {
-      form.push(["nameserver", dns[0]]);
+    try {
+      if (ip4 === "" && hasIPPool()) {
+        ip4 = host.ipam.allocate(workspaceID);
+        if (gw === "") {
+          gw = host.ipam.gateway();
+        }
+        if (!isCIDR(ip4)) {
+          throw new Error("invalid container IPv4 address " + JSON.stringify(ip4) + " (want address/prefix)");
+        }
+      }
+      let net0 = "name=eth0,bridge=" + bridge();
+      if (ip4 !== "") {
+        net0 += ",ip=" + ip4;
+        if (gw !== "") {
+          net0 += ",gw=" + gw;
+        }
+      } else {
+        net0 += ",ip=dhcp";
+      }
+      const pubkey = readPublicKey();
+      logInfo("proxmox: provisioning " + hostname + " on node " + nodeName() + " (net0=" + net0 + ")");
+      logInfo("proxmox: using VMID " + vmid + " for " + hostname);
+      const form = [
+        ["vmid", vmid],
+        ["hostname", hostname],
+        ["ostemplate", ostemplate()],
+        ["ostype", ostype()],
+        ["storage", storage()],
+        ["rootfs", storage() + ":" + String(rootfsSize())],
+        ["memory", String(memory())],
+        ["swap", String(swap())],
+        ["cores", String(cores())],
+        ["net0", net0],
+        ["ssh-public-keys", pubkey],
+        ["unprivileged", "1"],
+        ["features", "nesting=1"]
+      ];
+      const dns = dnsServers();
+      if (dns.length > 0) {
+        form.push(["nameserver", dns[0]]);
+      }
+      logInfo("proxmox: creating container " + vmid + " from " + ostemplate());
+      const upid = apiCall("POST", "/nodes/" + nodeName() + "/lxc", form);
+      if (typeof upid !== "string" || upid === "") {
+        throw new Error("proxmox create returned no task id");
+      }
+      logInfo("proxmox: create task " + upid);
+      waitForTask(upid);
+      logInfo("proxmox: starting container " + vmid);
+      const startUpid = apiCall("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/start", []);
+      if (typeof startUpid === "string" && startUpid !== "") {
+        waitForTask(startUpid);
+      }
+      waitForRunning(vmid);
+      logInfo("proxmox: container " + vmid + " is running");
+      const ip = getContainerIP(vmid, ip4 === "" ? "" : stripCIDR(ip4));
+      logInfo("proxmox: container " + vmid + " has address " + ip);
+      waitForSSH(ip);
+      logInfo("proxmox: container " + vmid + " (" + hostname + ") ready at " + ip);
+      return handleFor(vmid, hostname, ip, spec.work_dir);
+    } catch (e) {
+      try {
+        destroyVM(vmid, workspaceID);
+      } catch (cleanupErr) {
+        logWarn("proxmox: rollback of container " + vmid + " failed: " + str(cleanupErr));
+      }
+      throw e;
     }
-    logInfo("proxmox: creating container " + vmid + " from " + ostemplate());
-    const upid = apiCall("POST", "/nodes/" + nodeName() + "/lxc", form);
-    if (typeof upid !== "string" || upid === "") {
-      throw new Error("proxmox create returned no task id");
-    }
-    logInfo("proxmox: create task " + upid);
-    host.onFail(apiArgs("DELETE", "/nodes/" + nodeName() + "/lxc/" + vmid, [
-      ["purge", "1"],
-      ["destroy-unreferenced-disks", "1"]
-    ]));
-    waitForTask(upid);
-    logInfo("proxmox: starting container " + vmid);
-    const startUpid = apiCall("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/start", []);
-    if (typeof startUpid === "string" && startUpid !== "") {
-      waitForTask(startUpid);
-    }
-    waitForRunning(vmid);
-    logInfo("proxmox: container " + vmid + " is running");
-    const ip = getContainerIP(vmid, ip4 === "" ? "" : stripCIDR(ip4));
-    logInfo("proxmox: container " + vmid + " has address " + ip);
-    waitForSSH(ip);
-    logInfo("proxmox: container " + vmid + " (" + hostname + ") ready at " + ip);
-    return handleFor(vmid, hostname, ip, spec.work_dir);
   },
   destroy(handle) {
     const hostname = str(handle.native_id);

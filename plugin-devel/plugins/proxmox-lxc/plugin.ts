@@ -251,15 +251,34 @@ function encodeQueryPart(s: string): string {
   return out;
 }
 
-// apiArgs builds the curl argv for one API request. The token is read from the
-// configured environment variable on every call so it can be rotated without
-// restarting the daemon; it is never embedded in the plugin source.
+// authConfig renders the Proxmox authorization header as a curl config body,
+// fed to `curl -K -` on stdin. The token must never appear in argv: a child's
+// argv is world-readable (/proc/<pid>/cmdline, ps) for the life of the call,
+// and it is also what core's undo/error paths echo into the daemon log.
+//
+// The token is re-read from the environment on every call so it can be rotated
+// without restarting the daemon. An empty token is not rejected here (startup
+// validate() already refuses to run without one); it is simply sent, so the
+// API answers 401 rather than the plugin failing in a confusing place.
+function authConfig(): string {
+  const token = apiToken();
+  if (/[\r\n"\\]/.test(token)) {
+    throw new Error(
+      "proxmox API token contains a character (quote, backslash, or newline) that cannot be passed safely in a curl config",
+    );
+  }
+  return 'header = "Authorization: PVEAPIToken=' + token + '"\n';
+}
+
+// apiArgs builds the curl argv for one API request. The authorization header is
+// deliberately absent: it travels on stdin via authConfig() so the token stays
+// off the command line.
 //
 // Proxmox takes GET/DELETE parameters as URL query parameters and POST/PUT
 // parameters as an x-www-form-urlencoded body; sending a body on DELETE is
 // rejected with "Unexpected content for method 'DELETE'".
 function apiArgs(method: string, path: string, form: Array<[string, string]>): string[] {
-  const args = ["curl", "-sS"];
+  const args = ["curl", "-sS", "-K", "-"];
   if (insecureTLS()) {
     args.push("-k");
   }
@@ -270,7 +289,6 @@ function apiArgs(method: string, path: string, form: Array<[string, string]>): s
   if (method !== "GET") {
     args.push("-X", method);
   }
-  args.push("-H", "Authorization: PVEAPIToken=" + apiToken());
 
   let url = apiBase() + path;
   if (method === "GET" || method === "DELETE") {
@@ -299,7 +317,7 @@ function apiCall(method: string, path: string, form: Array<[string, string]>, qu
   if (!quiet) {
     logInfo("proxmox-api " + method + " " + path);
   }
-  const res = host.run(apiArgs(method, path, form));
+  const res = host.run(apiArgs(method, path, form), { stdin: authConfig() });
   if (res.exit_code !== 0) {
     logWarn("proxmox-api " + method + " " + path + " failed (curl exit " + res.exit_code + "): " + str(res.stderr));
     throw new Error("proxmox API " + method + " " + path + " failed (curl exit " + res.exit_code + "): " + str(res.stderr));
@@ -854,12 +872,6 @@ const proxmoxLXCPlugin: RuntimePlugin = {
     // shared pool, then DHCP (mirrors the FreeBSD jail plugin precedence).
     let ip4 = str(spec.ip4_address) !== "" ? str(spec.ip4_address) : ipAddress();
     let gw = gateway();
-    if (ip4 === "" && hasIPPool()) {
-      ip4 = host.ipam.allocate(workspaceID);
-      if (gw === "") {
-        gw = host.ipam.gateway();
-      }
-    }
     if (ip4 !== "" && !isCIDR(ip4)) {
       throw new Error("invalid container IPv4 address " + JSON.stringify(ip4) + " (want address/prefix)");
     }
@@ -867,79 +879,103 @@ const proxmoxLXCPlugin: RuntimePlugin = {
       throw new Error("invalid container gateway " + JSON.stringify(gw));
     }
 
-    // Build net0 (PVE property string): static ip/gw or DHCP.
-    let net0 = "name=eth0,bridge=" + bridge();
-    if (ip4 !== "") {
-      net0 += ",ip=" + ip4;
-      if (gw !== "") {
-        net0 += ",gw=" + gw;
-      }
-    } else {
-      net0 += ",ip=dhcp";
-    }
-
     const hostname = hostnamePrefix + workspaceID;
     validateHostname(hostname);
 
-    const pubkey = readPublicKey();
-
-    logInfo("proxmox: provisioning " + hostname + " on node " + nodeName() + " (net0=" + net0 + ")");
-
     // Derive a stable VMID from the workspace ID (race-free, unlike
-    // GET /cluster/nextid across concurrent provisions).
+    // GET /cluster/nextid across concurrent provisions). Computed before the
+    // rollback region so the catch below can always name the container.
     const vmid = String(workspaceVMID(workspaceID));
-    logInfo("proxmox: using VMID " + vmid + " for " + hostname);
 
-    const form: Array<[string, string]> = [
-      ["vmid", vmid],
-      ["hostname", hostname],
-      ["ostemplate", ostemplate()],
-      ["ostype", ostype()],
-      ["storage", storage()],
-      ["rootfs", storage() + ":" + String(rootfsSize())],
-      ["memory", String(memory())],
-      ["swap", String(swap())],
-      ["cores", String(cores())],
-      ["net0", net0],
-      ["ssh-public-keys", pubkey],
-      ["unprivileged", "1"],
-      ["features", "nesting=1"],
-    ];
-    const dns = dnsServers();
-    if (dns.length > 0) {
-      form.push(["nameserver", dns[0]]);
+    // Allocate only after every pure check, so a request rejected for a bad
+    // address or hostname never consumes a pool slot. From here on any failure
+    // must roll back, which is why the allocation sits inside the try.
+    try {
+      if (ip4 === "" && hasIPPool()) {
+        ip4 = host.ipam.allocate(workspaceID);
+        if (gw === "") {
+          gw = host.ipam.gateway();
+        }
+        if (!isCIDR(ip4)) {
+          throw new Error("invalid container IPv4 address " + JSON.stringify(ip4) + " (want address/prefix)");
+        }
+      }
+
+      // Build net0 (PVE property string): static ip/gw or DHCP.
+      let net0 = "name=eth0,bridge=" + bridge();
+      if (ip4 !== "") {
+        net0 += ",ip=" + ip4;
+        if (gw !== "") {
+          net0 += ",gw=" + gw;
+        }
+      } else {
+        net0 += ",ip=dhcp";
+      }
+
+      const pubkey = readPublicKey();
+
+      logInfo("proxmox: provisioning " + hostname + " on node " + nodeName() + " (net0=" + net0 + ")");
+      logInfo("proxmox: using VMID " + vmid + " for " + hostname);
+
+      const form: Array<[string, string]> = [
+        ["vmid", vmid],
+        ["hostname", hostname],
+        ["ostemplate", ostemplate()],
+        ["ostype", ostype()],
+        ["storage", storage()],
+        ["rootfs", storage() + ":" + String(rootfsSize())],
+        ["memory", String(memory())],
+        ["swap", String(swap())],
+        ["cores", String(cores())],
+        ["net0", net0],
+        ["ssh-public-keys", pubkey],
+        ["unprivileged", "1"],
+        ["features", "nesting=1"],
+      ];
+      const dns = dnsServers();
+      if (dns.length > 0) {
+        form.push(["nameserver", dns[0]]);
+      }
+
+      logInfo("proxmox: creating container " + vmid + " from " + ostemplate());
+      const upid = apiCall("POST", "/nodes/" + nodeName() + "/lxc", form);
+      if (typeof upid !== "string" || upid === "") {
+        throw new Error("proxmox create returned no task id");
+      }
+      logInfo("proxmox: create task " + upid);
+
+      // Create and start are separate so a slow/hung boot is not folded into the
+      // (filesystem-only) create task, and a stuck start is reported on its own.
+      waitForTask(upid);
+      logInfo("proxmox: starting container " + vmid);
+      const startUpid = apiCall("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/start", []);
+      if (typeof startUpid === "string" && startUpid !== "") {
+        waitForTask(startUpid);
+      }
+      waitForRunning(vmid);
+      logInfo("proxmox: container " + vmid + " is running");
+
+      const ip = getContainerIP(vmid, ip4 === "" ? "" : stripCIDR(ip4));
+      logInfo("proxmox: container " + vmid + " has address " + ip);
+
+      waitForSSH(ip);
+      logInfo("proxmox: container " + vmid + " (" + hostname + ") ready at " + ip);
+
+      return handleFor(vmid, hostname, ip, spec.work_dir);
+    } catch (e) {
+      // Roll back inline rather than through host.onFail: onFail carries only
+      // an argv slice, and any argv that authenticates would put the API token
+      // back on the command line (the very leak this plugin avoids elsewhere).
+      // destroyVM authenticates through the same stdin config as every other
+      // call, and returns the pooled address to core (a no-op when none was
+      // allocated).
+      try {
+        destroyVM(vmid, workspaceID);
+      } catch (cleanupErr) {
+        logWarn("proxmox: rollback of container " + vmid + " failed: " + str(cleanupErr));
+      }
+      throw e;
     }
-
-    logInfo("proxmox: creating container " + vmid + " from " + ostemplate());
-    const upid = apiCall("POST", "/nodes/" + nodeName() + "/lxc", form);
-    if (typeof upid !== "string" || upid === "") {
-      throw new Error("proxmox create returned no task id");
-    }
-    logInfo("proxmox: create task " + upid);
-    // Undo the container if anything downstream (task/start/SSH wait) fails.
-    host.onFail(apiArgs("DELETE", "/nodes/" + nodeName() + "/lxc/" + vmid, [
-      ["purge", "1"],
-      ["destroy-unreferenced-disks", "1"],
-    ]));
-
-    // Create and start are separate so a slow/hung boot is not folded into the
-    // (filesystem-only) create task, and a stuck start is reported on its own.
-    waitForTask(upid);
-    logInfo("proxmox: starting container " + vmid);
-    const startUpid = apiCall("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/start", []);
-    if (typeof startUpid === "string" && startUpid !== "") {
-      waitForTask(startUpid);
-    }
-    waitForRunning(vmid);
-    logInfo("proxmox: container " + vmid + " is running");
-
-    const ip = getContainerIP(vmid, ip4 === "" ? "" : stripCIDR(ip4));
-    logInfo("proxmox: container " + vmid + " has address " + ip);
-
-    waitForSSH(ip);
-    logInfo("proxmox: container " + vmid + " (" + hostname + ") ready at " + ip);
-
-    return handleFor(vmid, hostname, ip, spec.work_dir);
   },
 
   destroy(handle: Handle): void {

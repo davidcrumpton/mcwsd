@@ -433,6 +433,32 @@ function zoneState(zoneName) {
   }
   throw new Error("zone " + zoneName + " not found");
 }
+function extractZoneIPv4(zoneName) {
+  const cfg = host.run(escalate(["zonecfg", "-z", zoneName, "info", "net"]));
+  if (cfg.exit_code === 0) {
+    const m = /address:\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/.exec(str(cfg.stdout));
+    if (m) {
+      return m[1];
+    }
+  }
+  if (networkMode() === "exclusive") {
+    const vnic = vnicNameForZone(zoneName);
+    const addr = host.run(escalate(["zlogin", zoneName, "ipadm", "show-addr", "-p", "-o", "addr", vnic + "/v4"]));
+    if (addr.exit_code === 0) {
+      for (const raw of str(addr.stdout).split("\n")) {
+        let line = raw.trim();
+        const slash = line.indexOf("/");
+        if (slash >= 0) {
+          line = line.slice(0, slash);
+        }
+        if (isIPv4(line)) {
+          return line;
+        }
+      }
+    }
+  }
+  return "";
+}
 function waitForZoneReady(zoneName) {
   const deadline = Date.now() + bootTimeoutMs();
   let lastErr = "";
@@ -486,6 +512,7 @@ function cleanupFailedProvision(zoneName) {
   host.run(escalate(["zoneadm", "-z", zoneName, "uninstall", "-F"]));
   host.run(escalate(["zonecfg", "-z", zoneName, "delete", "-F"]));
   destroyZoneDatasets(zoneName);
+  host.ipam.release(zoneName.replace(/^wsd-/, ""));
   if (networkMode() === "exclusive") {
     try {
       deleteVNIC(vnicNameForZone(zoneName));
@@ -521,6 +548,7 @@ function destroyZone(zoneName) {
       host.log(1, "failed to delete VNIC for zone " + zoneName + ": " + str(e));
     }
   }
+  host.ipam.release(zoneName.replace(/^wsd-/, ""));
 }
 function handleFor(zoneName, workDir, vnic) {
   return {
@@ -782,6 +810,16 @@ const zonesPlugin = {
         throw new Error("zone " + nativeID + " is in state " + JSON.stringify(state) + " and cannot be recovered");
     }
     const vnic = networkMode() === "exclusive" ? vnicNameForZone(nativeID) : "";
+    if (hasIPPool()) {
+      const ip = extractZoneIPv4(nativeID);
+      if (ip !== "") {
+        try {
+          host.ipam.reserve(nativeID.replace(/^wsd-/, ""), ip);
+        } catch (e) {
+          host.log(1, "failed to reserve IP " + ip + " for recovered zone " + nativeID + ": " + str(e));
+        }
+      }
+    }
     return handleFor(nativeID, workDir, vnic);
   },
   cleanupOrphans(keep) {

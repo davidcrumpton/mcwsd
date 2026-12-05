@@ -224,4 +224,78 @@ describe("zones plugin", () => {
     installMockHost({ options: { ...defaultOptions, "zones-network-mode": "vnet" } });
     expect(() => plugin.provision({ workspace_id: "ws-test", work_dir: "/w" })).toThrow(/network mode/);
   });
+
+  it("releases the pooled address when a zone is destroyed", () => {
+    const runs: RunCall[] = [];
+    const ipam = {
+      allocate: vi.fn(() => "192.168.1.200/24"),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    const host = captureHost(runs, { "ip-base-network": "192.168.1.200/24", "ip-pool-size": 50 });
+    (host as unknown as { ipam: unknown }).ipam = ipam;
+
+    plugin.destroyByID("wsd-ws-test");
+
+    expect(ipam.release).toHaveBeenCalledWith("ws-test");
+  });
+
+  it("re-reserves the pooled address when a zone is recovered", () => {
+    const ipam = {
+      allocate: vi.fn(() => "192.168.1.200/24"),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    installMockHost({
+      options: { ...defaultOptions, "ip-base-network": "192.168.1.200/24", "ip-pool-size": 50 },
+      run: (argv: string[]) => {
+        const eff = argv[0] === "pfexec" ? argv.slice(1) : argv;
+        if (eff[0] === "zoneadm" && eff[1] === "list") {
+          return { stdout: "1:wsd-ws-test:running:/x:u:ipkg:shared\n", stderr: "", exit_code: 0 };
+        }
+        if (eff[0] === "zonecfg" && eff.indexOf("info") !== -1) {
+          return { stdout: "net:\n\tphysical: net0\n\taddress: 192.168.1.50\n", stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+
+    plugin.recover("wsd-ws-test", "/w");
+
+    expect(ipam.reserve).toHaveBeenCalledWith("ws-test", "192.168.1.50");
+  });
+
+  it("returns the pooled address when a zone provision fails", () => {
+    const ipam = {
+      allocate: vi.fn(() => "192.168.1.202/24"),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    installMockHost({
+      options: {
+        ...defaultOptions,
+        "zones-ip-address": "",
+        "ip-base-network": "192.168.1.200/24",
+        "ip-pool-size": 50,
+      },
+      run: (argv: string[]) => {
+        const eff = argv[0] === "pfexec" ? argv.slice(1) : argv;
+        if (eff[0] === "zoneadm" && eff[1] === "-z" && eff[3] === "boot") {
+          return { stdout: "", stderr: "boot failed", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+
+    expect(() => plugin.provision({ workspace_id: "zfail", work_dir: "/workspace/repo" })).toThrow();
+    expect(ipam.release).toHaveBeenCalledWith("zfail");
+  });
 });
