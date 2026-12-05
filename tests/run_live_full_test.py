@@ -43,6 +43,11 @@ Usage
 
     eval "$(tests/run_live_full_test.py --print)"    # export into this shell
 
+The repository is taken from --repo/--ref, or from MCWSD_LIVE_REPO/MCWSD_LIVE_REF
+when those flags are omitted, so this wrapper accepts the same environment
+interface as ``tests/test_live.py``. With neither set the full-test provisions a
+blank workspace.
+
 Exit codes
 ----------
     0  everything that ran passed
@@ -568,8 +573,8 @@ examples:
     parser.add_argument("--suite", action="store_true", help="Also run tests.test_live")
     parser.add_argument("--offline", action="store_true", help="Also run the offline suite (python -m tests)")
     parser.add_argument("--all", action="store_true", help="--offline --suite")
-    parser.add_argument("--repo", default="", help="Repository URL for full-test (blank = blank workspace)")
-    parser.add_argument("--ref", default="main", help="Branch/tag/commit (default: main)")
+    parser.add_argument("--repo", default=None, help="Repository URL for full-test (blank = blank workspace; default: $MCWSD_LIVE_REPO)")
+    parser.add_argument("--ref", default=None, help="Branch/tag/commit (default: $MCWSD_LIVE_REF, else main)")
     parser.add_argument("--keep", action="store_true", help="Leave the workspace running")
     parser.add_argument("--provisioner", default="", help="Label passed to the CLI (docker, podman, ...)")
     parser.add_argument("--workspace-token", default="", help="Workspace token for strict-mode daemons")
@@ -579,6 +584,14 @@ examples:
 
     if args.all:
         args.offline = args.suite = True
+
+    # The repository comes from the flags or, failing that, from the environment
+    # that tests/test_live.py already uses. build_env() drops every inherited
+    # MCWSD_* variable so a stale one cannot leak into a run, which means the
+    # caller's intent has to be read here, before that filter applies.
+    repo = args.repo if args.repo is not None else os.environ.get("MCWSD_LIVE_REPO", "")
+    ref = args.ref if args.ref is not None else os.environ.get("MCWSD_LIVE_REF", "")
+    repo, ref = repo.strip(), ref.strip() or "main"
 
     if args.list:
         return list_instances()
@@ -593,7 +606,7 @@ examples:
         env["timeout"] = args.timeout
 
     if args.print_only:
-        print_environment(env, args.repo, args.ref, args.workspace_token, args.redact)
+        print_environment(env, repo, ref, args.workspace_token, args.redact)
         return EXIT_OK
 
     summarise(env)
@@ -615,7 +628,7 @@ examples:
         return EXIT_CONFIG
     print(f"  python:    {python}")
 
-    test_env = build_env(env, args.repo, args.ref, args.workspace_token)
+    test_env = build_env(env, repo, ref, args.workspace_token)
     results = []
 
     if args.offline:
@@ -638,9 +651,12 @@ examples:
     if args.workspace_token:
         full_test += ["--workspace-token", args.workspace_token]
     full_test.append("full-test")
-    if args.repo:
-        full_test.append(args.repo)
-    full_test.append(args.ref)
+    # The CLI takes [repo_url] [ref] positionally, so a ref without a repo would
+    # land in the repo_url slot and the daemon would reject "main" as a URL.
+    # Omit both for a blank workspace and let the CLI apply its own default ref.
+    if repo:
+        full_test.append(repo)
+        full_test.append(ref)
     if args.keep:
         full_test.append("--keep")
 

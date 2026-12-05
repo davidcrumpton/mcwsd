@@ -22,6 +22,7 @@ SECTIONS = {
     8: "CLI script contract (test_mcwsd_cli.py)",
     9: "Function-test script contract (test_mcwsd_functions.py)",
     10: "Transport & error reporting",
+    11: "Live runner (run_live_full_test.py)",
 }
 
 POSITIVE = "positive"
@@ -134,6 +135,15 @@ CASES = [
     ("transport.http-500", 10, NEGATIVE, "A 500 is surfaced with its status code."),
     ("transport.unauthorized", 10, NEGATIVE, "A 401 is surfaced with its status code."),
     ("transport.non-json-body", 10, NEGATIVE, "A non-JSON 200 body is returned raw instead of raising."),
+
+    # --- 11. Live runner ------------------------------------------------
+    ("runner.repo-env", 11, POSITIVE, "MCWSD_LIVE_REPO from the caller's shell becomes the CLI's repo_url."),
+    ("runner.flags-win", 11, POSITIVE, "--repo/--ref take precedence over the environment."),
+    ("runner.live-exports", 11, POSITIVE, "The chosen repo and ref are exported for tests/test_live.py."),
+    ("runner.print", 11, POSITIVE, "--print emits shell-eval-able exports for the resolved run."),
+    ("runner.print-redact", 11, POSITIVE, "--redact masks the token and leaves the rest readable."),
+    ("runner.ref-without-repo", 11, NEGATIVE, "A ref with no repo is omitted rather than passed as the repo_url."),
+    ("runner.stale-discarded", 11, NEGATIVE, "An inherited MCWSD_* variable cannot redirect a run at another daemon."),
 ]
 
 CASE_IDS = [case[0] for case in CASES]
