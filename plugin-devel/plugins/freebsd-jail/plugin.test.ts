@@ -3,7 +3,8 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { installMockHost } from "../mock-host";
+import { installMockHost, type MockHostOptions } from "../mock-host";
+import type { Host } from "../../types/mcwsd-runtime";
 
 import * as pluginModule from "./plugin";
 const plugin = pluginModule as unknown as {
@@ -13,6 +14,7 @@ const plugin = pluginModule as unknown as {
   binaries: string[];
   http_domains?: string[];
   options: { flag: string; type: string; default?: string }[];
+  init: () => void;
   provision: (spec: Record<string, unknown>) => Record<string, unknown>;
   destroy: (h: { native_id: string }) => void;
   destroyByID: (id: string) => void;
@@ -31,6 +33,13 @@ interface RunCall {
 
 const jailPath = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
 
+// The workspace id is public; the instance id is the random per-instance
+// identity core assigns. Every host-visible jail name derives from the latter.
+const workspaceID = "ws-abc";
+const instanceID = "ac-abc123";
+const jailName = "wsd-" + instanceID;
+const jailRoot = "/usr/local/jails/containers/" + jailName;
+
 const defaultOptions: Record<string, unknown> = {
   "freebsd-release": "15.1-RELEASE",
   "freebsd-arch": "amd64",
@@ -42,7 +51,9 @@ const defaultOptions: Record<string, unknown> = {
   "ip-pool-size": 0,
   "freebsd-dns-servers": "",
   "escalation-command": "mdo",
+  "jail-stop-timeout": 30,
   "base-template-url": "",
+  "base-template-sha256": "",
   "base-template-user": "",
   "base-template-password-env": "",
   "base-template-header": "",
@@ -51,9 +62,34 @@ const defaultOptions: Record<string, unknown> = {
   "template-public-key": "",
 };
 
-function captureHost(runs: RunCall[]) {
-  return installMockHost({
-    options: { ...defaultOptions },
+/**
+ * jlsGone answers `jls -j <name>` the way a host does once a jail has been
+ * stopped: exit 1 with "unknown jail". destroyJail verifies the stop this way
+ * instead of trusting the wording of jail -r's stderr, so every run stub has to
+ * model it or destroy waits out its timeout.
+ */
+function jlsGone(argv: string[]): { stdout: string; stderr: string; exit_code: number } | null {
+  const eff = argv[0] === "mdo" || argv[0] === "sudo" || argv[0] === "doas" ? argv.slice(1) : argv;
+  if (eff[0] === "jls" && eff[1] === "-j") {
+    return { stdout: "", stderr: "jls: unknown jail: " + String(eff[2]), exit_code: 1 };
+  }
+  return null;
+}
+
+/** installJailHost installs the mock host with the jls(8) model layered on. */
+function installJailHost(options: MockHostOptions): Host {
+  const h = installMockHost(options);
+  const inner = h.run;
+  h.run = (argv, opts) => {
+    const gone = jlsGone(argv);
+    return gone ?? inner(argv, opts);
+  };
+  return h;
+}
+
+function captureHost(runs: RunCall[], overrides: Record<string, unknown> = {}) {
+  return installJailHost({
+    options: { ...defaultOptions, ...overrides },
     run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
       runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
       return { stdout: "", stderr: "", exit_code: 0 };
@@ -70,17 +106,20 @@ describe("freebsd-jail plugin", () => {
     expect(plugin.name).toBe("freebsd-jail");
     expect(plugin.os).toBe("freebsd");
     expect(plugin.isolation).toBe("jail");
-    for (const b of ["jail", "jexec", "jls", "tar", "chroot", "mdo", "tee", "fetch"]) {
+    for (const b of ["jail", "jexec", "jls", "tar", "chroot", "mdo", "tee", "cp"]) {
       expect(plugin.binaries).toContain(b);
     }
+    // fetch(1) is gone: the base archive now downloads through host.fetch, so
+    // the http_domains gate actually covers the root filesystem.
+    expect(plugin.binaries).not.toContain("fetch");
   });
 
-  // host.fetch is gated by http_domains, and this plugin's only download is the
-  // operator-configured template directory. Without this declaration the fetch
-  // path would fail closed; with a "*" or a literal host it would reach outside
-  // what the operator configured.
-  it("gates host.fetch to the configured base-template-url host", () => {
-    expect(plugin.http_domains).toEqual(["$base-template-url"]);
+  // host.fetch is gated by http_domains. Both downloads (the operator's
+  // template directory and the default base.txz) go through it now, so the
+  // declaration has to name both — otherwise it is a promise the plugin does
+  // not keep, or the default path fails closed.
+  it("gates host.fetch to the template host and the default FreeBSD mirror", () => {
+    expect(plugin.http_domains).toEqual(["$base-template-url", "download.freebsd.org"]);
   });
 
   it("declares the freebsd-* and reserved ip-* options", () => {
@@ -91,21 +130,21 @@ describe("freebsd-jail plugin", () => {
   });
 
   it("maps an exec to a jexec argv with PATH and escalation", () => {
-    installMockHost({ options: { ...defaultOptions } });
+    installJailHost({ options: { ...defaultOptions } });
     const handle = { native_id: "wsd-ws-abc", vnet_interface: "" };
     const argv = plugin.execArgs(handle, ["echo", "hi"], "/w", ["A=1"], { stdin: false, root: false });
     expect(argv).toEqual(["mdo", "jexec", "-d", "/w", "wsd-ws-abc", "env", "PATH=" + jailPath, "A=1", "echo", "hi"]);
   });
 
   it("omits escalation when no escalator is configured", () => {
-    installMockHost({ options: { ...defaultOptions, "escalation-command": "" } });
+    installJailHost({ options: { ...defaultOptions, "escalation-command": "" } });
     const handle = { native_id: "wsd-ws-abc" };
     const argv = plugin.execArgs(handle, ["true"], "", [], { stdin: false, root: false });
     expect(argv).toEqual(["jexec", "wsd-ws-abc", "env", "PATH=" + jailPath, "true"]);
   });
 
   it("returns the jail bootstrap script", () => {
-    installMockHost({ options: { ...defaultOptions } });
+    installJailHost({ options: { ...defaultOptions } });
     const cmd = plugin.bootstrapCmd()!;
     expect(cmd[0]).toBe("sh");
     expect(cmd[1]).toBe("-c");
@@ -126,7 +165,7 @@ describe("freebsd-jail plugin", () => {
 
   it("toggles VNET networking via jexec ifconfig", () => {
     const runs: RunCall[] = [];
-    installMockHost({
+    installJailHost({
       options: { ...defaultOptions, "freebsd-network-mode": "vnet" },
       run: (argv: string[]) => {
         runs.push({ argv });
@@ -141,13 +180,13 @@ describe("freebsd-jail plugin", () => {
     const runs: RunCall[] = [];
     captureHost(runs);
     const handle = plugin.provision({
-      workspace_id: "ws-abc",
+      workspace_id: workspaceID, instance_id: instanceID,
       work_dir: "/workspace/repo",
       cache_mount_path: "/host/cache",
       workspace_base_path: "/srv/wsd",
     });
 
-    expect(handle.native_id).toBe("wsd-ws-abc");
+    expect(handle.native_id).toBe(jailName);
     expect(handle.work_dir).toBe("/workspace/repo");
     expect(handle.os).toBe("freebsd");
 
@@ -157,8 +196,8 @@ describe("freebsd-jail plugin", () => {
     expect(config).toContain('interface = "vtnet0";');
     expect(config).toContain('ip4.addr += "192.168.122.100";');
     expect(config).toContain("mount.devfs;");
-    expect(config).toContain('/host/cache /usr/local/jails/containers/wsd-ws-abc/cache nullfs rw 0 0');
-    expect(config).toContain('/srv/wsd/ws-abc /usr/local/jails/containers/wsd-ws-abc/workspace/repo nullfs rw 0 0');
+    expect(config).toContain("/host/cache " + jailRoot + "/cache nullfs rw 0 0");
+    expect(config).toContain("/srv/wsd/" + instanceID + " " + jailRoot + "/workspace/repo nullfs rw 0 0");
     expect(config).toContain("allow.sysvipc;");
     expect(config).not.toContain("allow.sysvshm");
 
@@ -168,14 +207,14 @@ describe("freebsd-jail plugin", () => {
 
   it("uses DHCP (ip4 = inherit) when no address is configured", () => {
     const runs: RunCall[] = [];
-    installMockHost({
+    installJailHost({
       options: { ...defaultOptions, "freebsd-ip4-address": "" },
       run: (argv: string[], opts?: { stdin?: string }) => {
         runs.push({ argv, stdin: opts?.stdin });
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
-    plugin.provision({ workspace_id: "dhcp", work_dir: "/w" });
+    plugin.provision({ workspace_id: "dhcp", instance_id: "ac-dhcp", work_dir: "/w" });
     const tee = runs.find((r) => r.argv[0] === "tee" && r.argv[1].endsWith(".conf"))!;
     expect(tee.stdin).toContain("ip4 = inherit;");
     expect(tee.stdin).not.toContain("ip4.addr");
@@ -190,7 +229,7 @@ describe("freebsd-jail plugin", () => {
       gateway: vi.fn(() => "192.168.1.1"),
       network: vi.fn(() => "192.168.1.0/24"),
     };
-    installMockHost({
+    installJailHost({
       options: {
         ...defaultOptions,
         "freebsd-network-mode": "vnet",
@@ -207,19 +246,19 @@ describe("freebsd-jail plugin", () => {
     // Override the mock host's ipam with our capturing double.
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
-    plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" });
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" });
 
-    expect(ipam.allocate).toHaveBeenCalledWith("ws-abc");
+    expect(ipam.allocate).toHaveBeenCalledWith(instanceID);
     expect(ipam.gateway).toHaveBeenCalled();
     const tee = runs.find((r) => r.argv[0] === "tee" && r.argv[1].endsWith(".conf"))!;
-    expect(tee.stdin).toContain("/sbin/ifconfig e0b_wsabc 192.168.1.200/24 up");
+    expect(tee.stdin).toContain("/sbin/ifconfig e0b_acabc123 192.168.1.200/24 up");
     expect(tee.stdin).toContain("/sbin/route add default 192.168.1.1");
   });
 
   it("destroys a jail: stop, remove config, unmount, remove root, release IP", () => {
     const runs: RunCall[] = [];
     const released: string[] = [];
-    installMockHost({
+    installJailHost({
       options: { ...defaultOptions },
       run: (argv: string[]) => {
         runs.push({ argv });
@@ -228,12 +267,12 @@ describe("freebsd-jail plugin", () => {
     });
     (globalThis as unknown as { host: { ipam: { release: (id: string) => void } } }).host.ipam.release = (id) => released.push(id);
 
-    plugin.destroyByID("wsd-ws-abc");
+    plugin.destroyByID(jailName);
     const joined = runs.map((r) => r.argv.join(" "));
-    expect(joined.some((c) => c.indexOf("mdo jail -r wsd-ws-abc") !== -1)).toBe(true);
-    expect(joined.some((c) => c.indexOf("rm -f /etc/jail.conf.d/wsd-ws-abc.conf") !== -1)).toBe(true);
-    expect(joined.some((c) => c.indexOf("mdo rm -rf /usr/local/jails/containers/wsd-ws-abc") !== -1)).toBe(true);
-    expect(released).toContain("ws-abc");
+    expect(joined.some((c) => c.indexOf("mdo jail -r " + jailName) !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("rm -f /etc/jail.conf.d/" + jailName + ".conf") !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("mdo rm -rf " + jailRoot) !== -1)).toBe(true);
+    expect(released).toContain(instanceID);
   });
 
   it("never runs bare 'mount' during destroy (L2)", () => {
@@ -241,14 +280,14 @@ describe("freebsd-jail plugin", () => {
     // Nothing read it, so it was a privileged no-op on every destroy; "mount"
     // was in the binaries allow-list only for that line.
     const runs: RunCall[] = [];
-    installMockHost({
+    installJailHost({
       options: { ...defaultOptions },
       run: (argv: string[]) => {
         runs.push({ argv });
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
-    plugin.destroyByID("wsd-ws-abc");
+    plugin.destroyByID(jailName);
     expect(runs.some((r) => r.argv[0] === "mount")).toBe(false);
     expect(plugin.binaries).not.toContain("mount");
     // umount is still there — that is the call that does the work.
@@ -258,7 +297,7 @@ describe("freebsd-jail plugin", () => {
 
   it("recovers a jail and reserves its recorded IP", () => {
     const reserved: Array<[string, string]> = [];
-    installMockHost({
+    installJailHost({
       options: { ...defaultOptions, "ip-base-network": "192.168.1.200/24", "ip-pool-size": 8 },
       run: (argv: string[]) => {
         if (argv[0] === "cat") {
@@ -269,14 +308,14 @@ describe("freebsd-jail plugin", () => {
     });
     (globalThis as unknown as { host: { ipam: { reserve: (id: string, addr: string) => void } } }).host.ipam.reserve = (id, addr) => reserved.push([id, addr]);
 
-    const handle = plugin.recover("wsd-ws-abc", "/workspace/repo");
-    expect(handle.native_id).toBe("wsd-ws-abc");
-    expect(reserved).toContainEqual(["ws-abc", "192.168.1.201"]);
+    const handle = plugin.recover(jailName, "/workspace/repo");
+    expect(handle.native_id).toBe(jailName);
+    expect(reserved).toContainEqual([instanceID, "192.168.1.201"]);
   });
 
   it("rejects an invalid release", () => {
-    installMockHost({ options: { ...defaultOptions, "freebsd-release": "../etc" } });
-    expect(() => plugin.provision({ workspace_id: "bad", work_dir: "/w" })).toThrow(/release/);
+    installJailHost({ options: { ...defaultOptions, "freebsd-release": "../etc" } });
+    expect(() => plugin.provision({ workspace_id: "bad", instance_id: "ac-bad", work_dir: "/w" })).toThrow(/release/);
   });
 
   it("provisions a shared-mode jail from the IP pool (CIDR address)", () => {
@@ -288,7 +327,7 @@ describe("freebsd-jail plugin", () => {
       gateway: vi.fn(() => "192.168.1.1"),
       network: vi.fn(() => "192.168.1.0/24"),
     };
-    installMockHost({
+    installJailHost({
       options: {
         ...defaultOptions,
         "freebsd-ip4-address": "",
@@ -302,7 +341,7 @@ describe("freebsd-jail plugin", () => {
     });
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
-    expect(() => plugin.provision({ workspace_id: "pooled", work_dir: "/workspace/repo" })).not.toThrow();
+    expect(() => plugin.provision({ workspace_id: "pooled", instance_id: "ac-pooled", work_dir: "/workspace/repo" })).not.toThrow();
 
     // The pool hands out "addr/prefix"; shared mode must emit it verbatim.
     const tee = runs.find((r) => r.argv[0] === "tee");
@@ -318,7 +357,7 @@ describe("freebsd-jail plugin", () => {
       gateway: vi.fn(() => "192.168.1.1"),
       network: vi.fn(() => "192.168.1.0/24"),
     };
-    installMockHost({
+    installJailHost({
       options: {
         ...defaultOptions,
         "freebsd-ip4-address": "",
@@ -335,7 +374,157 @@ describe("freebsd-jail plugin", () => {
     });
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
-    expect(() => plugin.provision({ workspace_id: "failing", work_dir: "/workspace/repo" })).toThrow(/failed to start jail/);
-    expect(ipam.release).toHaveBeenCalledWith("failing");
+    expect(() => plugin.provision({ workspace_id: "failing", instance_id: "ac-failing", work_dir: "/workspace/repo" })).toThrow(/failed to start jail/);
+    expect(ipam.release).toHaveBeenCalledWith("ac-failing");
+  });
+
+  // --- M6: a jail is only removed once jls(8) says it is gone ---
+
+  it("refuses to delete the jail root while jls still lists the jail", () => {
+    // "not found" in jail -r's stderr is not proof the jail stopped: a missing
+    // mount or a wrapper's own error produces the same text. Deleting the root
+    // of a live jail corrupts a running tenant.
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions, "jail-stop-timeout": 0 },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "mdo" ? argv.slice(1) : argv;
+        if (eff[0] === "jail" && eff[1] === "-r") {
+          return { stdout: "", stderr: "jail: " + jailName + ": not found", exit_code: 1 };
+        }
+        if (eff[0] === "jls" && eff[1] === "-j") {
+          return { stdout: jailName, stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    const release = vi.fn();
+    (globalThis as unknown as { host: { ipam: { release: unknown } } }).host.ipam.release = release;
+
+    expect(() => plugin.destroyByID(jailName)).toThrow(/still running/);
+
+    const joined = runs.map((r) => r.argv.join(" "));
+    expect(joined.some((c) => c.indexOf("rm -rf") !== -1)).toBe(false);
+    expect(joined.some((c) => c.indexOf("rm -f /etc/jail.conf.d/") !== -1)).toBe(false);
+    // The address is not recycled while the jail may still hold it.
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it("propagates a failed root removal instead of recycling the address", () => {
+    const runs: RunCall[] = [];
+    installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "mdo" ? argv.slice(1) : argv;
+        if (eff[0] === "rm" && eff[1] === "-rf") {
+          return { stdout: "", stderr: "rm: /usr/local/jails/containers/x: Device busy", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    const release = vi.fn();
+    (globalThis as unknown as { host: { ipam: { release: unknown } } }).host.ipam.release = release;
+
+    expect(() => plugin.destroyByID(jailName)).toThrow(/failed to remove jail root/);
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  // --- M10: jail.conf is parsed by jail -c as root ---
+
+  it("rejects a quote or newline in a jail.conf mount input", () => {
+    // A quote closes the quoted mount line and the remainder is parsed as fresh
+    // directives — including exec.prestart, which runs as root on the host.
+    for (const bad of ['/w"\nexec.prestart = "/bin/sh -c id";', "/w\nadd fs", "/w\r"]) {
+      captureHost([]);
+      expect(() =>
+        plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: bad }),
+      ).toThrow(/quote or control character/);
+    }
+  });
+
+  it("rejects a '..' segment in a jail mount path", () => {
+    // The mount target is the jail root joined with work_dir; ".." escapes it.
+    captureHost([]);
+    expect(() =>
+      plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/../../etc" }),
+    ).toThrow(/'\.\.' segment/);
+  });
+
+  // --- M5: the base archive is a root filesystem ---
+
+  it("downloads the base archive through host.fetch, not the fetch binary", () => {
+    const runs: RunCall[] = [];
+    // Nothing is cached: `test -s` fails so the download path is taken.
+    const h = installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        if (argv[0] === "test") return { stdout: "", stderr: "", exit_code: 1 };
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" });
+
+    // host.fetch is gated by http_domains and can verify a digest; fetch(1) is
+    // invisible to that gate, which made the manifest's egress declaration a
+    // promise the plugin did not keep.
+    expect(h.fetch).toHaveBeenCalled();
+    expect((h.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls[0][0]).toBe(
+      "https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/base.txz",
+    );
+    expect(runs.some((r) => r.argv[0] === "fetch")).toBe(false);
+  });
+
+  it("passes a pinned sha256 to host.fetch when one is configured", () => {
+    const digest = "a".repeat(64);
+    const h = installJailHost({
+      options: { ...defaultOptions, "base-template-sha256": digest },
+      run: (argv: string[]) => {
+        if (argv[0] === "test") return { stdout: "", stderr: "", exit_code: 1 };
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" });
+    const opts = (h.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls[0][1] as Record<string, unknown>;
+    expect(opts.sha256).toBe(digest);
+  });
+
+  it("rejects an architecture it cannot build a download URL for", () => {
+    for (const bad of ["amd64/../../etc", "riscv64", "amd64 arm64"]) {
+      installJailHost({ options: { ...defaultOptions, "freebsd-arch": bad } });
+      expect(() => plugin.init()).toThrow(/invalid freebsd arch/);
+    }
+  });
+
+  // --- M12: host-visible names come from instance_id ---
+
+  it("names the jail after instance_id, not the public workspace id", () => {
+    const runs: RunCall[] = [];
+    captureHost(runs);
+    const handle = plugin.provision({
+      workspace_id: workspaceID,
+      instance_id: instanceID,
+      work_dir: "/workspace/repo",
+      workspace_base_path: "/srv/wsd",
+    });
+
+    expect(handle.native_id).toBe(jailName);
+    expect(handle.native_id).not.toContain(workspaceID);
+    const joined = runs.map((r) => r.argv.join(" "));
+    // `jls`, /etc/jail.conf.d and the filesystem must not reveal the workspace id.
+    expect(joined.some((c) => c.indexOf(workspaceID) !== -1)).toBe(false);
+  });
+
+  it("refuses to provision without an instance_id", () => {
+    captureHost([]);
+    expect(() => plugin.provision({ workspace_id: workspaceID, work_dir: "/w" })).toThrow(/instance_id/);
+    expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: "", work_dir: "/w" })).toThrow(/instance_id/);
+  });
+
+  it("does not export destroyWorkspaceByID", () => {
+    const p = plugin as unknown as { destroyWorkspaceByID?: unknown };
+    expect(p.destroyWorkspaceByID).toBeUndefined();
   });
 });

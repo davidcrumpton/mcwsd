@@ -62,6 +62,11 @@ function memory(): string {
 function processors(): number {
   return num(host.options["openbsd-processors"], 1);
 }
+// vmStopTimeoutMs bounds how long destroy waits for vmctl(8) to stop listing a
+// VM it has just stopped, before refusing to delete the VM's disk.
+function vmStopTimeoutMs(): number {
+  return num(host.options["openbsd-vm-stop-timeout"], 30) * 1000;
+}
 function loginUser(): string {
   return str(host.options["openbsd-login-user"]) || "root";
 }
@@ -115,6 +120,21 @@ function validateWorkspaceID(id: string): void {
   }
 }
 
+// requireInstanceID returns the per-instance identity core assigns, validated
+// to the same safe-name rules as a workspace id. Every host-visible name this
+// plugin creates (VM name, disk directory) is derived from it rather than from
+// the workspace id, which is public and enumerable via `vmctl status`.
+function requireInstanceID(id: string): string {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("openbsd-vmd requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (value.indexOf("..") !== -1 || value.indexOf("/") !== -1 || value.indexOf("\\") !== -1 || !safeNameRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
+
 function validateVMName(vmName: string): void {
   if (str(vmName).trim() === "") {
     throw new Error("openbsd VM name is required");
@@ -161,11 +181,27 @@ function localGuestIP(vmID: number): string {
   return localNetworkPrefix + "." + vmID + "." + localGuestLast;
 }
 
-// vmctlStatusReachable reports whether out is the table header vmctl(8) prints
-// once vmd(8) has answered. Its presence distinguishes "no VMs running"
-// (benign, non-zero exit) from a real failure to reach vmd.
-function vmctlStatusReachable(out: string): boolean {
-  return out.indexOf("STATE") !== -1 && out.indexOf("NAME") !== -1;
+// vmctlStatusReachable reports whether `vmctl status` actually reached vmd(8).
+// vmctl(8) exits non-zero when there are no VMs to list, which is the normal
+// startup state, so the exit code alone cannot distinguish "empty" from
+// "vmd is down". The table header is what proves the control connection worked
+// — but only on the *first* line of output: an error message that happens to
+// quote the VM name and its state (or any diagnostics that mention "STATE" and
+// "NAME") must not be mistaken for a table.
+function vmctlStatusReachable(res: { stdout: string; stderr: string; exit_code: number }): boolean {
+  const out = str(res.stdout);
+  if (out.trim() === "") {
+    return false;
+  }
+  const header = out.split("\n")[0];
+  return /\bID\b/.test(header) && /\bPID\b/.test(header) && /\bSTATE\b/.test(header) && /\bNAME\b/.test(header);
+}
+
+// vmctlStatusOk reports whether a `vmctl status` result can be trusted as a
+// listing: either it exited 0, or it exited non-zero with a genuine table
+// (the empty case).
+function vmctlStatusOk(res: { stdout: string; stderr: string; exit_code: number }): boolean {
+  return res.exit_code === 0 || vmctlStatusReachable(res);
 }
 
 // isBenignVMError reports whether a vmctl stop error means the VM was already
@@ -359,13 +395,61 @@ function waitForSSH(ip: string): void {
   }
 }
 
+// vmIsRunning asks `vmctl status` whether the named VM still exists. The exit
+// status is not enough on its own (vmctl(8) exits non-zero for an empty table),
+// so the table is parsed and the VM name is matched as a whole column.
+function vmIsRunning(vmName: string): { known: boolean; running: boolean } {
+  const res = host.run(escalate(["vmctl", "status"]));
+  if (!vmctlStatusOk(res)) {
+    return { known: false, running: false };
+  }
+  const out = str(res.stdout);
+  const lines = out.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const fields = lines[i].trim().split(/\s+/);
+    if (fields.length >= 2 && fields[fields.length - 1] === vmName) {
+      return { known: true, running: true };
+    }
+  }
+  return { known: true, running: false };
+}
+
+// waitForVMGone polls vmctl(8) until the VM is absent. Stopping is
+// asynchronous, so one immediate check is a race.
+function waitForVMGone(vmName: string): { known: boolean; running: boolean } {
+  const deadline = Date.now() + vmStopTimeoutMs();
+  let last = { known: false, running: false };
+  for (;;) {
+    last = vmIsRunning(vmName);
+    if (last.known && !last.running) {
+      return last;
+    }
+    if (Date.now() > deadline) {
+      return last;
+    }
+    host.sleep(500);
+  }
+}
+
 // destroyVM force-stops a VM by name and removes its disk directory. It is
 // idempotent: a VM that is already stopped or gone is not an error.
+//
+// The disk removal is gated on a verified stop. `vmctl stop` reporting a
+// "not found"/"not running" stderr is not proof the VM is down — a wrapper or a
+// disk-path problem produces the same words — and deleting the disk of a live VM
+// destroys a running tenant.
 function destroyVM(vmName: string): void {
   validateVMName(vmName);
   const stop = host.run(escalate(["vmctl", "stop", "-f", vmName]));
   if (stop.exit_code !== 0 && !isBenignVMError(stop.stderr)) {
     throw new Error("failed to stop VM " + vmName + ": " + stop.stderr);
+  }
+  const gone = waitForVMGone(vmName);
+  if (!gone.known) {
+    throw new Error("refusing to remove " + vmDiskDir(vmName) + ": could not confirm VM " + vmName + " stopped (vmctl status unavailable)");
+  }
+  if (gone.running) {
+    throw new Error("refusing to remove " + vmDiskDir(vmName) + ": VM " + vmName + " is still running");
   }
   const rm = host.run(escalate(["rm", "-rf", vmDiskDir(vmName)]));
   if (rm.exit_code !== 0) {
@@ -408,6 +492,12 @@ const openbsdVMDPlugin: RuntimePlugin = {
       type: "int",
       default: "1",
       usage: "Number of processors passed to vmctl(8) -p for each VM (only passed when > 1)",
+    },
+    {
+      flag: "openbsd-vm-stop-timeout",
+      type: "int",
+      default: "30",
+      usage: "Seconds to wait for vmctl(8) to confirm a VM has stopped before refusing to delete its disk",
     },
     {
       flag: "openbsd-login-user",
@@ -498,7 +588,7 @@ const openbsdVMDPlugin: RuntimePlugin = {
     // list, which is the normal startup state; the table header's presence
     // proves the control connection worked.
     const status = host.run(escalate(["vmctl", "status"]));
-    if (status.exit_code !== 0 && !vmctlStatusReachable(status.stdout)) {
+    if (!vmctlStatusOk(status)) {
       throw new Error("vmctl status failed (is vmd(8) running, and is escalation configured?): " + status.stderr);
     }
   },
@@ -506,8 +596,12 @@ const openbsdVMDPlugin: RuntimePlugin = {
   provision(spec: ProvisionSpec): Handle {
     const workspaceID = str(spec.workspace_id);
     validateWorkspaceID(workspaceID);
+    // Host-visible names come from instance_id, never from workspace_id: the VM
+    // name and its disk directory are visible to every other tenant through
+    // `vmctl status` and the vm root, and a workspace id is public.
+    const instanceID = requireInstanceID(str(spec.instance_id));
 
-    const vmName = vmNamePrefix + workspaceID;
+    const vmName = vmNamePrefix + instanceID;
     const diskDir = vmDiskDir(vmName);
     const disk = diskPath(vmName);
 
@@ -559,10 +653,11 @@ const openbsdVMDPlugin: RuntimePlugin = {
     destroyVM(id);
   },
 
-  destroyWorkspaceByID(workspaceID: string): void {
-    validateWorkspaceID(workspaceID);
-    destroyVM(vmNamePrefix + workspaceID);
-  },
+  // There is deliberately no destroyWorkspaceByID: the VM name is derived from
+  // instance_id, which is random and independent of the workspace id, so it
+  // cannot be recomputed from a workspace id. Core reaches the VM through the
+  // state file (destroy/destroyByID) and, for a leftover with no state entry,
+  // through cleanupOrphans.
 
   recover(nativeID: string, workDir: string): Handle {
     validateVMName(nativeID);
@@ -572,7 +667,7 @@ const openbsdVMDPlugin: RuntimePlugin = {
     // The guest address derives from the numeric vmd(8) ID, which is assigned
     // at start time and is not part of the VM name; query the running table.
     const status = host.run(escalate(["vmctl", "status"]));
-    if (status.exit_code !== 0 && !vmctlStatusReachable(status.stdout)) {
+    if (!vmctlStatusOk(status)) {
       throw new Error("failed to query vmctl status for VM " + nativeID + ": " + status.stderr);
     }
     const vmID = parseVMIDByName(str(status.stdout), nativeID);
@@ -610,9 +705,14 @@ const openbsdVMDPlugin: RuntimePlugin = {
       if (host.run(["test", "-f", root + "/" + name + "/" + diskFileName]).exit_code !== 0) {
         continue;
       }
-      host.run(escalate(["vmctl", "stop", "-f", name]));
-      if (host.run(escalate(["rm", "-rf", root + "/" + name])).exit_code === 0) {
+      // Reuse the same verified stop-then-remove path destroy() takes, so this
+      // sweep cannot be weaker than its sibling: it used to discard the stop
+      // result and rm -rf regardless, and to swallow a failed removal silently.
+      try {
+        destroyVM(name);
         removed++;
+      } catch (e) {
+        host.log(1, "openbsd-vmd: cleanupOrphans failed for " + name + ": " + str(e));
       }
     }
     return removed;

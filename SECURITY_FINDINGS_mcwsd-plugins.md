@@ -36,6 +36,10 @@ All four plugins that implement `destroyWorkspaceByID` — `freebsd-jail:904`,
 `openbsd-vmd:563`, `proxmox-lxc:1063`, `zones:962` — call `validateWorkspaceID`
 first, which rejects `..`, `/`, `\` and a leading `-`. Correct.
 
+> **Update (M12 fix):** all four have since dropped `destroyWorkspaceByID`, because
+> the resource name is now derived from `instance_id` and can no longer be
+> recomputed from a workspace id. See "Remediation — Medium findings".
+
 ---
 
 # High
@@ -641,3 +645,141 @@ The 7 new tests were run against the pre-fix source (`git stash` of the two
 plugin files, tests left in place): 5 fail there and pass with the fix. The
 remaining 2 assert behaviour that was already correct (no release when nothing was
 allocated; an in-pool agent-supplied address is still accepted) and pass on both.
+
+---
+
+# Remediation — Medium findings
+
+All twelve Medium findings are fixed. Each fix has a regression test that fails
+against the previous code. `plugin-devel/plugins/*/plugin.ts` changed; the built
+artifacts in `plugins/*.js` were regenerated (`npm run deploy`), and
+`internal/script/*_lifecycle_test.go` and `plugin_artifacts_test.go` were updated
+to carry an `InstanceID` and to model the new `jls`/`vmctl`/`kubectl` checks.
+
+## M1 — `proxmox-lxc`: the identity guard now fails closed
+
+The API layer was split so the caller can tell "the API answered and the object
+is not there" from "we could not ask". `apiCall`/`apiCallLenient` keep their old
+shapes on top of a new `apiRequest`, which classifies every outcome into
+`{ok, status, data, error, absent}` instead of throwing or returning `null`.
+
+`assertContainerIdentity` reads the config via `apiTry`. If the read succeeds the
+hostname must match. If it fails, the guard does **not** conclude "no conflict":
+it asks the node which containers exist (`listContainers`, the authoritative
+`GET /nodes/{node}/lxc`), and only a positive "absent" passes. An expired token, a
+5xx, a proxy 502 or a network blip therefore throws instead of disabling the
+guard, while destroy stays idempotent for a container that is genuinely gone.
+
+This also handles Proxmox's actual behaviour for a missing container (a 500 with
+"Configuration file does not exist", not a 404) without matching on error text:
+the container list is the signal, not a substring.
+
+## M2 — `proxmox-lxc`: a 4xx/5xx is a failure even when its body is JSON
+
+`apiRequest` treats `status >= 400` as a failure before it looks at the body, so
+a proxy error envelope or a half-applied PVE response carrying `{"data":...}` can
+no longer be returned as success to `provision`, `waitForTask` or
+`cleanupOrphans`. `cleanupOrphans` additionally now refuses to report "0 removed"
+when the container list itself cannot be read.
+
+## M3 — `proxmox-lxc`: the address is released only after a verified delete
+
+`destroyVM` checks the DELETE result (404 = already gone = success), then polls
+the node's container list until the VMID is absent (`waitForContainerGone`) — a
+PVE delete is an asynchronous task, so one immediate check would be a race. A
+failed delete, an unreadable list, or a container still listed all throw and leave
+the address reserved, instead of handing it to the next workspace while this
+container still holds it. The provision rollback now logs a failed cleanup at
+Error level rather than as a warning.
+
+## M4 — `zones`: the zonecfg script is staged in a private directory
+
+`applyZoneConfig` no longer writes `/tmp/wsd-zonecfg-wsd-<id>`. It creates
+`/tmp/wsd-zonecfg-<32 hex>` with `mkdir -m 700` (128 bits of randomness, no `-p`,
+so an existing path — including a symlink — makes it refuse rather than adopt it),
+writes the script inside, hands `zonecfg` that path, and removes the directory.
+No other local account can write there, so root `zonecfg` can no longer be made to
+parse attacker-chosen directives.
+
+## M5 — `freebsd-jail`: the root filesystem download is gated and verifiable
+
+The base archive is fetched with `host.fetch` instead of the `fetch` binary, so
+the manifest's `http_domains` actually covers it; `http_domains` now declares
+`download.freebsd.org` explicitly, and `fetch` is gone from `binaries`. `arch()`
+is validated against `amd64|arm64|i386` at `init()` and before it is concatenated
+into the URL. A new `--base-template-sha256` pins the digest for either download
+path, and `verify-signature` now also applies to the default `base.txz`.
+
+## M6 — `freebsd-jail`: a verified stop gates the `rm -rf`
+
+`destroyJail` stops the jail, then confirms with `jls -j <name>` (exit status, not
+an error substring) that it is gone, polling up to `--jail-stop-timeout` (new,
+default 30s). Only then does it remove the config, unmount and delete the root.
+`unmountJailRoot(root, strict)` propagates a failed `umount` on the destroy path,
+`removeJailRoot` propagates a failed `rm`, and `ipam.release` runs only after all
+of that succeeded.
+
+## M7 — `openbsd-vmd`: the status check parses the table; the disk removal is gated
+
+`vmctlStatusReachable` now requires the real header (`ID PID ... STATE NAME`) on
+the first line of output, so an error message that quotes those words is no longer
+mistaken for a healthy vmd. `destroyVM` stops the VM, then confirms via
+`vmctl status` that the name is gone (polling up to `--openbsd-vm-stop-timeout`,
+new, default 30s) before removing the disk. `cleanupOrphans` now goes through the
+same `destroyVM`, so it can no longer discard the stop result and `rm -rf`
+regardless, and a failed removal is logged instead of silently uncounted.
+
+## M8 — `kubernetes`: "network off" is verified, not assumed
+
+`init()` now checks that the cluster's CNI enforces NetworkPolicy, by reading the
+`kube-system` pod names and matching known policy-capable CNIs (Calico, Cilium,
+Antrea, Weave, kube-router, OVN-Kubernetes, Canal) against known-incapable ones
+(flannel, AWS VPC CNI). If nothing policy-capable is found, it refuses to start
+with an explanation, because a CNI that ignores NetworkPolicy leaves every
+workspace with full egress while the plugin reports network as off. The CNI
+requirement is documented in the manifest `description`; an operator who has
+verified enforcement another way can set `--kubernetes-skip-cni-check`.
+
+## M9 — `netbsd-account`: the home directory is derived, not trusted
+
+`destroyAccount` ignores the caller-supplied home, recomputes
+`homeBase() + "/" + account` from the validated account, and logs when the handle
+disagrees. A corrupted or hand-edited state file can no longer turn the escalated
+`rm -rf` into `sudo rm -rf /`.
+
+## M10 — `freebsd-jail`: jail.conf mount inputs are validated
+
+`buildJailConfig` rejects a quote, a control character, or a `..` segment in
+`work_dir`, `cache_mount_path` and `workspace_base_path` before interpolating
+them, so a value cannot close the quoted mount line and have the remainder parsed
+as `exec.prestart` (which runs as root).
+
+## M11 — `zones`: control characters are rejected, brand/base zone are validated
+
+`zonecfgValue` throws on any C0 control character or DEL instead of quoting it —
+`zonecfg -f` is line-oriented, so a newline ends the directive and the next line
+is parsed as a fresh subcommand. `brand()` and `baseZone()` are validated against
+the same safe-name rules as a zone name, at the point of use.
+
+## M12 — all plugins: host-visible names derive from `instance_id`
+
+Every plugin that names a host-visible resource now derives it from
+`spec.instance_id` (validated as a safe name, required) instead of the public
+`workspace_id`: the jail, zone, VM, container and pod names, their root/dataset/
+disk paths, `jail.conf` filenames, host workspace directories, the proxmox guest
+hostname, and the IPAM key (so `release` matches `allocate`). `proxmox-lxc` no
+longer hashes the workspace id into the VMID, so workspace-id → host-resource is
+no longer a pure function.
+
+`destroyWorkspaceByID` is therefore removed from `freebsd-jail`, `zones`,
+`openbsd-vmd` and `proxmox-lxc`: the name cannot be recomputed from a workspace
+id. Core already treats a missing lifecycle function as a no-op
+(`internal/script/provisioner.go`), reaches these resources through the state file
+(`destroy`/`destroyByID`), and falls back to `cleanupOrphans` for a leftover with
+no state entry — the same pattern `netbsd-account` already used.
+
+## Verification
+
+`npx tsc --noEmit` is clean; `npx vitest run` is 216 tests passing (was 169);
+`node scripts/build.js --check` reports every deployed artifact up to date;
+`go build ./...` and `go test ./...` pass.

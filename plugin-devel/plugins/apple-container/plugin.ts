@@ -30,8 +30,25 @@ function networkName(): string {
   return str(host.options["container-network"]) || "default";
 }
 
-function containerName(workspaceID: string): string {
-  return "wsd-" + workspaceID;
+function containerName(instanceID: string): string {
+  return "wsd-" + instanceID;
+}
+
+// requireInstanceID returns the per-instance identity core assigns. The
+// container name and the host workspace directory are visible to every other
+// tenant (`container ls`, the filesystem), so they are derived from this rather
+// than from the public workspace id.
+const containerRefRE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+function requireInstanceID(id: string): string {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("apple-container requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (!containerRefRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
 }
 
 // validateImage rejects anything that is not a plain image reference.
@@ -60,8 +77,6 @@ function validateImage(image: string): void {
 
 // validateContainerRef guards a container id/name before a destructive
 // `container delete`, where a leading "-" would be parsed as an option.
-const containerRefRE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
-
 function validateContainerRef(id: string): void {
   if (id === "") {
     throw new Error("container id is required");
@@ -99,7 +114,8 @@ const appleContainerPlugin: RuntimePlugin = {
 
   provision(spec: ProvisionSpec): Handle {
     validateImage(spec.image);
-    const name = containerName(spec.workspace_id);
+    const instanceID = requireInstanceID(str(spec.instance_id));
+    const name = containerName(instanceID);
 
     const pull = host.run(["container", "image", "pull", spec.image]);
     if (pull.exit_code !== 0) {
@@ -120,7 +136,7 @@ const appleContainerPlugin: RuntimePlugin = {
       args.push("--volume", spec.cache_mount_path + ":/cache");
     }
     if (spec.workspace_base_path) {
-      const hostDir = spec.workspace_base_path + "/" + spec.workspace_id;
+      const hostDir = spec.workspace_base_path + "/" + instanceID;
       const mk = host.run(["mkdir", "-p", hostDir]);
       if (mk.exit_code !== 0) {
         throw new Error("failed to create workspace dir " + hostDir + ": " + mk.stderr);

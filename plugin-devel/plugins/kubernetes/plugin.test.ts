@@ -40,6 +40,11 @@ function captureHost(runs: RunCall[]) {
   });
 }
 
+// The workspace id is public; the instance id is the random per-instance
+// identity core assigns. Pod names derive from the latter.
+const instanceID = "ac-abc123";
+const podName = "wsd-" + instanceID;
+
 describe("kubernetes plugin", () => {
   it("declares its metadata and namespace options", () => {
     expect(plugin.name).toBe("kubernetes");
@@ -100,15 +105,15 @@ describe("kubernetes plugin", () => {
   it("applies a pod manifest with the expected shape during provision", () => {
     const runs: RunCall[] = [];
     captureHost(runs);
-    const handle = plugin.provision({ workspace_id: "ws-123", image: "alpine:latest", work_dir: "/workspace/repo" });
-    expect(handle.native_id).toBe("wsd-ws-123");
+    const handle = plugin.provision({ workspace_id: "ws-123", instance_id: instanceID, image: "alpine:latest", work_dir: "/workspace/repo" });
+    expect(handle.native_id).toBe(podName);
 
     const apply = runs.find((r) => r.argv.includes("apply"));
     expect(apply).toBeTruthy();
     const manifest = JSON.parse(apply!.stdin!);
     expect(manifest.kind).toBe("Pod");
     expect(manifest.apiVersion).toBe("v1");
-    expect(manifest.metadata.name).toBe("wsd-ws-123");
+    expect(manifest.metadata.name).toBe(podName);
     // 64 bits (16 hex), not the old 32: a collision in this label applies one
     // workspace's NetworkPolicy to another workspace's pod. See L3.
     expect(manifest.metadata.labels["wsd.io/workspace-key"]).toMatch(/^[0-9a-f]{16}$/);
@@ -129,7 +134,7 @@ describe("kubernetes plugin", () => {
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
-    expect(() => plugin.provision({ workspace_id: "ws-123", image: "alpine", work_dir: "/w" })).toThrow(/timed out/);
+    expect(() => plugin.provision({ workspace_id: "ws-123", instance_id: instanceID, image: "alpine", work_dir: "/w" })).toThrow(/timed out/);
     const gets = runs.filter((r) => r.argv.includes("jsonpath={.status.phase}"));
     expect(gets.length).toBe(120);
   });
@@ -201,7 +206,7 @@ describe("kubernetes plugin", () => {
       },
     });
     expect(() =>
-      plugin.provision({ workspace_id: "ws-123", image: "alpine", work_dir: "/w" }),
+      plugin.provision({ workspace_id: "ws-123", instance_id: instanceID, image: "alpine", work_dir: "/w" }),
     ).not.toThrow();
     expect(() => plugin.setNetwork({ native_id: "wsd-ws-123" }, false)).not.toThrow();
     expect(() => plugin.destroyByID("wsd-ws-123")).not.toThrow();
@@ -212,5 +217,89 @@ describe("kubernetes plugin", () => {
     captureHost(runs);
     expect(() => plugin.destroyByID("--all")).toThrow(/invalid pod name/);
     expect(runs).toHaveLength(0);
+  });
+
+  // --- M8: "network off" is a NetworkPolicy, which is only a control if the
+  // cluster's CNI enforces one ---
+
+  it("refuses to start on a CNI that does not enforce NetworkPolicy", () => {
+    // flannel in its default mode accepts the deny-all policy and ignores it,
+    // so every workspace would keep full egress while the plugin reported
+    // network as off. init() must refuse rather than silently trust it.
+    installMockHost({
+      options: { "kubernetes-namespace": "default", "kubernetes-kubeconfig": "" },
+      run: (argv: string[]) => {
+        if (argv.includes("name")) {
+          return { stdout: "pod/kube-flannel-ds-abc12\npod/coredns-xyz\n", stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.init()).toThrow(/does not appear to enforce one/);
+  });
+
+  it("refuses to start when no CNI can be identified", () => {
+    installMockHost({
+      options: { "kubernetes-namespace": "default", "kubernetes-kubeconfig": "" },
+      run: (argv: string[]) => {
+        if (argv.includes("name")) {
+          return { stdout: "pod/coredns-xyz\n", stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.init()).toThrow(/no policy-capable CNI/);
+  });
+
+  it("starts when the CNI enforces NetworkPolicy", () => {
+    for (const cni of ["calico-node-abc12", "cilium-xyz", "antrea-agent-1", "ovnkube-node-2", "canal-3", "weave-net-4"]) {
+      installMockHost({
+        options: { "kubernetes-namespace": "default", "kubernetes-kubeconfig": "" },
+        run: (argv: string[]) => {
+          if (argv.includes("name")) {
+            return { stdout: "pod/" + cni + "\npod/coredns-xyz\n", stderr: "", exit_code: 0 };
+          }
+          return { stdout: "", stderr: "", exit_code: 0 };
+        },
+      });
+      expect(() => plugin.init()).not.toThrow();
+    }
+  });
+
+  it("honours --kubernetes-skip-cni-check for a cluster it cannot classify", () => {
+    installMockHost({
+      options: { "kubernetes-namespace": "default", "kubernetes-kubeconfig": "", "kubernetes-skip-cni-check": true },
+      run: (argv: string[]) => {
+        if (argv.includes("name")) {
+          return { stdout: "pod/kube-flannel-ds-abc12\n", stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.init()).not.toThrow();
+  });
+
+  // --- M12: host-visible names come from instance_id ---
+
+  it("names the pod after instance_id, not the public workspace id", () => {
+    const runs: RunCall[] = [];
+    captureHost(runs);
+    const handle = plugin.provision({
+      workspace_id: "ws-123",
+      instance_id: instanceID,
+      image: "alpine:latest",
+      work_dir: "/workspace/repo",
+    });
+
+    expect(handle.native_id).toBe(podName);
+    expect(handle.native_id).not.toContain("ws-123");
+    // `kubectl get pods` must not disclose another tenant's workspace id.
+    const manifest = JSON.parse(runs.find((r) => r.argv.includes("apply"))!.stdin!);
+    expect(manifest.metadata.name).not.toContain("ws-123");
+  });
+
+  it("refuses to provision without an instance_id", () => {
+    captureHost([]);
+    expect(() => plugin.provision({ workspace_id: "ws-123", image: "alpine", work_dir: "/w" })).toThrow(/instance_id/);
   });
 });

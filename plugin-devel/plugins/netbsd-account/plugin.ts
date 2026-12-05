@@ -228,6 +228,15 @@ function handleFor(account: string, workDir: string): Handle {
 
 function destroyAccount(account: string, home: string): void {
   validateAccountName(account);
+  // The home directory is derived from the validated account, never taken from
+  // a caller-supplied value. It becomes the argument of an escalated
+  // `rm -rf`, so a corrupted or hand-edited state file carrying home="/" would
+  // otherwise reach `sudo rm -rf /`. The plugin only ever creates
+  // homeBase() + "/" + account, so deriving it here loses nothing.
+  const expectedHome = homeBase() + "/" + account;
+  if (home !== "" && home !== expectedHome) {
+    host.log(1, "netbsd-account: ignoring handle home " + JSON.stringify(home) + " for " + account + "; using " + expectedHome);
+  }
 
   const ud = host.run(escalate(["userdel", "-r", account]));
   if (ud.exit_code !== 0 && !isBenignUserError(ud.stderr)) {
@@ -241,7 +250,7 @@ function destroyAccount(account: string, home: string): void {
 
   // userdel -r removes the home, but a partially provisioned account (useradd
   // failed after the home was created) has no passwd entry to clean up.
-  host.run(escalate(["rm", "-rf", home]));
+  host.run(escalate(["rm", "-rf", expectedHome]));
 }
 
 const netbsdAccountPlugin: RuntimePlugin = {
@@ -369,6 +378,9 @@ const netbsdAccountPlugin: RuntimePlugin = {
   },
 
   destroy(handle: Handle): void {
+    // handle.home is deliberately ignored: destroyAccount derives the home from
+    // the validated account so a tampered state file cannot redirect an
+    // escalated rm -rf.
     destroyAccount(str(handle.native_id), str(handle.home));
   },
 

@@ -16,10 +16,11 @@ function zonepath() {
   return str(host.options["zones-zonepath"]);
 }
 function brand() {
-  return str(host.options["zones-brand"]) || defaultBrand;
+  return validateZonecfgName("zones brand", str(host.options["zones-brand"]) || defaultBrand);
 }
 function baseZone() {
-  return str(host.options["zones-base-zone"]);
+  const value = str(host.options["zones-base-zone"]);
+  return value === "" ? "" : validateZonecfgName("zones base zone", value);
 }
 function networkMode() {
   return str(host.options["zones-network-mode"]) || "shared";
@@ -112,6 +113,16 @@ function validateWorkspaceID(id) {
     throw new Error("invalid workspace id " + JSON.stringify(id));
   }
 }
+function requireInstanceID(id) {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("zones requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (value.indexOf("..") !== -1 || value.indexOf("/") !== -1 || value.indexOf("\\") !== -1 || !safeNameRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
 function validateZoneName(name) {
   if (str(name).trim() === "") {
     throw new Error("zone name is required");
@@ -163,15 +174,28 @@ function validateConfig() {
   }
   validateDNSServers();
 }
+const controlCharsRE = /[\u0000-\u001f\u007f]/;
 function zonecfgValue(value) {
   if (value === "") {
     return '""';
+  }
+  if (controlCharsRE.test(value)) {
+    throw new Error("refusing to write a zonecfg value containing a control character: " + JSON.stringify(value));
   }
   if (!/[\s"'\\;]/.test(value)) {
     return value;
   }
   const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   return '"' + escaped + '"';
+}
+function validateZonecfgName(kind, value) {
+  if (str(value).trim() === "") {
+    throw new Error(kind + " is required");
+  }
+  if (value.indexOf("..") !== -1 || /[\/\\]/.test(value) || controlCharsRE.test(value) || !safeNameRE.test(value)) {
+    throw new Error("invalid " + kind + " " + JSON.stringify(value));
+  }
+  return value;
 }
 function buildZoneConfig(c) {
   const lines = [];
@@ -366,14 +390,20 @@ function zoneHasResource(zoneName, resType) {
   return res.stdout.trim() !== "";
 }
 function applyZoneConfig(zoneName, script) {
-  const path = "/tmp/wsd-zonecfg-" + zoneName;
+  const dir = "/tmp/wsd-zonecfg-" + host.crypto.randomBytes(16);
+  const mk = host.run(["mkdir", "-m", "700", dir]);
+  if (mk.exit_code !== 0) {
+    throw new Error("failed to create a private zonecfg directory " + dir + ": " + str(mk.stderr).trim());
+  }
+  host.onFail(["rm", "-rf", dir]);
+  const path = dir + "/zonecfg";
   const write = host.run(["tee", path], { stdin: script });
   if (write.exit_code !== 0) {
+    host.run(["rm", "-rf", dir]);
     throw new Error("failed to write temporary zonecfg file");
   }
-  host.onFail(["rm", "-f", path]);
   const res = host.run(escalate(["zonecfg", "-z", zoneName, "-f", path]));
-  host.run(["rm", "-f", path]);
+  host.run(["rm", "-rf", dir]);
   if (res.exit_code !== 0) {
     throw new Error("zonecfg failed for " + zoneName + ": " + res.stderr);
   }
@@ -658,7 +688,7 @@ const zonesPlugin = {
   provision(spec) {
     validateConfig();
     validateWorkspaceID(str(spec.workspace_id));
-    const zoneName = zoneNamePrefix + str(spec.workspace_id);
+    const zoneName = zoneNamePrefix + requireInstanceID(str(spec.instance_id));
     validateZoneName(zoneName);
     const zonePath = zonePathFor(zoneName);
     validateZonePath(zonePath);
@@ -673,89 +703,89 @@ const zonesPlugin = {
       address = str(spec.ip4_address);
     }
     if (address === "" && hasIPPool()) {
-      address = host.ipam.allocate(str(spec.workspace_id));
+      address = host.ipam.allocate(requireInstanceID(str(spec.instance_id)));
       if (mode === "exclusive" && router === "") {
         router = host.ipam.gateway();
       }
     }
-    if (mode === "shared") {
-      if (ifaceName === "") {
-        throw new Error("zones shared networking requires a data link (-zones-interface)");
-      }
-      validateInterfaceName(ifaceName);
-      if (address === "") {
-        address = globalZonePrimaryIPv4();
-      }
-      validateAddress(address, false);
-      if (router !== "") {
-        validateRouter(router);
-      }
-    } else {
-      if (ifaceName === "") {
-        throw new Error("zones exclusive networking requires an uplink interface (-zones-interface)");
-      }
-      validateInterfaceName(ifaceName);
-      if (address !== "") {
-        validateAddress(address, true);
-        if (router === "") {
-          throw new Error("static exclusive-IP requires a default router (-zones-defrouter)");
-        }
-        validateRouter(router);
-        if (dnsServers().length === 0) {
-          throw new Error("static exclusive-IP requires explicit DNS servers (-zones-dns-servers)");
-        }
-      } else if (router !== "") {
-        throw new Error("zones default router provided without an IPv4 address; omit it for DHCP");
-      }
-    }
-    validateDNSServers();
-    if (!isDir(zonepath())) {
-      throw new Error("zones zonepath " + zonepath() + " is not a directory");
-    }
-    let workspaceHostDir = "";
-    if (str(spec.workspace_base_path) !== "") {
-      const base = str(spec.workspace_base_path);
-      if (base.indexOf("/") !== 0) {
-        throw new Error("workspace base path " + JSON.stringify(base) + " must be absolute for zones");
-      }
-      workspaceHostDir = base + "/" + str(spec.workspace_id);
-      const mkdir = host.run(["mkdir", "-p", workspaceHostDir]);
-      if (mkdir.exit_code !== 0) {
-        throw new Error("failed to create workspace host directory " + workspaceHostDir + ": " + mkdir.stderr);
-      }
-    }
-    if (str(spec.cache_mount_path) !== "" && str(spec.cache_mount_path).indexOf("/") !== 0) {
-      throw new Error("cache mount path " + JSON.stringify(str(spec.cache_mount_path)) + " must be absolute for zones");
-    }
     let vnic = "";
-    if (mode === "exclusive") {
-      vnic = vnicNameForZone(zoneName);
-      ensureVNIC(ifaceName, vnic);
-    }
-    const physical = mode === "exclusive" ? vnic : ifaceName;
-    deleteZoneConfig(zoneName);
-    let removeNet = false;
-    let removeFS = false;
-    if (baseZone() !== "") {
-      removeNet = zoneHasResource(baseZone(), "net");
-      removeFS = zoneHasResource(baseZone(), "fs");
-    }
-    const config = buildZoneConfig({
-      name: zoneName,
-      zonePath,
-      brand: brand(),
-      baseZone: baseZone(),
-      networkMode: mode,
-      physical,
-      address,
-      defRouter: router,
-      workDir: str(spec.work_dir),
-      workspaceHostDir,
-      cacheMountPath: str(spec.cache_mount_path),
-      removeNet,
-      removeFS
-    });
     try {
+      if (mode === "shared") {
+        if (ifaceName === "") {
+          throw new Error("zones shared networking requires a data link (-zones-interface)");
+        }
+        validateInterfaceName(ifaceName);
+        if (address === "") {
+          address = globalZonePrimaryIPv4();
+        }
+        validateAddress(address, false);
+        if (router !== "") {
+          validateRouter(router);
+        }
+      } else {
+        if (ifaceName === "") {
+          throw new Error("zones exclusive networking requires an uplink interface (-zones-interface)");
+        }
+        validateInterfaceName(ifaceName);
+        if (address !== "") {
+          validateAddress(address, true);
+          if (router === "") {
+            throw new Error("static exclusive-IP requires a default router (-zones-defrouter)");
+          }
+          validateRouter(router);
+          if (dnsServers().length === 0) {
+            throw new Error("static exclusive-IP requires explicit DNS servers (-zones-dns-servers)");
+          }
+        } else if (router !== "") {
+          throw new Error("zones default router provided without an IPv4 address; omit it for DHCP");
+        }
+      }
+      validateDNSServers();
+      if (!isDir(zonepath())) {
+        throw new Error("zones zonepath " + zonepath() + " is not a directory");
+      }
+      let workspaceHostDir = "";
+      if (str(spec.workspace_base_path) !== "") {
+        const base = str(spec.workspace_base_path);
+        if (base.indexOf("/") !== 0) {
+          throw new Error("workspace base path " + JSON.stringify(base) + " must be absolute for zones");
+        }
+        workspaceHostDir = base + "/" + requireInstanceID(str(spec.instance_id));
+        const mkdir = host.run(["mkdir", "-p", workspaceHostDir]);
+        if (mkdir.exit_code !== 0) {
+          throw new Error("failed to create workspace host directory " + workspaceHostDir + ": " + mkdir.stderr);
+        }
+      }
+      if (str(spec.cache_mount_path) !== "" && str(spec.cache_mount_path).indexOf("/") !== 0) {
+        throw new Error("cache mount path " + JSON.stringify(str(spec.cache_mount_path)) + " must be absolute for zones");
+      }
+      if (mode === "exclusive") {
+        vnic = vnicNameForZone(zoneName);
+        ensureVNIC(ifaceName, vnic);
+      }
+      const physical = mode === "exclusive" ? vnic : ifaceName;
+      deleteZoneConfig(zoneName);
+      let removeNet = false;
+      let removeFS = false;
+      if (baseZone() !== "") {
+        removeNet = zoneHasResource(baseZone(), "net");
+        removeFS = zoneHasResource(baseZone(), "fs");
+      }
+      const config = buildZoneConfig({
+        name: zoneName,
+        zonePath,
+        brand: brand(),
+        baseZone: baseZone(),
+        networkMode: mode,
+        physical,
+        address,
+        defRouter: router,
+        workDir: str(spec.work_dir),
+        workspaceHostDir,
+        cacheMountPath: str(spec.cache_mount_path),
+        removeNet,
+        removeFS
+      });
       applyZoneConfig(zoneName, config);
       if (baseZone() !== "") {
         const clone = host.run(escalate(["zoneadm", "-z", zoneName, "clone", "-X", baseZone()]));
@@ -796,10 +826,11 @@ const zonesPlugin = {
   destroyByID(id) {
     destroyZone(id);
   },
-  destroyWorkspaceByID(workspaceID) {
-    validateWorkspaceID(workspaceID);
-    destroyZone(zoneNamePrefix + workspaceID);
-  },
+  // There is deliberately no destroyWorkspaceByID: the zone name is derived
+  // from instance_id, which is random and independent of the workspace id, so it
+  // cannot be recomputed from a workspace id. Core reaches the zone through the
+  // state file (destroy/destroyByID) and, for a leftover with no state entry,
+  // through cleanupOrphans.
   recover(nativeID, workDir) {
     validateZoneName(nativeID);
     const state = zoneState(nativeID);

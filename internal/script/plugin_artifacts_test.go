@@ -285,10 +285,15 @@ func TestDeployedFreeBSDJailPlugin(t *testing.T) {
 	if r.Name != "freebsd-jail" || r.OS != "freebsd" || r.Isolation != "jail" {
 		t.Fatalf("metadata = %q/%q/%q", r.Name, r.OS, r.Isolation)
 	}
-	for _, b := range []string{"jail", "jexec", "jls", "tar", "chroot", "mdo", "tee", "fetch"} {
+	for _, b := range []string{"jail", "jexec", "jls", "tar", "chroot", "mdo", "tee", "cp"} {
 		if !r.binaries[b] {
 			t.Fatalf("%s binary not allowed: %v", b, r.binaries)
 		}
+	}
+	// fetch(1) is deliberately absent: the base archive now downloads through
+	// host.fetch, so the manifest's http_domains gate covers it.
+	if r.binaries["fetch"] {
+		t.Fatalf("fetch binary must not be allowed: %v", r.binaries)
 	}
 
 	byFlag := make(map[string]Option, len(r.Options))

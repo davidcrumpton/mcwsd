@@ -107,7 +107,7 @@ describe("docker plugin", () => {
         return { stdout: "cid123", stderr: "", exit_code: 0 };
       },
     });
-    expect(() => plugin.provision({ workspace_id: "ws-abc", image: "--volume=/:/host", work_dir: "/w" })).toThrow(
+    expect(() => plugin.provision({ workspace_id: "ws-abc", instance_id: "ac-abc123", image: "--volume=/:/host", work_dir: "/w" })).toThrow(
       /invalid workspace image/,
     );
     // Rejected before any docker command runs, so nothing was pulled or created.
@@ -123,7 +123,7 @@ describe("docker plugin", () => {
       },
     });
     expect(() =>
-      plugin.provision({ workspace_id: "ws-abc", image: "ghcr.io/acme/dev:24.04", work_dir: "/w" }),
+      plugin.provision({ workspace_id: "ws-abc", instance_id: "ac-abc123", image: "ghcr.io/acme/dev:24.04", work_dir: "/w" }),
     ).not.toThrow();
     expect(runs[0]).toEqual(["docker", "pull", "ghcr.io/acme/dev:24.04"]);
   });
@@ -138,5 +138,36 @@ describe("docker plugin", () => {
     });
     expect(() => plugin.destroyByID("--force")).toThrow(/invalid container id/);
     expect(runs).toHaveLength(0);
+  });
+
+  // --- M12: host-visible names come from instance_id ---
+
+  it("names the container and host directory after instance_id", () => {
+    const runs: string[][] = [];
+    installMockHost({
+      run: (argv: string[]) => {
+        runs.push(argv);
+        return { stdout: "cid123", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.provision({
+      workspace_id: "ws-abc",
+      instance_id: "ac-abc123",
+      image: "alpine",
+      work_dir: "/workspace/repo",
+      workspace_base_path: "/srv/wsd",
+    });
+
+    // `docker ps` and the filesystem must not disclose another tenant's
+    // workspace id.
+    const joined = runs.map((r) => r.join(" "));
+    expect(joined.some((c) => c.indexOf("ws-abc") !== -1)).toBe(false);
+    expect(runs[1]).toEqual(["mkdir", "-p", "/srv/wsd/ac-abc123"]);
+    expect(runs.find((r) => r.includes("--name"))).toContain("wsd-ac-abc123");
+  });
+
+  it("refuses to provision without an instance_id", () => {
+    installMockHost({ run: () => ({ stdout: "", stderr: "", exit_code: 0 }) });
+    expect(() => plugin.provision({ workspace_id: "ws-abc", image: "alpine", work_dir: "/w" })).toThrow(/instance_id/);
   });
 });

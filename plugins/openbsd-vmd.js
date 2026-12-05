@@ -24,6 +24,9 @@ function memory() {
 function processors() {
   return num(host.options["openbsd-processors"], 1);
 }
+function vmStopTimeoutMs() {
+  return num(host.options["openbsd-vm-stop-timeout"], 30) * 1e3;
+}
 function loginUser() {
   return str(host.options["openbsd-login-user"]) || "root";
 }
@@ -66,6 +69,16 @@ function validateWorkspaceID(id) {
     throw new Error("invalid workspace id " + JSON.stringify(id));
   }
 }
+function requireInstanceID(id) {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("openbsd-vmd requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (value.indexOf("..") !== -1 || value.indexOf("/") !== -1 || value.indexOf("\\") !== -1 || !safeNameRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
 function validateVMName(vmName) {
   if (str(vmName).trim() === "") {
     throw new Error("openbsd VM name is required");
@@ -104,8 +117,16 @@ function parseVMIDByName(output, vmName) {
 function localGuestIP(vmID) {
   return localNetworkPrefix + "." + vmID + "." + localGuestLast;
 }
-function vmctlStatusReachable(out) {
-  return out.indexOf("STATE") !== -1 && out.indexOf("NAME") !== -1;
+function vmctlStatusReachable(res) {
+  const out = str(res.stdout);
+  if (out.trim() === "") {
+    return false;
+  }
+  const header = out.split("\n")[0];
+  return /\bID\b/.test(header) && /\bPID\b/.test(header) && /\bSTATE\b/.test(header) && /\bNAME\b/.test(header);
+}
+function vmctlStatusOk(res) {
+  return res.exit_code === 0 || vmctlStatusReachable(res);
 }
 function isBenignVMError(stderr) {
   const s = str(stderr).toLowerCase();
@@ -227,11 +248,47 @@ function waitForSSH(ip) {
     host.sleep(2e3);
   }
 }
+function vmIsRunning(vmName) {
+  const res = host.run(escalate(["vmctl", "status"]));
+  if (!vmctlStatusOk(res)) {
+    return { known: false, running: false };
+  }
+  const out = str(res.stdout);
+  const lines = out.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const fields = lines[i].trim().split(/\s+/);
+    if (fields.length >= 2 && fields[fields.length - 1] === vmName) {
+      return { known: true, running: true };
+    }
+  }
+  return { known: true, running: false };
+}
+function waitForVMGone(vmName) {
+  const deadline = Date.now() + vmStopTimeoutMs();
+  let last = { known: false, running: false };
+  for (; ; ) {
+    last = vmIsRunning(vmName);
+    if (last.known && !last.running) {
+      return last;
+    }
+    if (Date.now() > deadline) {
+      return last;
+    }
+    host.sleep(500);
+  }
+}
 function destroyVM(vmName) {
   validateVMName(vmName);
   const stop = host.run(escalate(["vmctl", "stop", "-f", vmName]));
   if (stop.exit_code !== 0 && !isBenignVMError(stop.stderr)) {
     throw new Error("failed to stop VM " + vmName + ": " + stop.stderr);
+  }
+  const gone = waitForVMGone(vmName);
+  if (!gone.known) {
+    throw new Error("refusing to remove " + vmDiskDir(vmName) + ": could not confirm VM " + vmName + " stopped (vmctl status unavailable)");
+  }
+  if (gone.running) {
+    throw new Error("refusing to remove " + vmDiskDir(vmName) + ": VM " + vmName + " is still running");
   }
   const rm = host.run(escalate(["rm", "-rf", vmDiskDir(vmName)]));
   if (rm.exit_code !== 0) {
@@ -273,6 +330,12 @@ const openbsdVMDPlugin = {
       type: "int",
       default: "1",
       usage: "Number of processors passed to vmctl(8) -p for each VM (only passed when > 1)"
+    },
+    {
+      flag: "openbsd-vm-stop-timeout",
+      type: "int",
+      default: "30",
+      usage: "Seconds to wait for vmctl(8) to confirm a VM has stopped before refusing to delete its disk"
     },
     {
       flag: "openbsd-login-user",
@@ -354,14 +417,15 @@ const openbsdVMDPlugin = {
       throw new Error("openbsd VM root " + root + " is not writable");
     }
     const status = host.run(escalate(["vmctl", "status"]));
-    if (status.exit_code !== 0 && !vmctlStatusReachable(status.stdout)) {
+    if (!vmctlStatusOk(status)) {
       throw new Error("vmctl status failed (is vmd(8) running, and is escalation configured?): " + status.stderr);
     }
   },
   provision(spec) {
     const workspaceID = str(spec.workspace_id);
     validateWorkspaceID(workspaceID);
-    const vmName = vmNamePrefix + workspaceID;
+    const instanceID = requireInstanceID(str(spec.instance_id));
+    const vmName = vmNamePrefix + instanceID;
     const diskDir = vmDiskDir(vmName);
     const disk = diskPath(vmName);
     const mk = host.run(["mkdir", "-p", diskDir]);
@@ -394,17 +458,18 @@ const openbsdVMDPlugin = {
   destroyByID(id) {
     destroyVM(id);
   },
-  destroyWorkspaceByID(workspaceID) {
-    validateWorkspaceID(workspaceID);
-    destroyVM(vmNamePrefix + workspaceID);
-  },
+  // There is deliberately no destroyWorkspaceByID: the VM name is derived from
+  // instance_id, which is random and independent of the workspace id, so it
+  // cannot be recomputed from a workspace id. Core reaches the VM through the
+  // state file (destroy/destroyByID) and, for a leftover with no state entry,
+  // through cleanupOrphans.
   recover(nativeID, workDir) {
     validateVMName(nativeID);
     if (host.run(["test", "-d", vmDiskDir(nativeID)]).exit_code !== 0) {
       throw new Error("VM " + nativeID + " not found");
     }
     const status = host.run(escalate(["vmctl", "status"]));
-    if (status.exit_code !== 0 && !vmctlStatusReachable(status.stdout)) {
+    if (!vmctlStatusOk(status)) {
       throw new Error("failed to query vmctl status for VM " + nativeID + ": " + status.stderr);
     }
     const vmID = parseVMIDByName(str(status.stdout), nativeID);
@@ -437,9 +502,11 @@ const openbsdVMDPlugin = {
       if (host.run(["test", "-f", root + "/" + name + "/" + diskFileName]).exit_code !== 0) {
         continue;
       }
-      host.run(escalate(["vmctl", "stop", "-f", name]));
-      if (host.run(escalate(["rm", "-rf", root + "/" + name])).exit_code === 0) {
+      try {
+        destroyVM(name);
         removed++;
+      } catch (e) {
+        host.log(1, "openbsd-vmd: cleanupOrphans failed for " + name + ": " + str(e));
       }
     }
     return removed;

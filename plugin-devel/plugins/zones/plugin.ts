@@ -47,10 +47,16 @@ function zonepath(): string {
   return str(host.options["zones-zonepath"]);
 }
 function brand(): string {
-  return str(host.options["zones-brand"]) || defaultBrand;
+  // brand reaches zonecfg as a bare token (`set brand=<value>`) and a
+  // filesystem path (the pkgcreatezone installer), so it is validated here
+  // rather than trusted from the option.
+  return validateZonecfgName("zones brand", str(host.options["zones-brand"]) || defaultBrand);
 }
 function baseZone(): string {
-  return str(host.options["zones-base-zone"]);
+  // Likewise for the golden zone name, which becomes `create -t <value>`,
+  // `zoneadm clone <value>` and a ZFS dataset path.
+  const value = str(host.options["zones-base-zone"]);
+  return value === "" ? "" : validateZonecfgName("zones base zone", value);
 }
 function networkMode(): string {
   return str(host.options["zones-network-mode"]) || "shared";
@@ -161,6 +167,22 @@ function validateWorkspaceID(id: string): void {
   }
 }
 
+// requireInstanceID returns the per-instance identity core assigns, validated
+// to the same safe-name rules as a workspace id. Every host-visible name this
+// plugin creates (zone, ZFS dataset, VNIC, host workspace directory) is derived
+// from it rather than from the workspace id, which is public and enumerable via
+// `zoneadm list` and the zonepath.
+function requireInstanceID(id: string): string {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("zones requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (value.indexOf("..") !== -1 || value.indexOf("/") !== -1 || value.indexOf("\\") !== -1 || !safeNameRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
+
 function validateZoneName(name: string): void {
   if (str(name).trim() === "") {
     throw new Error("zone name is required");
@@ -218,15 +240,39 @@ function validateConfig(): void {
 
 // --- zonecfg helpers ---
 
+// controlCharsRE matches C0 controls and DEL. None of the values zonecfg is fed
+// can legitimately contain one, and a newline is the dangerous case: `zonecfg
+// -f` is line-oriented, so an embedded newline ends the current directive and
+// the next line is parsed as a fresh subcommand (`add fs` of "/", `set brand=`,
+// ...). Quoting does not help — the quote is just a character inside a token
+// that the parser has already split on the newline.
+const controlCharsRE = /[\u0000-\u001f\u007f]/;
+
 function zonecfgValue(value: string): string {
   if (value === "") {
     return '""';
+  }
+  if (controlCharsRE.test(value)) {
+    throw new Error("refusing to write a zonecfg value containing a control character: " + JSON.stringify(value));
   }
   if (!/[\s"'\\;]/.test(value)) {
     return value;
   }
   const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   return '"' + escaped + '"';
+}
+
+// validateZonecfgName checks a value that zonecfg receives as a bare token
+// (brand, base zone). It cannot be quoted, so it is restricted to the same
+// character set as a zone name.
+function validateZonecfgName(kind: string, value: string): string {
+  if (str(value).trim() === "") {
+    throw new Error(kind + " is required");
+  }
+  if (value.indexOf("..") !== -1 || /[\/\\]/.test(value) || controlCharsRE.test(value) || !safeNameRE.test(value)) {
+    throw new Error("invalid " + kind + " " + JSON.stringify(value));
+  }
+  return value;
 }
 
 interface zoneConfig {
@@ -484,15 +530,39 @@ function zoneHasResource(zoneName: string, resType: string): boolean {
   return res.stdout.trim() !== "";
 }
 
+// applyZoneConfig writes a zonecfg script and runs `zonecfg -f` on it as root.
+//
+// The file must not be reachable by any other local account on the zone host:
+// this runtime's isolation model is one local account per workspace, so every
+// other tenant is an unprivileged local user who can write to /tmp. A fixed
+// name there ("/tmp/wsd-zonecfg-wsd-<id>", with an enumerable id) let such a
+// user pre-create the file, or win the race between the write and the escalated
+// zonecfg, and have root parse attacker-chosen directives — `add fs` of "/",
+// `set brand=`, ... The write itself is unprivileged, so it cannot defend
+// against a hostile directory.
+//
+// Instead: create a fresh directory whose name is 128 bits of randomness, mode
+// 0700, owned by the daemon. `mkdir` without -p fails if the path already
+// exists (including as a symlink), so losing a race means refusing, never
+// reusing someone else's directory. Everything below it is then writable only
+// by the daemon and root.
 function applyZoneConfig(zoneName: string, script: string): void {
-  const path = "/tmp/wsd-zonecfg-" + zoneName;
+  const dir = "/tmp/wsd-zonecfg-" + host.crypto.randomBytes(16);
+  const mk = host.run(["mkdir", "-m", "700", dir]);
+  if (mk.exit_code !== 0) {
+    throw new Error("failed to create a private zonecfg directory " + dir + ": " + str(mk.stderr).trim());
+  }
+  // Whatever happens next, the directory does not outlive this call.
+  host.onFail(["rm", "-rf", dir]);
+
+  const path = dir + "/zonecfg";
   const write = host.run(["tee", path], { stdin: script });
   if (write.exit_code !== 0) {
+    host.run(["rm", "-rf", dir]);
     throw new Error("failed to write temporary zonecfg file");
   }
-  host.onFail(["rm", "-f", path]);
   const res = host.run(escalate(["zonecfg", "-z", zoneName, "-f", path]));
-  host.run(["rm", "-f", path]);
+  host.run(["rm", "-rf", dir]);
   if (res.exit_code !== 0) {
     throw new Error("zonecfg failed for " + zoneName + ": " + res.stderr);
   }
@@ -800,7 +870,7 @@ const zonesPlugin: RuntimePlugin = {
     validateConfig();
     validateWorkspaceID(str(spec.workspace_id));
 
-    const zoneName = zoneNamePrefix + str(spec.workspace_id);
+    const zoneName = zoneNamePrefix + requireInstanceID(str(spec.instance_id));
     validateZoneName(zoneName);
     const zonePath = zonePathFor(zoneName);
     validateZonePath(zonePath);
@@ -817,7 +887,7 @@ const zonesPlugin: RuntimePlugin = {
     }
 
     if (address === "" && hasIPPool()) {
-      address = host.ipam.allocate(str(spec.workspace_id));
+      address = host.ipam.allocate(requireInstanceID(str(spec.instance_id)));
       if (mode === "exclusive" && router === "") {
         router = host.ipam.gateway();
       }
@@ -876,7 +946,7 @@ const zonesPlugin: RuntimePlugin = {
         if (base.indexOf("/") !== 0) {
           throw new Error("workspace base path " + JSON.stringify(base) + " must be absolute for zones");
         }
-        workspaceHostDir = base + "/" + str(spec.workspace_id);
+        workspaceHostDir = base + "/" + requireInstanceID(str(spec.instance_id));
         const mkdir = host.run(["mkdir", "-p", workspaceHostDir]);
         if (mkdir.exit_code !== 0) {
           throw new Error("failed to create workspace host directory " + workspaceHostDir + ": " + mkdir.stderr);
@@ -967,10 +1037,11 @@ const zonesPlugin: RuntimePlugin = {
     destroyZone(id);
   },
 
-  destroyWorkspaceByID(workspaceID: string): void {
-    validateWorkspaceID(workspaceID);
-    destroyZone(zoneNamePrefix + workspaceID);
-  },
+  // There is deliberately no destroyWorkspaceByID: the zone name is derived
+  // from instance_id, which is random and independent of the workspace id, so it
+  // cannot be recomputed from a workspace id. Core reaches the zone through the
+  // state file (destroy/destroyByID) and, for a leftover with no state entry,
+  // through cleanupOrphans.
 
   recover(nativeID: string, workDir: string): Handle {
     validateZoneName(nativeID);

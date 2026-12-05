@@ -25,6 +25,16 @@ function validateContainerRef(id) {
     throw new Error("invalid container id " + JSON.stringify(id));
   }
 }
+function requireInstanceID(id) {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("podman requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (!containerRefRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
 const podmanPlugin = {
   name: "podman",
   description: "Podman rootless OCI runtime, driven through the podman CLI",
@@ -41,7 +51,8 @@ const podmanPlugin = {
   },
   provision(spec) {
     validateImage(spec.image);
-    const name = "wsd-" + spec.workspace_id;
+    const instanceID = requireInstanceID(str(spec.instance_id));
+    const name = "wsd-" + instanceID;
     const pull = host.run(["podman", "pull", spec.image]);
     if (pull.exit_code !== 0) {
       throw new Error("failed to pull image " + spec.image + ": " + pull.stderr);
@@ -51,7 +62,7 @@ const podmanPlugin = {
       args.push("-v", spec.cache_mount_path + ":/cache");
     }
     if (spec.workspace_base_path) {
-      const hostDir = spec.workspace_base_path + "/" + spec.workspace_id;
+      const hostDir = spec.workspace_base_path + "/" + instanceID;
       const mk = host.run(["mkdir", "-p", hostDir]);
       if (mk.exit_code !== 0) {
         throw new Error("failed to create workspace dir " + hostDir + ": " + mk.stderr);

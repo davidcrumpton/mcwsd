@@ -20,7 +20,7 @@ func TestZonesPluginLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeScript(t, filepath.Join(bin, "pfexec"), "#!/bin/sh\nexec \"$@\"\n")
-	writeScript(t, filepath.Join(bin, "zoneadm"), "#!/bin/sh\ncase \"$*\" in\n  *\"list -pc\"*) printf '0:global:running:/::ipkg:shared\\n1:wsd-ws-1:running:/x:u:ipkg:shared\\n' ;;\nesac\nexit 0\n")
+	writeScript(t, filepath.Join(bin, "zoneadm"), "#!/bin/sh\ncase \"$*\" in\n  *\"list -pc\"*) printf '0:global:running:/::ipkg:shared\\n1:wsd-ac-1:running:/x:u:ipkg:shared\\n' ;;\nesac\nexit 0\n")
 	for _, name := range []string{"zonecfg", "zlogin", "zfs", "dladm", "ipadm", "chroot", "umount", "mkdir", "tee", "rm", "test", "cat"} {
 		writeScript(t, filepath.Join(bin, name), "#!/bin/sh\nexit 0\n")
 	}
@@ -41,12 +41,12 @@ func TestZonesPluginLifecycle(t *testing.T) {
 	}
 
 	h, err := p.Provision(context.Background(), runtime.ProvisionSpec{
-		WorkspaceID: "ws-1", WorkDir: "/workspace/repo",
+		WorkspaceID: "ws-1", InstanceID: "ac-1", WorkDir: "/workspace/repo",
 	})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}
-	if h.NativeID != "wsd-ws-1" || h.WorkDir != "/workspace/repo" {
+	if h.NativeID != "wsd-ac-1" || h.WorkDir != "/workspace/repo" {
 		t.Fatalf("handle = %#v", h)
 	}
 	if h.OS != runtime.OSIllumos || h.Isolation != runtime.IsolationZone {

@@ -120,6 +120,50 @@ function stripCIDR(addr) {
   const i = addr.indexOf("/");
   return i >= 0 ? addr.slice(0, i) : addr;
 }
+function ipv4ToInt(addr) {
+  const p = addr.split(".");
+  return (parseInt(p[0], 10) << 24 | parseInt(p[1], 10) << 16 | parseInt(p[2], 10) << 8 | parseInt(p[3], 10)) >>> 0;
+}
+function ipv4InCIDR(addr, cidr) {
+  const slash = cidr.indexOf("/");
+  if (slash < 0) {
+    return false;
+  }
+  const bits = parseInt(cidr.slice(slash + 1), 10);
+  const mask = bits === 0 ? 0 : 4294967295 << 32 - bits >>> 0;
+  const net = ipv4ToInt(cidr.slice(0, slash));
+  return (ipv4ToInt(addr) & mask) >>> 0 === (net & mask) >>> 0;
+}
+function declaredGuestNetworks() {
+  const nets = [];
+  if (hasIPPool()) {
+    nets.push(ipBaseNetwork());
+  }
+  if (ipAddress() !== "") {
+    nets.push(ipAddress());
+  }
+  return nets;
+}
+function validateGuestAddress(addr) {
+  const ip = stripCIDR(addr);
+  if (!isIPv4(ip)) {
+    throw new Error("invalid container IPv4 address " + JSON.stringify(addr) + " (want address/prefix)");
+  }
+  const nets = declaredGuestNetworks();
+  if (nets.length === 0) {
+    throw new Error(
+      "refusing the requested IPv4 address " + JSON.stringify(addr) + ": this plugin has no --ip-base-network or --proxmox-ip-address to authorise it against, so a per-workspace address cannot be verified (omit ip4_address to use DHCP, or configure the pool)"
+    );
+  }
+  for (const net of nets) {
+    if (ipv4InCIDR(ip, net)) {
+      return;
+    }
+  }
+  throw new Error(
+    "refusing the requested IPv4 address " + JSON.stringify(addr) + ": it is outside every declared network (" + nets.join(", ") + "); a workspace may only name an address from the operator's pool"
+  );
+}
 function validateWorkspaceID(id) {
   if (str(id).trim() === "") {
     throw new Error("workspace id is required");
@@ -127,6 +171,16 @@ function validateWorkspaceID(id) {
   if (id.indexOf("..") !== -1 || id.indexOf("/") !== -1 || id.indexOf("\\") !== -1 || !safeNameRE.test(id)) {
     throw new Error("invalid workspace id " + JSON.stringify(id));
   }
+}
+function requireInstanceID(id) {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("proxmox-lxc requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (value.indexOf("..") !== -1 || value.indexOf("/") !== -1 || value.indexOf("\\") !== -1 || !safeNameRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
 }
 function validateHostname(name) {
   if (str(name).trim() === "") {
@@ -175,7 +229,7 @@ function validateConfig() {
 function apiBase() {
   return apiURL().replace(/\/+$/, "") + "/api2/json";
 }
-function apiCall(method, path, form, quiet) {
+function apiRequest(method, path, form, quiet) {
   if (!quiet) {
     logInfo("proxmox-api " + method + " " + path);
   }
@@ -205,33 +259,71 @@ function apiCall(method, path, form, quiet) {
       insecure_tls: insecureTLS()
     });
   } catch (e) {
+    const msg = "proxmox API " + method + " " + path + " failed: " + str(e.message);
     logWarn("proxmox-api " + method + " " + path + " failed: " + str(e.message));
-    throw new Error("proxmox API " + method + " " + path + " failed: " + str(e.message));
+    return { ok: false, status: 0, data: null, error: msg, absent: false };
   }
   const status = typeof res.status === "number" ? res.status : 0;
-  if (status >= 400) {
-    logWarn("proxmox-api " + method + " " + path + " returned HTTP " + status);
-  }
   const bodyText = str(res.body).trim();
-  let parsed;
-  try {
-    parsed = JSON.parse(bodyText);
-  } catch (e) {
+  let parsed = null;
+  let parsedOK = true;
+  if (bodyText !== "") {
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch (e) {
+      parsedOK = false;
+    }
+  }
+  if (status >= 400) {
+    const hasErrors = parsedOK && parsed && parsed.errors !== void 0 && parsed.errors !== null;
+    const detail = hasErrors ? JSON.stringify(parsed.errors) : bodyText.slice(0, 200);
+    const msg = "proxmox API " + method + " " + path + " returned HTTP " + status + (detail !== "" ? ": " + detail : "");
+    logWarn("proxmox-api " + method + " " + path + " returned HTTP " + status + (detail !== "" ? ": " + detail : ""));
+    return { ok: false, status, data: null, error: msg, absent: status === 404 };
+  }
+  if (!parsedOK) {
+    const msg = "proxmox API " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200);
     logWarn("proxmox-api " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200));
-    throw new Error("proxmox API " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200));
+    return { ok: false, status, data: null, error: msg, absent: false };
   }
   if (parsed && parsed.errors !== void 0 && parsed.errors !== null) {
+    const msg = "proxmox API " + method + " " + path + " error: " + JSON.stringify(parsed.errors);
     logWarn("proxmox-api " + method + " " + path + " error: " + JSON.stringify(parsed.errors));
-    throw new Error("proxmox API " + method + " " + path + " error: " + JSON.stringify(parsed.errors));
+    return { ok: false, status, data: null, error: msg, absent: false };
   }
-  return parsed && parsed.data !== void 0 ? parsed.data : parsed;
+  const data = parsed && parsed.data !== void 0 ? parsed.data : parsed;
+  return { ok: true, status, data, error: "", absent: false };
+}
+function apiCall(method, path, form, quiet) {
+  const res = apiRequest(method, path, form, quiet);
+  if (!res.ok) {
+    throw new Error(res.error);
+  }
+  return res.data;
 }
 function apiCallLenient(method, path, form) {
-  try {
-    return apiCall(method, path, form, true);
-  } catch (e) {
-    return null;
+  const res = apiRequest(method, path, form, true);
+  return res.ok ? res.data : null;
+}
+function apiTry(method, path, form) {
+  return apiRequest(method, path, form, true);
+}
+function listContainers() {
+  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc", []);
+  if (!res.ok) {
+    return { known: false, vmids: {}, reason: res.error };
   }
+  if (!Array.isArray(res.data)) {
+    return { known: false, vmids: {}, reason: "the container list was not an array: " + JSON.stringify(res.data).slice(0, 120) };
+  }
+  const vmids = {};
+  for (let i = 0; i < res.data.length; i++) {
+    const vmid = str(res.data[i] && res.data[i].vmid);
+    if (vmid !== "") {
+      vmids[vmid] = true;
+    }
+  }
+  return { known: true, vmids, reason: "" };
 }
 function workspaceVMID(workspaceID) {
   let h = 2166136261;
@@ -241,21 +333,66 @@ function workspaceVMID(workspaceID) {
   }
   return 100 + h % 999999900;
 }
-function containerHostname(vmid) {
-  const data = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
-  return data && data.hostname ? str(data.hostname) : "";
-}
 function assertContainerIdentity(vmid, expectedHostname) {
   if (expectedHostname === "") {
     return;
   }
-  const actual = containerHostname(vmid);
-  if (actual === "") {
+  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  if (res.ok) {
+    const actual = res.data && res.data.hostname ? str(res.data.hostname) : "";
+    if (actual === "") {
+      throw new Error(
+        "refusing to act on container " + vmid + ": the API returned its config without a hostname, so it cannot be matched to " + JSON.stringify(expectedHostname)
+      );
+    }
+    if (actual !== expectedHostname) {
+      throw new Error(
+        "refusing to act on container " + vmid + ": it is " + JSON.stringify(actual) + ", expected " + JSON.stringify(expectedHostname) + " (VMID collision or stale mapping)"
+      );
+    }
     return;
   }
-  if (actual !== expectedHostname) {
+  const listing = listContainers();
+  if (listing.known && !listing.vmids[vmid]) {
+    return;
+  }
+  throw new Error(
+    "cannot verify that container " + vmid + " is " + JSON.stringify(expectedHostname) + ": " + res.error + (listing.known ? " (the node's container list still contains it)" : " (and the container list could not be read either: " + listing.reason + ")")
+  );
+}
+function containerNet0IP(cfg) {
+  if (!cfg || typeof cfg.net0 !== "string") {
+    return "";
+  }
+  const fields = str(cfg.net0).split(",");
+  for (const field of fields) {
+    const eq = field.indexOf("=");
+    if (eq < 0) {
+      continue;
+    }
+    if (field.slice(0, eq).trim() !== "ip") {
+      continue;
+    }
+    const value = field.slice(eq + 1).trim();
+    if (value === "" || value === "dhcp" || value === "manual") {
+      return "";
+    }
+    return stripCIDR(value);
+  }
+  return "";
+}
+function assertContainerAddress(vmid, ip) {
+  if (ip === "") {
+    return;
+  }
+  const cfg = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  const declared = containerNet0IP(cfg);
+  if (declared === "") {
+    return;
+  }
+  if (declared !== ip) {
     throw new Error(
-      "refusing to act on container " + vmid + ": it is " + JSON.stringify(actual) + ", expected " + JSON.stringify(expectedHostname) + " (VMID collision or stale mapping)"
+      "refusing to use container " + vmid + " at " + ip + ": Proxmox has its net0 address as " + JSON.stringify(declared) + " (VMID collision or stale mapping)"
     );
   }
 }
@@ -263,8 +400,8 @@ function vmidFromHostname(hostname) {
   return String(workspaceVMID(hostname.replace(/^wsd-/, "")));
 }
 function containerStatus(vmid) {
-  const data = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
-  return data && data.status ? str(data.status) : "";
+  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
+  return res.ok && res.data && res.data.status ? str(res.data.status) : "";
 }
 function taskLogTail(upid, lines) {
   const data = apiCallLenient("GET", "/nodes/" + nodeName() + "/tasks/" + upid + "/log", []);
@@ -322,14 +459,19 @@ function waitForRunning(vmid) {
   const deadline = Date.now() + bootTimeoutMs();
   let lastWarn = Date.now();
   for (; ; ) {
-    const status = containerStatus(vmid);
-    if (status === "running") {
-      return;
+    const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
+    if (res.ok) {
+      const status = res.data && res.data.status ? str(res.data.status) : "";
+      if (status === "running") {
+        return;
+      }
+    } else if (!res.absent) {
+      throw new Error("failed to query container " + vmid + " status: " + res.error);
     }
     if (Date.now() > deadline) {
-      throw new Error("timed out waiting for container " + vmid + " to become running (last status: " + status + ")");
+      throw new Error("timed out waiting for container " + vmid + " to become running");
     }
-    lastWarn = waitingWarn(lastWarn, "container " + vmid + " to run (status " + status + ")");
+    lastWarn = waitingWarn(lastWarn, "container " + vmid + " to run");
     host.sleep(pollIntervalMs());
   }
 }
@@ -496,12 +638,26 @@ function verifyGuestIdentity(ip, port, user, key, idPayload, expected) {
     );
   }
 }
-function destroyVM(vmid, workspaceID) {
+function waitForContainerGone(vmid) {
+  const deadline = Date.now() + bootTimeoutMs();
+  let last = { known: false, vmids: {}, reason: "no attempt made" };
+  for (; ; ) {
+    last = listContainers();
+    if (last.known && !last.vmids[vmid]) {
+      return last;
+    }
+    if (Date.now() > deadline) {
+      return last;
+    }
+    host.sleep(pollIntervalMs());
+  }
+}
+function destroyVM(vmid, instanceID) {
   if (vmid === "") {
     return;
   }
-  if (workspaceID !== "") {
-    assertContainerIdentity(vmid, hostnamePrefix + workspaceID);
+  if (instanceID !== "") {
+    assertContainerIdentity(vmid, hostnamePrefix + instanceID);
   }
   const stop = apiCallLenient("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/stop", []);
   if (typeof stop === "string" && stop !== "") {
@@ -511,13 +667,23 @@ function destroyVM(vmid, workspaceID) {
       logWarn("proxmox: stop task for " + vmid + " did not complete cleanly, deleting anyway");
     }
   }
-  apiCallLenient("DELETE", "/nodes/" + nodeName() + "/lxc/" + vmid, [
+  const del = apiTry("DELETE", "/nodes/" + nodeName() + "/lxc/" + vmid, [
     ["force", "1"],
     ["purge", "1"],
     ["destroy-unreferenced-disks", "1"]
   ]);
-  if (workspaceID !== "") {
-    host.ipam.release(workspaceID);
+  if (!del.ok && !del.absent) {
+    throw new Error("failed to remove container " + vmid + ", so its address is not released: " + del.error);
+  }
+  const gone = waitForContainerGone(vmid);
+  if (!gone.known) {
+    throw new Error("container " + vmid + " may still exist: the container list could not be read after the delete (" + gone.reason + "); its address is not released");
+  }
+  if (gone.vmids[vmid]) {
+    throw new Error("container " + vmid + " is still present after the delete; its address is not released");
+  }
+  if (instanceID !== "") {
+    host.ipam.release(instanceID);
   }
 }
 const proxmoxLXCPlugin = {
@@ -718,20 +884,25 @@ const proxmoxLXCPlugin = {
     validateConfig();
     const workspaceID = str(spec.workspace_id);
     validateWorkspaceID(workspaceID);
-    let ip4 = str(spec.ip4_address) !== "" ? str(spec.ip4_address) : ipAddress();
+    const instanceID = requireInstanceID(spec.instance_id);
+    const specIP4 = str(spec.ip4_address);
+    let ip4 = specIP4 !== "" ? specIP4 : ipAddress();
     let gw = gateway();
     if (ip4 !== "" && !isCIDR(ip4)) {
       throw new Error("invalid container IPv4 address " + JSON.stringify(ip4) + " (want address/prefix)");
     }
+    if (specIP4 !== "") {
+      validateGuestAddress(specIP4);
+    }
     if (gw !== "" && !isIPv4(gw)) {
       throw new Error("invalid container gateway " + JSON.stringify(gw));
     }
-    const hostname = hostnamePrefix + workspaceID;
+    const hostname = hostnamePrefix + instanceID;
     validateHostname(hostname);
-    const vmid = String(workspaceVMID(workspaceID));
+    const vmid = String(workspaceVMID(instanceID));
     try {
       if (ip4 === "" && hasIPPool()) {
-        ip4 = host.ipam.allocate(workspaceID);
+        ip4 = host.ipam.allocate(instanceID);
         if (gw === "") {
           gw = host.ipam.gateway();
         }
@@ -786,14 +957,15 @@ const proxmoxLXCPlugin = {
       logInfo("proxmox: container " + vmid + " is running");
       const ip = getContainerIP(vmid, ip4 === "" ? "" : stripCIDR(ip4));
       logInfo("proxmox: container " + vmid + " has address " + ip);
+      assertContainerAddress(vmid, ip);
       waitForSSH(ip, hostname);
       logInfo("proxmox: container " + vmid + " (" + hostname + ") ready at " + ip);
       return handleFor(vmid, hostname, ip, spec.work_dir);
     } catch (e) {
       try {
-        destroyVM(vmid, workspaceID);
+        destroyVM(vmid, instanceID);
       } catch (cleanupErr) {
-        logWarn("proxmox: rollback of container " + vmid + " failed: " + str(cleanupErr));
+        host.log(3, "proxmox: rollback of container " + vmid + " (" + hostname + ") failed; it may be left behind: " + str(cleanupErr));
       }
       throw e;
     }
@@ -808,11 +980,11 @@ const proxmoxLXCPlugin = {
     validateHostname(hostname);
     destroyVM(vmidFromHostname(hostname), hostname.replace(/^wsd-/, ""));
   },
-  destroyWorkspaceByID(workspaceID) {
-    validateWorkspaceID(workspaceID);
-    const hostname = hostnamePrefix + workspaceID;
-    destroyVM(vmidFromHostname(hostname), workspaceID);
-  },
+  // There is deliberately no destroyWorkspaceByID: the container's hostname is
+  // derived from instance_id, which is random and independent of the workspace
+  // id, so it cannot be recomputed from a workspace id. Core reaches this
+  // resource through the state file (destroy/destroyByID) and, for a leftover
+  // with no state entry, through cleanupOrphans.
   recover(nativeID, workDir) {
     const hostname = str(nativeID);
     validateHostname(hostname);
@@ -837,8 +1009,12 @@ const proxmoxLXCPlugin = {
     for (const name of keep) {
       keepSet[name] = true;
     }
+    const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc", []);
+    if (!res.ok) {
+      throw new Error("cannot list containers to find orphans: " + res.error);
+    }
+    const list = Array.isArray(res.data) ? res.data : [];
     let removed = 0;
-    const list = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc", []) || [];
     for (let i = 0; i < list.length; i++) {
       const entry = list[i];
       const hostname = str(entry && entry.name);

@@ -232,6 +232,20 @@ describe("netbsd-account plugin", () => {
     expect(runs[2]).toEqual(["sudo", "rm", "-rf", home]);
   });
 
+  it("derives the home directory from the account, ignoring the handle", () => {
+    // The home becomes the argument of an escalated rm -rf. A corrupted or
+    // hand-edited state file must not be able to point it at "/" or anywhere
+    // else the plugin never created.
+    for (const hostile of ["/", "/etc", "/home/" + account + "/../../etc", "/root"]) {
+      const runs: string[][] = [];
+      installMockHost({ options: hostOptions, run: mockRun(runs) });
+      plugin.destroy({ native_id: account, home: hostile });
+      const rm = runs.find((r) => r[1] === "rm");
+      expect(rm).toEqual(["sudo", "rm", "-rf", home]);
+      expect(rm).not.toEqual(["sudo", "rm", "-rf", hostile]);
+    }
+  });
+
   it("tolerates a benign userdel error but throws on a real one", () => {
     installMockHost({
       options: hostOptions,

@@ -114,6 +114,17 @@ function verifySignature(): boolean {
 function templatePublicKey(): string {
   return str(host.options["template-public-key"]);
 }
+// templateSHA256 is the pinned digest for the base archive, whichever path
+// downloads it. Empty means the archive is trusted on first use, which is the
+// documented default; setting it turns that into a verified download.
+function templateSHA256(): string {
+  return str(host.options["base-template-sha256"]).trim().toLowerCase();
+}
+// jailStopTimeoutMs bounds how long destroy waits for jls(8) to stop listing a
+// jail it has just stopped, before refusing to delete the jail root.
+function jailStopTimeoutMs(): number {
+  return num(host.options["jail-stop-timeout"], 30) * 1000;
+}
 
 // escalate prepends the host escalator (mdo/sudo/doas) to a host argv. jail(8)
 // lifecycle, archive extraction, and in-jail-root privileged file operations
@@ -167,6 +178,49 @@ function validateReleaseName(name: string): void {
   }
   if (name.indexOf("..") !== -1 || /[\/\\]/.test(name) || !safeNameRE.test(name)) {
     throw new Error("invalid freebsd release " + JSON.stringify(name));
+  }
+}
+
+// requireInstanceID returns the per-instance identity core assigns, validated
+// to the same safe-name rules as a workspace id. Every host-visible name this
+// plugin creates (jail, jail root, jail.conf filename, hostname, VNET
+// interface) is derived from it rather than from the workspace id, which is
+// public and enumerable via `jls` and the filesystem.
+function requireInstanceID(id: string): string {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("freebsd-jail requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (value.indexOf("..") !== -1 || value.indexOf("/") !== -1 || value.indexOf("\\") !== -1 || !safeNameRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
+
+// validateArch restricts --freebsd-arch to the architectures FreeBSD publishes// base.txz for. The value is concatenated straight into the download URL, so an
+// unvalidated one could reach a different path or a different host.
+function validateArch(): void {
+  const a = arch();
+  if (a !== "amd64" && a !== "arm64" && a !== "i386") {
+    throw new Error("invalid freebsd arch " + JSON.stringify(a) + " (want amd64, arm64, or i386)");
+  }
+}
+
+// validateJailConfPath checks a value that is interpolated into a quoted
+// jail.conf directive. jail.conf is parsed by `jail -c -f` as root, so a quote
+// or newline closes the directive and the remainder is parsed as fresh
+// directives — including exec.prestart, which runs as root on the host. A ".."
+// segment is rejected too: the mount target is built by joining the jail root
+// with a caller-supplied path, and ".." would escape it.
+function validateJailConfPath(kind: string, value: string): void {
+  if (value === "") {
+    return;
+  }
+  if (value.indexOf('"') !== -1 || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error("refusing a " + kind + " containing a quote or control character: " + JSON.stringify(value));
+  }
+  if (value.split("/").indexOf("..") !== -1) {
+    throw new Error("refusing a " + kind + " containing a '..' segment: " + JSON.stringify(value));
   }
 }
 
@@ -261,8 +315,14 @@ function validateTemplate(): void {
   const publicKey = templatePublicKey();
 
   if (baseURL === "") {
-    if (username !== "" || passwordEnv !== "" || header !== "" || headerEnv !== "" || verify || publicKey !== "") {
-      throw new Error("template authentication and signature options require base-template-url");
+    // Signature verification and a pinned digest apply to the default base.txz
+    // download too, so they do not require a template directory. Authentication
+    // does: there is nowhere to send it.
+    if (username !== "" || passwordEnv !== "" || header !== "" || headerEnv !== "") {
+      throw new Error("template authentication options require base-template-url");
+    }
+    if (verify && publicKey === "") {
+      throw new Error("verify-signature requires template-public-key");
     }
     return;
   }
@@ -445,12 +505,15 @@ function copyHostResolvConf(jailRoot: string): void {
   }
 }
 
-// unmountJailRoot best-effort force-unmounts filesystems a partially started
-// jail may have mounted beneath jailRoot. It never throws: cleanup proceeds.
 // unmountJailRoot force-unmounts the jail's nullfs mounts before the jail
 // directory is removed. The list is fixed and each path is existence-checked,
 // so this only ever unmounts mount points this plugin created.
-function unmountJailRoot(jailRoot: string): void {
+//
+// strict is used by destroy, where a mount point that would not unmount means
+// the root is still in use and must not be deleted. The provision-time call is
+// best-effort: it runs before the root is repopulated, and a leftover mount
+// there is cleared by the extraction that follows.
+function unmountJailRoot(jailRoot: string, strict?: boolean): void {
   const mounts = [
     jailRoot + "/workspace/repo",
     jailRoot + "/cache",
@@ -459,12 +522,18 @@ function unmountJailRoot(jailRoot: string): void {
   ];
   for (const mp of mounts) {
     if (!pathExists(mp)) continue;
-    host.run(escalate(["umount", "-f", mp]));
+    const res = host.run(escalate(["umount", "-f", mp]));
+    if (strict && res.exit_code !== 0) {
+      throw new Error("failed to unmount " + mp + ", refusing to remove the jail root: " + str(res.stderr).trim());
+    }
   }
 }
 
 function removeJailRoot(jailRoot: string): void {
-  host.run(escalate(["rm", "-rf", jailRoot]));
+  const res = host.run(escalate(["rm", "-rf", jailRoot]));
+  if (res.exit_code !== 0) {
+    throw new Error("failed to remove jail root " + jailRoot + ": " + str(res.stderr).trim());
+  }
 }
 
 // ensureSafeJailRoot throws when the jail root is non-empty but does not look
@@ -494,11 +563,25 @@ function ensureBaseArchive(releaseName: string): string {
   if (host.run(["mkdir", "-p", dest.slice(0, dest.lastIndexOf("/"))]).exit_code !== 0) {
     throw new Error("failed to create base archive cache directory");
   }
+  validateArch();
   const url = baseArchiveURL(releaseName);
-  const res = host.run(["fetch", "-o", dest, url]);
-  if (res.exit_code !== 0) {
-    host.run(["rm", "-f", dest]);
-    throw new Error("failed to download base archive for release " + releaseName + " from " + url + ": " + res.stderr);
+  // Download through host.fetch, not the fetch(1) binary. host.fetch applies
+  // the manifest's http_domains allow-list (including every redirect hop), so
+  // the operator's egress declaration now actually covers the root filesystem
+  // this plugin boots — the fetch binary was invisible to that gate, which made
+  // http_domains a false promise. host.fetch can also verify a pinned digest,
+  // which fetch(1) here could not.
+  const opts: Record<string, unknown> = {};
+  const digest = templateSHA256();
+  if (digest !== "") {
+    opts.sha256 = digest;
+  }
+  if (verifySignature() && templatePublicKey() !== "") {
+    opts.public_key = templatePublicKey();
+  }
+  const scratch = host.fetch(url, opts);
+  if (host.run(["cp", scratch, dest]).exit_code !== 0) {
+    throw new Error("failed to cache base archive for release " + releaseName);
   }
   return dest;
 }
@@ -621,6 +704,13 @@ function buildJailConfig(
   cacheMountPath: string,
   workspaceHostDir: string,
 ): string {
+  // These three reach the file as quoted mount sources/targets and are the only
+  // unvalidated inputs; everything else below is checked before this runs
+  // (validateInterfaceName, the IPv4 checks, validateJailName).
+  validateJailConfPath("jail work_dir", workDir);
+  validateJailConfPath("jail cache_mount_path", cacheMountPath);
+  validateJailConfPath("jail workspace_base_path", workspaceHostDir);
+
   const lines: string[] = [];
   lines.push(jailName + " {");
   lines.push('  path = "' + jailRoot + '";');
@@ -686,6 +776,29 @@ function isBenignJailError(stderr: string): boolean {
   );
 }
 
+// jailIsRunning asks jls(8) whether the jail still exists. The exit status is
+// the signal, not the wording of an error message: `jail -r` reports "not
+// found" for a missing mount or a wrapper's own failure too, and reading that
+// as "already stopped" is what allowed a live jail's root to be rm -rf'd.
+function jailIsRunning(jailName: string): boolean {
+  return host.run(escalate(["jls", "-j", jailName])).exit_code === 0;
+}
+
+// waitForJailGone polls jls(8) until the jail is absent. A stopped jail is
+// removed asynchronously by the kernel, so one immediate check is a race.
+function waitForJailGone(jailName: string): boolean {
+  const deadline = Date.now() + jailStopTimeoutMs();
+  for (;;) {
+    if (!jailIsRunning(jailName)) {
+      return true;
+    }
+    if (Date.now() > deadline) {
+      return false;
+    }
+    host.sleep(500);
+  }
+}
+
 function destroyJail(jailName: string): void {
   validateJailName(jailName);
   const jailRoot = jailRootPath(jailName);
@@ -694,9 +807,18 @@ function destroyJail(jailName: string): void {
   if (stop.exit_code !== 0 && !isBenignJailError(stop.stderr)) {
     throw new Error("failed to stop jail " + jailName + ": " + stop.stderr);
   }
+  // A benign-looking stderr is not proof the jail stopped. Verify it with
+  // jls(8) before anything destructive: deleting the root of a running jail
+  // corrupts a live tenant, and recycling its address hands it to a stranger.
+  if (!waitForJailGone(jailName)) {
+    throw new Error("refusing to remove " + jailRoot + ": jail " + jailName + " is still running");
+  }
 
-  host.run(["rm", "-f", jailConfigPath(jailName)]);
-  unmountJailRoot(jailRoot);
+  const rmConfig = host.run(["rm", "-f", jailConfigPath(jailName)]);
+  if (rmConfig.exit_code !== 0) {
+    throw new Error("failed to remove jail config " + jailConfigPath(jailName) + ": " + str(rmConfig.stderr).trim());
+  }
+  unmountJailRoot(jailRoot, true);
   removeJailRoot(jailRoot);
 
   host.ipam.release(jailName.replace(/^wsd-/, ""));
@@ -746,14 +868,15 @@ const freebsdJailPlugin: RuntimePlugin = {
   isolation: "jail",
   binaries: [
     "jail", "jexec", "jls", "tar", "chroot", "umount", "rm", "mkdir",
-    "chmod", "chown", "cat", "test", "ls", "tee", "cp", "fetch",
+    "chmod", "chown", "cat", "test", "ls", "tee", "cp",
     "mdo", "sudo", "doas",
   ],
-  // host.fetch consults the same allow-list host.http does, and the only URL
-  // this plugin downloads from is the operator-configured template directory.
-  // "$flag" resolves to that option's host and port, so an unset
-  // --base-template-url grants nothing (and the fetch path is not taken).
-  http_domains: ["$base-template-url"],
+  // Both downloads go through host.fetch, which consults this same allow-list.
+  // "$base-template-url" resolves to the operator's mirror host and port (an
+  // unset option grants nothing); download.freebsd.org is the default source of
+  // the base.txz root filesystem, declared so the gate is honest about what the
+  // plugin actually reaches. No other host is reachable.
+  http_domains: ["$base-template-url", "download.freebsd.org"],
   options: [
     { flag: "freebsd-release", type: "string", default: "15.1-RELEASE", usage: "FreeBSD release, or archive filename when base-template-url is configured" },
     { flag: "freebsd-arch", type: "string", default: "amd64", usage: "FreeBSD architecture used to construct the base.txz download URL (amd64, arm64, or i386)" },
@@ -765,7 +888,9 @@ const freebsdJailPlugin: RuntimePlugin = {
     { flag: "ip-pool-size", type: "int", default: "0", usage: "Number of IP addresses to allocate from the base network; used with ip-base-network" },
     { flag: "freebsd-dns-servers", type: "string", default: "", usage: "Comma-separated DNS server IPs; overrides template/host resolv.conf; required for static VNET" },
     { flag: "escalation-command", type: "string", default: "mdo", usage: "Host privilege escalation command for jail(8)/jexec(8)/tar, e.g. mdo, sudo, or doas (empty runs directly)" },
+    { flag: "jail-stop-timeout", type: "int", default: "30", usage: "Seconds to wait for jls(8) to confirm a jail has stopped before refusing to delete its root" },
     { flag: "base-template-url", type: "string", default: "", usage: "HTTP(S) directory URL containing custom jail archives; freebsd-release selects the filename" },
+    { flag: "base-template-sha256", type: "string", default: "", usage: "Pinned SHA-256 of the base archive (template or default base.txz); empty trusts the download on first use" },
     { flag: "base-template-user", type: "string", default: "", usage: "HTTP Basic authentication username for jail template downloads" },
     { flag: "base-template-password-env", type: "string", default: "", usage: "Environment variable containing the template HTTP Basic authentication password" },
     { flag: "base-template-header", type: "string", default: "", usage: "Authentication header name for jail template downloads, e.g. Authorization" },
@@ -777,6 +902,11 @@ const freebsdJailPlugin: RuntimePlugin = {
   init(): void {
     validateTemplate();
     validateDNS();
+    // --freebsd-arch only feeds the default base.txz URL; a template directory
+    // names its own archive, so the check would be noise there.
+    if (templateBaseURL() === "") {
+      validateArch();
+    }
     if (escalator() !== "") {
       const res = host.run(escalate(["jls"]));
       if (res.exit_code !== 0) {
@@ -788,6 +918,11 @@ const freebsdJailPlugin: RuntimePlugin = {
   provision(spec: ProvisionSpec): Handle {
     const workspaceID = str(spec.workspace_id);
     validateWorkspaceID(workspaceID);
+    // Host-visible names come from instance_id, never from workspace_id: the
+    // jail name, its root path, its jail.conf filename, its hostname and its
+    // VNET interface are all visible to every other tenant through `jls`,
+    // /etc/jail.conf.d and the filesystem, and a workspace id is public.
+    const instanceID = requireInstanceID(str(spec.instance_id));
 
     let iface = networkInterface();
     let ip4 = ip4Address();
@@ -806,7 +941,7 @@ const freebsdJailPlugin: RuntimePlugin = {
     // explicit address was supplied.
     let allocated = false;
     if (ip4 === "" && hasIPPool()) {
-      const assigned = host.ipam.allocate(workspaceID);
+      const assigned = host.ipam.allocate(instanceID);
       ip4 = assigned;
       allocated = true;
       if (gateway === "" && mode === "vnet") {
@@ -850,7 +985,7 @@ const freebsdJailPlugin: RuntimePlugin = {
         }
       }
 
-      const jailName = "wsd-" + workspaceID;
+      const jailName = "wsd-" + instanceID;
       const jibName = jibNameForJail(jailName);
       const vnetInterface = "e0b_" + jibName;
 
@@ -859,7 +994,7 @@ const freebsdJailPlugin: RuntimePlugin = {
 
       let workspaceHostDir = "";
       if (str(spec.workspace_base_path) !== "") {
-        workspaceHostDir = str(spec.workspace_base_path) + "/" + workspaceID;
+        workspaceHostDir = str(spec.workspace_base_path) + "/" + instanceID;
       }
 
       const rootExisted = pathExists(jailRoot);
@@ -886,7 +1021,7 @@ const freebsdJailPlugin: RuntimePlugin = {
       return handleFor(jailName, str(spec.work_dir), vnetInterface);
     } catch (e) {
       if (allocated) {
-        host.ipam.release(workspaceID);
+        host.ipam.release(instanceID);
       }
       throw e;
     }
@@ -900,10 +1035,11 @@ const freebsdJailPlugin: RuntimePlugin = {
     destroyJail(id);
   },
 
-  destroyWorkspaceByID(workspaceID: string): void {
-    validateWorkspaceID(workspaceID);
-    destroyJail("wsd-" + workspaceID);
-  },
+  // There is deliberately no destroyWorkspaceByID: the jail name is derived
+  // from instance_id, which is random and independent of the workspace id, so
+  // it cannot be recomputed from a workspace id. Core reaches the jail through
+  // the state file (destroy/destroyByID) and, for a leftover with no state
+  // entry, through cleanupOrphans.
 
   recover(nativeID: string, workDir: string): Handle {
     validateJailName(nativeID);

@@ -16,7 +16,8 @@ const plugin = pluginModule as unknown as {
   provision: (spec: Record<string, unknown>) => Record<string, unknown>;
   destroy: (h: { native_id: string }) => void;
   destroyByID: (id: string) => void;
-  destroyWorkspaceByID: (id: string) => void;
+  validate: () => void;
+  destroyWorkspaceByID?: (id: string) => void;
   recover: (id: string, workDir: string) => Record<string, unknown>;
   cleanupOrphans: (keep: string[]) => number;
   execArgs: (h: Record<string, unknown>, cmd: string[], wd: string, env: string[], o: { stdin: boolean; root: boolean }) => string[];
@@ -25,6 +26,11 @@ const plugin = pluginModule as unknown as {
 interface RunCall {
   argv: string[];
 }
+
+// The workspace id is public; the instance id is the random per-instance
+// identity core assigns. Every host-visible VM name derives from the latter.
+const instanceID = "ac-abc123";
+const vmName = "wsd-" + instanceID;
 
 // These tests are about the argv the plugin builds, not boot timing, so every
 // readiness probe reports the port open.
@@ -153,14 +159,14 @@ describe("openbsd-vmd plugin", () => {
     const runs: RunCall[] = [];
     const probes: Array<{ host: string; port: number }> = [];
     captureHost(runs, probes);
-    const handle = plugin.provision({ workspace_id: "ws-abc", work_dir: "/workspace/repo" });
+    const handle = plugin.provision({ workspace_id: "ws-abc", instance_id: instanceID, work_dir: "/workspace/repo" });
 
-    expect(handle.native_id).toBe("wsd-ws-abc");
+    expect(handle.native_id).toBe(vmName);
     expect(handle.ip).toBe("100.64.6.3");
     expect(handle.os).toBe("openbsd");
 
     const joined = runs.map((r) => r.argv.join(" "));
-    expect(joined.some((c) => c.indexOf("mkdir -p /var/wsd/vms/openbsd/wsd-ws-abc") !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("mkdir -p /var/wsd/vms/openbsd/" + vmName) !== -1)).toBe(true);
     expect(joined.some((c) => c.indexOf("doas vmctl create -b") !== -1)).toBe(true);
     expect(joined.some((c) => c.indexOf("doas vmctl start -L -B disk") !== -1)).toBe(true);
     expect(joined.some((c) => c.indexOf("arp -an") !== -1)).toBe(true);
@@ -198,7 +204,7 @@ describe("openbsd-vmd plugin", () => {
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
-    expect(() => plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" })).toThrow(/ARP table/);
+    expect(() => plugin.provision({ workspace_id: "ws-abc", instance_id: instanceID, work_dir: "/w" })).toThrow(/ARP table/);
   });
 
   it("adds -p only when processors > 1", () => {
@@ -218,7 +224,7 @@ describe("openbsd-vmd plugin", () => {
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
-    plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" });
+    plugin.provision({ workspace_id: "ws-abc", instance_id: instanceID, work_dir: "/w" });
     const start = runs.find((r) => r.argv.join(" ").indexOf("vmctl start") !== -1)!;
     expect(start.argv).toContain("-p");
     expect(start.argv).toContain("4");
@@ -241,7 +247,7 @@ describe("openbsd-vmd plugin", () => {
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
-    plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" });
+    plugin.provision({ workspace_id: "ws-abc", instance_id: instanceID, work_dir: "/w" });
     const start = runs.find((r) => r.argv.join(" ").indexOf("vmctl start") !== -1)!;
     expect(start.argv).not.toContain("-p");
   });
@@ -343,5 +349,121 @@ describe("openbsd-vmd plugin", () => {
     const joined = runs.map((r) => r.join(" "));
     expect(joined.some((c) => c.indexOf("rm -rf") !== -1)).toBe(false);
     expect(joined.some((c) => c.indexOf("vmctl stop") !== -1)).toBe(false);
+  });
+
+  // --- M7: the status check must parse the table, and the disk removal must be
+  // gated on a verified stop ---
+
+  it("does not treat an error message quoting STATE and NAME as a working vmd", () => {
+    // vmctlStatusReachable used to accept any output containing both words, so
+    // an error that quotes the VM name and its state made an unreachable vmd
+    // look healthy and skipped validate()'s check entirely.
+    installMockHost({
+      options: { ...defaultOptions },
+      tcpProbe: probeOpen,
+      run: (argv: string[]) => {
+        if (argv.join(" ").indexOf("vmctl status") !== -1) {
+          return {
+            stdout: "vmctl: connect: /var/run/vmd.sock: No such file or directory (STATE NAME)\n",
+            stderr: "vmctl: vmd is not running",
+            exit_code: 1,
+          };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.validate()).toThrow(/vmctl status failed/);
+  });
+
+  it("accepts a real (empty) table from a non-zero vmctl status", () => {
+    // The normal startup state: no VMs, so vmctl exits non-zero but still
+    // prints the header. That must not be reported as a failure.
+    installMockHost({
+      options: { ...defaultOptions },
+      tcpProbe: probeOpen,
+      run: (argv: string[]) => {
+        if (argv.join(" ").indexOf("vmctl status") !== -1) {
+          return {
+            stdout: "   ID   PID VCPUS  MAXMEM  CURMEM     TTY        OWNER    STATE NAME\n",
+            stderr: "",
+            exit_code: 1,
+          };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.validate()).not.toThrow();
+  });
+
+  it("refuses to delete the disk of a VM that is still listed as running", () => {
+    // "not running" in vmctl stop's stderr is not proof the VM is down; a
+    // wrapper or a disk-path problem says the same thing. Deleting the disk of a
+    // live VM destroys a running tenant.
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions, "openbsd-vm-stop-timeout": 0 },
+      tcpProbe: probeOpen,
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const joined = argv.join(" ");
+        if (joined.indexOf("vmctl stop") !== -1) {
+          return { stdout: "", stderr: "vmctl: " + vmName + ": not running", exit_code: 1 };
+        }
+        if (joined.indexOf("vmctl status") !== -1) {
+          return {
+            stdout: "   ID   PID VCPUS  MAXMEM  CURMEM     TTY        OWNER    STATE NAME\n" +
+              "    7 23456     1    1.0G    200M     ttyp4       root   running " + vmName + "\n",
+            stderr: "",
+            exit_code: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+
+    expect(() => plugin.destroyByID(vmName)).toThrow(/still running/);
+    expect(runs.some((r) => r.argv.join(" ").indexOf("rm -rf") !== -1)).toBe(false);
+  });
+
+  it("refuses to delete the disk when the stop cannot be verified", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions, "openbsd-vm-stop-timeout": 0 },
+      tcpProbe: probeOpen,
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        if (argv.join(" ").indexOf("vmctl status") !== -1) {
+          return { stdout: "", stderr: "vmctl: vmd is not running", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+
+    expect(() => plugin.destroyByID(vmName)).toThrow(/could not confirm/);
+    expect(runs.some((r) => r.argv.join(" ").indexOf("rm -rf") !== -1)).toBe(false);
+  });
+
+  // --- M12: host-visible names come from instance_id ---
+
+  it("names the VM and its disk directory after instance_id", () => {
+    const runs: RunCall[] = [];
+    captureHost(runs);
+    const handle = plugin.provision({ workspace_id: "ws-abc", instance_id: instanceID, work_dir: "/workspace/repo" });
+
+    expect(handle.native_id).toBe(vmName);
+    expect(handle.native_id).not.toContain("ws-abc");
+    const joined = runs.map((r) => r.argv.join(" "));
+    // `vmctl status` and the vm root must not reveal the workspace id.
+    expect(joined.some((c) => c.indexOf("ws-abc") !== -1)).toBe(false);
+  });
+
+  it("refuses to provision without an instance_id", () => {
+    captureHost([]);
+    expect(() => plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" })).toThrow(/instance_id/);
+    expect(() => plugin.provision({ workspace_id: "ws-abc", instance_id: "", work_dir: "/w" })).toThrow(/instance_id/);
+  });
+
+  it("does not export destroyWorkspaceByID", () => {
+    expect(plugin.destroyWorkspaceByID).toBeUndefined();
   });
 });

@@ -53,6 +53,21 @@ function validateImage(image: string): void {
 // here rather than relying on the caller.
 const containerRefRE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
+// requireInstanceID returns the per-instance identity core assigns. The
+// container name and the host workspace directory are visible to every other
+// tenant (`docker ps`, the filesystem), so they are derived from this rather
+// than from the public workspace id.
+function requireInstanceID(id: string): string {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("docker requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (!containerRefRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
+
 function validateContainerRef(id: string): void {
   if (id === "") {
     throw new Error("container id is required");
@@ -87,7 +102,8 @@ const dockerPlugin: RuntimePlugin = {
 
   provision(spec: ProvisionSpec): Handle {
     validateImage(spec.image);
-    const name = "wsd-" + spec.workspace_id;
+    const instanceID = requireInstanceID(str(spec.instance_id));
+    const name = "wsd-" + instanceID;
 
     const pull = host.run(["docker", "pull", spec.image]);
     if (pull.exit_code !== 0) {
@@ -99,7 +115,7 @@ const dockerPlugin: RuntimePlugin = {
       args.push("-v", spec.cache_mount_path + ":/cache");
     }
     if (spec.workspace_base_path) {
-      const hostDir = spec.workspace_base_path + "/" + spec.workspace_id;
+      const hostDir = spec.workspace_base_path + "/" + instanceID;
       const mk = host.run(["mkdir", "-p", hostDir]);
       if (mk.exit_code !== 0) {
         throw new Error("failed to create workspace dir " + hostDir + ": " + mk.stderr);

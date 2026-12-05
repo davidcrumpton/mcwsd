@@ -51,6 +51,21 @@ function validateContainerRef(id: string): void {
   }
 }
 
+// requireInstanceID returns the per-instance identity core assigns. The
+// container name and the host workspace directory are visible to every other
+// tenant (`podman ps`, the filesystem), so they are derived from this rather
+// than from the public workspace id.
+function requireInstanceID(id: string): string {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("podman requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (!containerRefRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
+
 const podmanPlugin: RuntimePlugin = {
   name: "podman",
   description: "Podman rootless OCI runtime, driven through the podman CLI",
@@ -69,7 +84,8 @@ const podmanPlugin: RuntimePlugin = {
 
   provision(spec: ProvisionSpec): Handle {
     validateImage(spec.image);
-    const name = "wsd-" + spec.workspace_id;
+    const instanceID = requireInstanceID(str(spec.instance_id));
+    const name = "wsd-" + instanceID;
 
     const pull = host.run(["podman", "pull", spec.image]);
     if (pull.exit_code !== 0) {
@@ -81,7 +97,7 @@ const podmanPlugin: RuntimePlugin = {
       args.push("-v", spec.cache_mount_path + ":/cache");
     }
     if (spec.workspace_base_path) {
-      const hostDir = spec.workspace_base_path + "/" + spec.workspace_id;
+      const hostDir = spec.workspace_base_path + "/" + instanceID;
       const mk = host.run(["mkdir", "-p", hostDir]);
       if (mk.exit_code !== 0) {
         throw new Error("failed to create workspace dir " + hostDir + ": " + mk.stderr);

@@ -116,6 +116,10 @@ function handleFor(account, workDir) {
 }
 function destroyAccount(account, home) {
   validateAccountName(account);
+  const expectedHome = homeBase() + "/" + account;
+  if (home !== "" && home !== expectedHome) {
+    host.log(1, "netbsd-account: ignoring handle home " + JSON.stringify(home) + " for " + account + "; using " + expectedHome);
+  }
   const ud = host.run(escalate(["userdel", "-r", account]));
   if (ud.exit_code !== 0 && !isBenignUserError(ud.stderr)) {
     throw new Error("failed to remove account " + account + ": " + str(ud.stderr).trim());
@@ -124,7 +128,7 @@ function destroyAccount(account, home) {
   if (gd.exit_code !== 0 && !isBenignGroupError(gd.stderr)) {
     throw new Error("failed to remove group " + account + ": " + str(gd.stderr).trim());
   }
-  host.run(escalate(["rm", "-rf", home]));
+  host.run(escalate(["rm", "-rf", expectedHome]));
 }
 const netbsdAccountPlugin = {
   name: "netbsd-account",

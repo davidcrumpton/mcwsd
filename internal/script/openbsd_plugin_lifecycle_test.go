@@ -50,12 +50,12 @@ func TestOpenBSDVMDPluginLifecycle(t *testing.T) {
 	}
 
 	h, err := p.Provision(context.Background(), runtime.ProvisionSpec{
-		WorkspaceID: "ws-1", WorkDir: "/workspace/repo",
+		WorkspaceID: "ws-1", InstanceID: "ac-1", WorkDir: "/workspace/repo",
 	})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}
-	if h.NativeID != "wsd-ws-1" || h.WorkDir != "/workspace/repo" {
+	if h.NativeID != "wsd-ac-1" || h.WorkDir != "/workspace/repo" {
 		t.Fatalf("handle = %#v", h)
 	}
 	if h.OS != runtime.OSOpenBSD || h.Isolation != runtime.IsolationVM {

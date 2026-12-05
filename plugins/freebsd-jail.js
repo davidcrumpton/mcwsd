@@ -70,6 +70,12 @@ function verifySignature() {
 function templatePublicKey() {
   return str(host.options["template-public-key"]);
 }
+function templateSHA256() {
+  return str(host.options["base-template-sha256"]).trim().toLowerCase();
+}
+function jailStopTimeoutMs() {
+  return num(host.options["jail-stop-timeout"], 30) * 1e3;
+}
 function escalate(argv) {
   const esc = escalator();
   return esc ? [esc].concat(argv) : argv;
@@ -108,6 +114,33 @@ function validateReleaseName(name) {
   }
   if (name.indexOf("..") !== -1 || /[\/\\]/.test(name) || !safeNameRE.test(name)) {
     throw new Error("invalid freebsd release " + JSON.stringify(name));
+  }
+}
+function requireInstanceID(id) {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("freebsd-jail requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (value.indexOf("..") !== -1 || value.indexOf("/") !== -1 || value.indexOf("\\") !== -1 || !safeNameRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
+function validateArch() {
+  const a = arch();
+  if (a !== "amd64" && a !== "arm64" && a !== "i386") {
+    throw new Error("invalid freebsd arch " + JSON.stringify(a) + " (want amd64, arm64, or i386)");
+  }
+}
+function validateJailConfPath(kind, value) {
+  if (value === "") {
+    return;
+  }
+  if (value.indexOf('"') !== -1 || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error("refusing a " + kind + " containing a quote or control character: " + JSON.stringify(value));
+  }
+  if (value.split("/").indexOf("..") !== -1) {
+    throw new Error("refusing a " + kind + " containing a '..' segment: " + JSON.stringify(value));
   }
 }
 function validateInterfaceName(name) {
@@ -189,8 +222,11 @@ function validateTemplate() {
   const verify = verifySignature();
   const publicKey = templatePublicKey();
   if (baseURL === "") {
-    if (username !== "" || passwordEnv !== "" || header !== "" || headerEnv !== "" || verify || publicKey !== "") {
-      throw new Error("template authentication and signature options require base-template-url");
+    if (username !== "" || passwordEnv !== "" || header !== "" || headerEnv !== "") {
+      throw new Error("template authentication options require base-template-url");
+    }
+    if (verify && publicKey === "") {
+      throw new Error("verify-signature requires template-public-key");
     }
     return;
   }
@@ -335,7 +371,7 @@ function copyHostResolvConf(jailRoot) {
     throw new Error("failed to write jail resolv.conf");
   }
 }
-function unmountJailRoot(jailRoot) {
+function unmountJailRoot(jailRoot, strict) {
   const mounts = [
     jailRoot + "/workspace/repo",
     jailRoot + "/cache",
@@ -344,11 +380,17 @@ function unmountJailRoot(jailRoot) {
   ];
   for (const mp of mounts) {
     if (!pathExists(mp)) continue;
-    host.run(escalate(["umount", "-f", mp]));
+    const res = host.run(escalate(["umount", "-f", mp]));
+    if (strict && res.exit_code !== 0) {
+      throw new Error("failed to unmount " + mp + ", refusing to remove the jail root: " + str(res.stderr).trim());
+    }
   }
 }
 function removeJailRoot(jailRoot) {
-  host.run(escalate(["rm", "-rf", jailRoot]));
+  const res = host.run(escalate(["rm", "-rf", jailRoot]));
+  if (res.exit_code !== 0) {
+    throw new Error("failed to remove jail root " + jailRoot + ": " + str(res.stderr).trim());
+  }
 }
 function ensureSafeJailRoot(jailRoot) {
   const ls = host.run(["ls", "-A", jailRoot]);
@@ -371,11 +413,19 @@ function ensureBaseArchive(releaseName) {
   if (host.run(["mkdir", "-p", dest.slice(0, dest.lastIndexOf("/"))]).exit_code !== 0) {
     throw new Error("failed to create base archive cache directory");
   }
+  validateArch();
   const url = baseArchiveURL(releaseName);
-  const res = host.run(["fetch", "-o", dest, url]);
-  if (res.exit_code !== 0) {
-    host.run(["rm", "-f", dest]);
-    throw new Error("failed to download base archive for release " + releaseName + " from " + url + ": " + res.stderr);
+  const opts = {};
+  const digest = templateSHA256();
+  if (digest !== "") {
+    opts.sha256 = digest;
+  }
+  if (verifySignature() && templatePublicKey() !== "") {
+    opts.public_key = templatePublicKey();
+  }
+  const scratch = host.fetch(url, opts);
+  if (host.run(["cp", scratch, dest]).exit_code !== 0) {
+    throw new Error("failed to cache base archive for release " + releaseName);
   }
   return dest;
 }
@@ -473,6 +523,9 @@ function ensureJailMountPoints(jailRoot, workDir, cacheMountPath, workspaceHostD
   }
 }
 function buildJailConfig(jailName, jailRoot, mode, iface, ip4, gateway, workDir, cacheMountPath, workspaceHostDir) {
+  validateJailConfPath("jail work_dir", workDir);
+  validateJailConfPath("jail cache_mount_path", cacheMountPath);
+  validateJailConfPath("jail workspace_base_path", workspaceHostDir);
   const lines = [];
   lines.push(jailName + " {");
   lines.push('  path = "' + jailRoot + '";');
@@ -530,6 +583,21 @@ function isBenignJailError(stderr) {
   }
   return s.indexOf("not found") !== -1 || s.indexOf("no such jail") !== -1 || s.indexOf("not running") !== -1 || s.indexOf("already stopped") !== -1;
 }
+function jailIsRunning(jailName) {
+  return host.run(escalate(["jls", "-j", jailName])).exit_code === 0;
+}
+function waitForJailGone(jailName) {
+  const deadline = Date.now() + jailStopTimeoutMs();
+  for (; ; ) {
+    if (!jailIsRunning(jailName)) {
+      return true;
+    }
+    if (Date.now() > deadline) {
+      return false;
+    }
+    host.sleep(500);
+  }
+}
 function destroyJail(jailName) {
   validateJailName(jailName);
   const jailRoot = jailRootPath(jailName);
@@ -537,8 +605,14 @@ function destroyJail(jailName) {
   if (stop.exit_code !== 0 && !isBenignJailError(stop.stderr)) {
     throw new Error("failed to stop jail " + jailName + ": " + stop.stderr);
   }
-  host.run(["rm", "-f", jailConfigPath(jailName)]);
-  unmountJailRoot(jailRoot);
+  if (!waitForJailGone(jailName)) {
+    throw new Error("refusing to remove " + jailRoot + ": jail " + jailName + " is still running");
+  }
+  const rmConfig = host.run(["rm", "-f", jailConfigPath(jailName)]);
+  if (rmConfig.exit_code !== 0) {
+    throw new Error("failed to remove jail config " + jailConfigPath(jailName) + ": " + str(rmConfig.stderr).trim());
+  }
+  unmountJailRoot(jailRoot, true);
   removeJailRoot(jailRoot);
   host.ipam.release(jailName.replace(/^wsd-/, ""));
 }
@@ -596,16 +670,16 @@ const freebsdJailPlugin = {
     "ls",
     "tee",
     "cp",
-    "fetch",
     "mdo",
     "sudo",
     "doas"
   ],
-  // host.fetch consults the same allow-list host.http does, and the only URL
-  // this plugin downloads from is the operator-configured template directory.
-  // "$flag" resolves to that option's host and port, so an unset
-  // --base-template-url grants nothing (and the fetch path is not taken).
-  http_domains: ["$base-template-url"],
+  // Both downloads go through host.fetch, which consults this same allow-list.
+  // "$base-template-url" resolves to the operator's mirror host and port (an
+  // unset option grants nothing); download.freebsd.org is the default source of
+  // the base.txz root filesystem, declared so the gate is honest about what the
+  // plugin actually reaches. No other host is reachable.
+  http_domains: ["$base-template-url", "download.freebsd.org"],
   options: [
     { flag: "freebsd-release", type: "string", default: "15.1-RELEASE", usage: "FreeBSD release, or archive filename when base-template-url is configured" },
     { flag: "freebsd-arch", type: "string", default: "amd64", usage: "FreeBSD architecture used to construct the base.txz download URL (amd64, arm64, or i386)" },
@@ -617,7 +691,9 @@ const freebsdJailPlugin = {
     { flag: "ip-pool-size", type: "int", default: "0", usage: "Number of IP addresses to allocate from the base network; used with ip-base-network" },
     { flag: "freebsd-dns-servers", type: "string", default: "", usage: "Comma-separated DNS server IPs; overrides template/host resolv.conf; required for static VNET" },
     { flag: "escalation-command", type: "string", default: "mdo", usage: "Host privilege escalation command for jail(8)/jexec(8)/tar, e.g. mdo, sudo, or doas (empty runs directly)" },
+    { flag: "jail-stop-timeout", type: "int", default: "30", usage: "Seconds to wait for jls(8) to confirm a jail has stopped before refusing to delete its root" },
     { flag: "base-template-url", type: "string", default: "", usage: "HTTP(S) directory URL containing custom jail archives; freebsd-release selects the filename" },
+    { flag: "base-template-sha256", type: "string", default: "", usage: "Pinned SHA-256 of the base archive (template or default base.txz); empty trusts the download on first use" },
     { flag: "base-template-user", type: "string", default: "", usage: "HTTP Basic authentication username for jail template downloads" },
     { flag: "base-template-password-env", type: "string", default: "", usage: "Environment variable containing the template HTTP Basic authentication password" },
     { flag: "base-template-header", type: "string", default: "", usage: "Authentication header name for jail template downloads, e.g. Authorization" },
@@ -628,6 +704,9 @@ const freebsdJailPlugin = {
   init() {
     validateTemplate();
     validateDNS();
+    if (templateBaseURL() === "") {
+      validateArch();
+    }
     if (escalator() !== "") {
       const res = host.run(escalate(["jls"]));
       if (res.exit_code !== 0) {
@@ -638,6 +717,7 @@ const freebsdJailPlugin = {
   provision(spec) {
     const workspaceID = str(spec.workspace_id);
     validateWorkspaceID(workspaceID);
+    const instanceID = requireInstanceID(str(spec.instance_id));
     let iface = networkInterface();
     let ip4 = ip4Address();
     let mode = networkMode();
@@ -651,7 +731,7 @@ const freebsdJailPlugin = {
     }
     let allocated = false;
     if (ip4 === "" && hasIPPool()) {
-      const assigned = host.ipam.allocate(workspaceID);
+      const assigned = host.ipam.allocate(instanceID);
       ip4 = assigned;
       allocated = true;
       if (gateway === "" && mode === "vnet") {
@@ -686,14 +766,14 @@ const freebsdJailPlugin = {
           throw new Error("invalid freebsd jail IPv4 address " + JSON.stringify(ip4));
         }
       }
-      const jailName = "wsd-" + workspaceID;
+      const jailName = "wsd-" + instanceID;
       const jibName = jibNameForJail(jailName);
       const vnetInterface = "e0b_" + jibName;
       const jailRoot = jailRootPath(jailName);
       validateJailRoot(jailRoot);
       let workspaceHostDir = "";
       if (str(spec.workspace_base_path) !== "") {
-        workspaceHostDir = str(spec.workspace_base_path) + "/" + workspaceID;
+        workspaceHostDir = str(spec.workspace_base_path) + "/" + instanceID;
       }
       const rootExisted = pathExists(jailRoot);
       const baseArchive = ensureBaseArchive(releaseName);
@@ -713,7 +793,7 @@ const freebsdJailPlugin = {
       return handleFor(jailName, str(spec.work_dir), vnetInterface);
     } catch (e) {
       if (allocated) {
-        host.ipam.release(workspaceID);
+        host.ipam.release(instanceID);
       }
       throw e;
     }
@@ -724,10 +804,11 @@ const freebsdJailPlugin = {
   destroyByID(id) {
     destroyJail(id);
   },
-  destroyWorkspaceByID(workspaceID) {
-    validateWorkspaceID(workspaceID);
-    destroyJail("wsd-" + workspaceID);
-  },
+  // There is deliberately no destroyWorkspaceByID: the jail name is derived
+  // from instance_id, which is random and independent of the workspace id, so
+  // it cannot be recomputed from a workspace id. Core reaches the jail through
+  // the state file (destroy/destroyByID) and, for a leftover with no state
+  // entry, through cleanupOrphans.
   recover(nativeID, workDir) {
     validateJailName(nativeID);
     const res = host.run(["cat", jailConfigPath(nativeID)]);

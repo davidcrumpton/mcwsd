@@ -25,7 +25,7 @@ const plugin = pluginModule as unknown as {
   provision: (spec: Record<string, unknown>) => Record<string, unknown>;
   destroy: (h: { native_id: string }) => void;
   destroyByID: (id: string) => void;
-  destroyWorkspaceByID: (id: string) => void;
+  destroyWorkspaceByID?: (id: string) => void;
   recover: (id: string, workDir: string) => Record<string, unknown>;
   cleanupOrphans: (keep: string[]) => number;
   execArgs: (h: Record<string, unknown>, cmd: string[], wd: string, env: string[], o: { stdin: boolean; root: boolean }) => string[];
@@ -73,7 +73,13 @@ function vmID(workspaceID: string): string {
   return String(100 + (h % 999999900));
 }
 
-const vmid = vmID("ws-abc");
+// The workspace id is public and enumerable; the instance id is the random,
+// per-instance identity core assigns. Every host-visible name is derived from
+// the latter, so the tests assert names built from it.
+const workspaceID = "ws-abc";
+const instanceID = "ac-abc123";
+const hostname = "wsd-" + instanceID;
+const vmid = vmID(instanceID);
 
 /** One recorded host.http call, normalised for assertions. */
 interface HTTPCall {
@@ -130,27 +136,75 @@ function formOf(call: HTTPCall): Record<string, string> {
   return out;
 }
 
+/**
+ * ApiState is the mock node's container inventory: vmid -> hostname.
+ *
+ * The plugin now verifies a delete against the node's container list before it
+ * releases the address, so a mock that reported a fixed list forever would make
+ * every destroy look like a failed delete. Tracking the inventory is what makes
+ * "deleted" mean deleted here, exactly as it does on a real node.
+ */
+interface ApiState {
+  containers: Record<string, string>;
+}
+
+function newApiState(containers: Record<string, string> = {}): ApiState {
+  return { containers };
+}
+
+// One inventory per test, reset in beforeEach, so a DELETE in one test cannot
+// leak into another and every plain apiResponse() call sees the same node.
+let defaultState: ApiState = newApiState();
+
 /** apiResponse answers the plugin's API calls the way a real PVE node would. */
-function apiResponse(o: HTTPRequestOptions): HTTPResponse {
+function apiResponse(o: HTTPRequestOptions, state: ApiState = defaultState): HTTPResponse {
   const path = pathOf(o.url);
   const method = (o.method ?? "GET").toUpperCase();
   const ok = (body: string): HTTPResponse => ({ status: 200, headers: {}, body });
 
   if (path.indexOf("/tasks/") !== -1) return ok('{"data":{"status":"stopped","exitstatus":"OK"}}');
-  if (path.indexOf("/lxc/" + vmid + "/status/current") !== -1) return ok('{"data":{"status":"running"}}');
-  if (path.indexOf("/lxc/" + vmid + "/interfaces") !== -1) return ok('{"data":[{"name":"eth0","inet":"192.168.1.99"}]}');
-  if (path.indexOf("/lxc/" + vmid + "/config") !== -1) return ok('{"data":{"hostname":"wsd-ws-abc"}}');
-  if (path.indexOf("/lxc/" + vmid + "/status/stop") !== -1) return ok('{"data":null}');
-  if (path.indexOf("/lxc/" + vmid + "/status/start") !== -1) {
-    return ok('{"data":"UPID:pve1:1:1:1:start:' + vmid + ':root@pam:"}');
+
+  // Per-VMID endpoints answer from the inventory. A VMID that is not in it is
+  // answered the way Proxmox answers a missing container: a 500 whose message
+  // says the configuration does not exist (PVE does not use 404 for this).
+  const perVM = /\/lxc\/(\d+)\/(config|status\/current|status\/stop|status\/start|interfaces)$/.exec(path);
+  if (perVM) {
+    const id = perVM[1];
+    const name = state.containers[id];
+    if (name === undefined) {
+      return { status: 500, headers: {}, body: '{"data":null,"errors":{"config":"Configuration file does not exist"}}' };
+    }
+    switch (perVM[2]) {
+      case "config":
+        return ok('{"data":{"hostname":"' + name + '"}}');
+      case "status/current":
+        return ok('{"data":{"status":"running"}}');
+      case "interfaces":
+        return ok('{"data":[{"name":"eth0","inet":"192.168.1.99"}]}');
+      case "status/stop":
+        return ok('{"data":null}');
+      default:
+        return ok('{"data":"UPID:pve1:1:1:1:start:' + id + ':root@pam:"}');
+    }
   }
+
   if (path === "/api2/json/nodes/" + node + "/lxc") {
     if (method === "POST") {
       return ok('{"data":"UPID:pve1:00002F9D:000DC5EA:start:' + vmid + ':root@pam:"}');
     }
-    return ok('{"data":[{"vmid":' + vmid + ',"name":"wsd-ws-abc","status":"running","type":"lxc"}]}');
+    const rows: string[] = [];
+    for (const id of Object.keys(state.containers)) {
+      rows.push('{"vmid":' + id + ',"name":"' + state.containers[id] + '","status":"running","type":"lxc"}');
+    }
+    return ok('{"data":[' + rows.join(",") + "]}");
   }
-  if (method === "DELETE" && path.indexOf("/lxc/" + vmid) !== -1) return ok('{"data":null}');
+
+  const del = /\/lxc\/(\d+)$/.exec(path);
+  if (method === "DELETE" && del) {
+    delete state.containers[del[1]];
+    return ok('{"data":null}');
+  }
+
   if (path.indexOf("/nodes/" + node + "/status") !== -1) return ok('{"data":{}}');
   return ok("{}");
 }
@@ -161,7 +215,7 @@ function apiResponse(o: HTTPRequestOptions): HTTPResponse {
 function sshResponse(argv: string[]): { stdout: string; stderr: string; exit_code: number } {
   const payload = argv[argv.length - 1];
   return {
-    stdout: /(^|[^a-z])hostname([^a-z]|$)/.test(payload) ? "wsd-ws-abc\n" : "",
+    stdout: /(^|[^a-z])hostname([^a-z]|$)/.test(payload) ? hostname + "\n" : "",
     stderr: "",
     exit_code: 0,
   };
@@ -230,6 +284,7 @@ function callsTo(calls: HTTPCall[], fragment: string): HTTPCall[] {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  defaultState = newApiState({ [vmid]: hostname });
 });
 
 describe("proxmox-lxc plugin", () => {
@@ -290,7 +345,7 @@ describe("proxmox-lxc plugin", () => {
   it("maps an exec to an ssh argv with a PATH and cd payload", () => {
     setup();
     const handle = {
-      native_id: "wsd-ws-abc",
+      native_id: hostname,
       ip: "192.168.1.50",
       port: 22,
       username: "root",
@@ -310,7 +365,7 @@ describe("proxmox-lxc plugin", () => {
   it("wraps the payload in sudo sh -c for a non-root login user", () => {
     setup();
     const handle = {
-      native_id: "wsd-ws-abc",
+      native_id: hostname,
       ip: "192.168.1.50",
       port: 22,
       username: "wsd",
@@ -331,9 +386,9 @@ describe("proxmox-lxc plugin", () => {
 
   it("provisions a DHCP container: create, wait, read the IP, then SSH", () => {
     const { calls, runs } = setup();
-    const handle = plugin.provision({ workspace_id: "ws-abc", work_dir: "/workspace/repo" });
+    const handle = plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" });
 
-    expect(handle.native_id).toBe("wsd-ws-abc");
+    expect(handle.native_id).toBe(hostname);
     expect(handle.ip).toBe("192.168.1.99");
     expect(handle.os).toBe("linux");
 
@@ -344,7 +399,7 @@ describe("proxmox-lxc plugin", () => {
     expect(create!.headers["Content-Type"]).toBe("application/x-www-form-urlencoded");
     const form = formOf(create!);
     expect(form.vmid).toBe(vmid);
-    expect(form.hostname).toBe("wsd-ws-abc");
+    expect(form.hostname).toBe(hostname);
     expect(form.net0).toBe("name=eth0,bridge=vmbr0,ip=dhcp");
     expect(form["ssh-public-keys"]).toContain("ssh-ed25519");
     expect(form.unprivileged).toBe("1");
@@ -352,6 +407,34 @@ describe("proxmox-lxc plugin", () => {
 
     expect(callsTo(calls, "/interfaces").length).toBeGreaterThan(0);
     expect(runs.some((r) => r.argv[0] === "ssh")).toBe(true);
+  });
+
+  it("names the container after instance_id, never the workspace id", () => {
+    // The hostname and the derived VMID are visible to every other tenant
+    // (`pct list`, the PVE API). Deriving them from the public workspace id
+    // published it, and made workspace-id -> VMID a pure function.
+    const { calls } = setup();
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" });
+
+    const form = formOf(findCall(calls, "POST", "/api2/json/nodes/pve1/lxc")!);
+    expect(form.hostname).toBe("wsd-" + instanceID);
+    expect(form.hostname).not.toContain(workspaceID);
+    expect(form.vmid).toBe(vmID(instanceID));
+    expect(form.vmid).not.toBe(vmID(workspaceID));
+  });
+
+  it("refuses to provision without an instance_id", () => {
+    // Falling back to the workspace id would silently restore the disclosure.
+    setup();
+    expect(() => plugin.provision({ workspace_id: workspaceID, work_dir: "/w" })).toThrow(/instance_id/);
+    expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: "", work_dir: "/w" })).toThrow(/instance_id/);
+  });
+
+  it("does not export destroyWorkspaceByID", () => {
+    // The resource name is derived from instance_id, which cannot be recovered
+    // from a workspace id; core reaches it through the state file and
+    // cleanupOrphans instead.
+    expect(plugin.destroyWorkspaceByID).toBeUndefined();
   });
 
   it("treats a task that exits with WARNINGS as success", () => {
@@ -363,15 +446,15 @@ describe("proxmox-lxc plugin", () => {
         return apiResponse(o);
       },
     });
-    const handle = plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" });
-    expect(handle.native_id).toBe("wsd-ws-abc");
+    const handle = plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" });
+    expect(handle.native_id).toBe(hostname);
   });
 
   it("uses a static address from the option when set", () => {
     const { calls } = setup({
       overrides: { "proxmox-ip-address": "192.168.1.50/24", "proxmox-gateway": "192.168.1.1" },
     });
-    const handle = plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" });
+    const handle = plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" });
     expect(handle.ip).toBe("192.168.1.50");
 
     const create = findCall(calls, "POST", "/api2/json/nodes/pve1/lxc")!;
@@ -393,9 +476,9 @@ describe("proxmox-lxc plugin", () => {
     };
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
-    plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" });
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" });
 
-    expect(ipam.allocate).toHaveBeenCalledWith("ws-abc");
+    expect(ipam.allocate).toHaveBeenCalledWith(instanceID);
     expect(ipam.gateway).toHaveBeenCalled();
     const create = findCall(calls, "POST", "/api2/json/nodes/pve1/lxc")!;
     expect(formOf(create).net0).toBe("name=eth0,bridge=vmbr0,ip=192.168.1.200/24,gw=192.168.1.1");
@@ -412,7 +495,7 @@ describe("proxmox-lxc plugin", () => {
     });
 
     expect(() =>
-      plugin.provision({ workspace_id: "ws-abc", work_dir: "/w", ip4_address: "10.20.30.40/24" }),
+      plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w", ip4_address: "10.20.30.40/24" }),
     ).toThrow(/outside every declared network/);
     expect(calls).toHaveLength(0);
     expect(probes).toHaveLength(0);
@@ -422,7 +505,7 @@ describe("proxmox-lxc plugin", () => {
     const { calls } = setup();
 
     expect(() =>
-      plugin.provision({ workspace_id: "ws-abc", work_dir: "/w", ip4_address: "192.168.1.5/24" }),
+      plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w", ip4_address: "192.168.1.5/24" }),
     ).toThrow(/no --ip-base-network or --proxmox-ip-address/);
     expect(calls).toHaveLength(0);
   });
@@ -435,14 +518,14 @@ describe("proxmox-lxc plugin", () => {
           return {
             status: 200,
             headers: {},
-            body: '{"data":{"hostname":"wsd-ws-abc","net0":"name=eth0,bridge=vmbr0,ip=192.168.1.202/24"}}',
+            body: '{"data":{"hostname":"' + hostname + '","net0":"name=eth0,bridge=vmbr0,ip=192.168.1.202/24"}}',
           };
         }
         return apiResponse(o);
       },
     });
 
-    const handle = plugin.provision({ workspace_id: "ws-abc", work_dir: "/w", ip4_address: "192.168.1.202/24" });
+    const handle = plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w", ip4_address: "192.168.1.202/24" });
     expect(handle.ip).toBe("192.168.1.202");
     const create = findCall(calls, "POST", "/api2/json/nodes/pve1/lxc")!;
     expect(formOf(create).net0).toBe("name=eth0,bridge=vmbr0,ip=192.168.1.202/24");
@@ -458,7 +541,7 @@ describe("proxmox-lxc plugin", () => {
           return {
             status: 200,
             headers: {},
-            body: '{"data":{"hostname":"wsd-ws-abc","net0":"name=eth0,bridge=vmbr0,ip=192.168.1.240/24"}}',
+            body: '{"data":{"hostname":"' + hostname + '","net0":"name=eth0,bridge=vmbr0,ip=192.168.1.240/24"}}',
           };
         }
         return apiResponse(o);
@@ -466,7 +549,7 @@ describe("proxmox-lxc plugin", () => {
     });
 
     expect(() =>
-      plugin.provision({ workspace_id: "ws-abc", work_dir: "/w", ip4_address: "192.168.1.202/24" }),
+      plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w", ip4_address: "192.168.1.202/24" }),
     ).toThrow(/net0 address/);
     // The mismatch is caught before ssh(1) is ever pointed at the address.
     expect(runs.some((r) => r.argv[0] === "ssh")).toBe(false);
@@ -478,7 +561,7 @@ describe("proxmox-lxc plugin", () => {
     (globalThis as unknown as { host: { ipam: { release: (id: string) => void } } }).host.ipam.release = (id) =>
       released.push(id);
 
-    plugin.destroyByID("wsd-ws-abc");
+    plugin.destroyByID(hostname);
 
     expect(callsTo(calls, "/status/stop").length).toBeGreaterThan(0);
 
@@ -488,7 +571,119 @@ describe("proxmox-lxc plugin", () => {
     expect(del).toBeTruthy();
     expect(del.body).toBe("");
     expect(del.url).toContain("?force=1&purge=1&destroy-unreferenced-disks=1");
-    expect(released).toContain("ws-abc");
+    expect(released).toContain(instanceID);
+  });
+
+  it("refuses to destroy when the container identity cannot be read", () => {
+    // The guard used to read the config through a helper that returned null on
+    // every error, so a rotated token, a 5xx or a proxy 502 turned it into a
+    // no-op. It must fail closed instead: the container is still listed, so we
+    // know it exists and we could not verify it.
+    const { calls } = setup({
+      http: (o) => {
+        const path = pathOf(o.url);
+        if (path.indexOf("/lxc/" + vmid + "/config") !== -1) {
+          return { status: 500, headers: {}, body: '{"data":null,"errors":{"config":"internal error"}}' };
+        }
+        return apiResponse(o);
+      },
+    });
+
+    expect(() => plugin.destroyByID(hostname)).toThrow(/cannot verify that container/);
+
+    // Nothing destructive ran: no stop, no DELETE, no address released.
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(0);
+    expect(callsTo(calls, "/status/stop")).toHaveLength(0);
+    expect((globalThis as unknown as { host: { ipam: { release: unknown } } }).host.ipam.release).not.toHaveBeenCalled();
+  });
+
+  it("refuses to destroy when neither the config nor the container list can be read", () => {
+    setup({
+      http: (o) => {
+        const path = pathOf(o.url);
+        if (path.indexOf("/config") !== -1) {
+          return { status: 401, headers: {}, body: '{"data":null}' };
+        }
+        if (path === "/api2/json/nodes/pve1/lxc") {
+          return { status: 401, headers: {}, body: '{"data":null}' };
+        }
+        return apiResponse(o);
+      },
+    });
+
+    // "We could not ask" is never read as "it is not there".
+    expect(() => plugin.destroyByID(hostname)).toThrow(/cannot verify that container/);
+    expect(() => plugin.destroyByID(hostname)).toThrow(/container list could not be read/);
+  });
+
+  it("still destroys idempotently when the config read fails but the container is gone", () => {
+    // Proxmox answers a missing container with a 500, not a 404, so absence has
+    // to be confirmed out of band rather than by status code alone. The node's
+    // list is authoritative and is what decides this.
+    const state = newApiState({});
+    setup({ http: (o) => apiResponse(o, state) });
+    const released: string[] = [];
+    (globalThis as unknown as { host: { ipam: { release: (id: string) => void } } }).host.ipam.release = (id) =>
+      released.push(id);
+
+    expect(() => plugin.destroyByID(hostname)).not.toThrow();
+    expect(released).toContain(instanceID);
+  });
+
+  it("does not treat an error body carrying `data` as a successful call", () => {
+    // A 500 whose body is a valid `{"data":...}` envelope — a proxy's error
+    // page, or a half-applied PVE response — must not be returned as success.
+    setup({
+      http: (o) => {
+        const path = pathOf(o.url);
+        if ((o.method ?? "GET").toUpperCase() === "POST" && path === "/api2/json/nodes/pve1/lxc") {
+          return { status: 500, headers: {}, body: '{"data":"UPID:pve1:1:1:1:create:100:root@pam:"}' };
+        }
+        return apiResponse(o);
+      },
+    });
+
+    expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" })).toThrow(
+      /returned HTTP 500/,
+    );
+  });
+
+  it("does not release the address when the delete fails", () => {
+    // Releasing here would hand the same address to the next workspace while
+    // this container still holds it: two containers on one IP.
+    const { calls } = setup({
+      http: (o) => {
+        if ((o.method ?? "GET").toUpperCase() === "DELETE") {
+          return { status: 500, headers: {}, body: '{"data":null,"errors":{"delete":"storage busy"}}' };
+        }
+        return apiResponse(o);
+      },
+    });
+    const release = vi.fn();
+    (globalThis as unknown as { host: { ipam: { release: unknown } } }).host.ipam.release = release;
+
+    expect(() => plugin.destroyByID(hostname)).toThrow(/failed to remove container/);
+    expect(findCall(calls, "DELETE", "/api2/json/nodes/pve1/lxc/" + vmid)).toBeTruthy();
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it("does not release the address while the container is still listed", () => {
+    // The DELETE is accepted but the container is still there: a stuck or
+    // queued PVE task. The address is not returned to the pool.
+    setup({
+      http: (o) => {
+        if ((o.method ?? "GET").toUpperCase() === "DELETE") {
+          return { status: 200, headers: {}, body: '{"data":null}' };
+        }
+        return apiResponse(o);
+      },
+      overrides: { "proxmox-boot-timeout": 0 },
+    });
+    const release = vi.fn();
+    (globalThis as unknown as { host: { ipam: { release: unknown } } }).host.ipam.release = release;
+
+    expect(() => plugin.destroyByID(hostname)).toThrow(/still present after the delete/);
+    expect(release).not.toHaveBeenCalled();
   });
 
   it("recovers a container, reserving its reported IP", () => {
@@ -499,34 +694,38 @@ describe("proxmox-lxc plugin", () => {
       addr,
     ) => reserved.push([id, addr]);
 
-    const handle = plugin.recover("wsd-ws-abc", "/workspace/repo");
-    expect(handle.native_id).toBe("wsd-ws-abc");
+    const handle = plugin.recover(hostname, "/workspace/repo");
+    expect(handle.native_id).toBe(hostname);
     expect(handle.ip).toBe("192.168.1.99");
-    expect(reserved).toContainEqual(["ws-abc", "192.168.1.99"]);
+    expect(reserved).toContainEqual([instanceID, "192.168.1.99"]);
   });
 
   it("cleanupOrphans deletes untracked wsd- containers only", () => {
-    const { calls } = setup({
-      http: (o) => {
-        const path = pathOf(o.url);
-        if (path === "/api2/json/nodes/pve1/lxc") {
-          return {
-            status: 200,
-            headers: {},
-            body:
-              '{"data":[{"vmid":600,"name":"wsd-live","status":"running"},' +
-              '{"vmid":601,"name":"wsd-orphan","status":"running"},' +
-              '{"vmid":602,"name":"unrelated","status":"running"}]}',
-          };
-        }
-        return apiResponse(o);
-      },
-    });
+    // The mock node holds three containers and no others, so the orphan sweep
+    // sees exactly the inventory a real node would report.
+    const state = newApiState({ "600": "wsd-live", "601": "wsd-orphan", "602": "unrelated" });
+    const { calls } = setup({ http: (o) => apiResponse(o, state) });
 
     const removed = plugin.cleanupOrphans(["wsd-live"]);
     expect(removed).toBe(1);
     expect(findCall(calls, "DELETE", "/api2/json/nodes/pve1/lxc/601")).toBeTruthy();
     expect(findCall(calls, "DELETE", "/api2/json/nodes/pve1/lxc/600")).toBeUndefined();
+    // The unrelated container is not ours and is left alone.
+    expect(findCall(calls, "DELETE", "/api2/json/nodes/pve1/lxc/602")).toBeUndefined();
+  });
+
+  it("refuses to report orphans when the container list cannot be read", () => {
+    // An auth failure must not be reported to core as "nothing left to clean":
+    // that would strand every orphan on the node.
+    setup({
+      http: (o) => {
+        if (pathOf(o.url) === "/api2/json/nodes/pve1/lxc") {
+          return { status: 401, headers: {}, body: '{"data":null}' };
+        }
+        return apiResponse(o);
+      },
+    });
+    expect(() => plugin.cleanupOrphans([])).toThrow(/cannot list containers/);
   });
 
   it("rejects an invalid ip-address", () => {
@@ -563,7 +762,7 @@ describe("proxmox-lxc plugin", () => {
       },
     });
 
-    expect(() => plugin.destroyByID("wsd-ws-abc")).toThrow(/refusing to act on container/);
+    expect(() => plugin.destroyByID(hostname)).toThrow(/refusing to act on container/);
 
     // Nothing destructive ran: no stop, no DELETE.
     const destructive = calls.filter(
@@ -585,7 +784,7 @@ describe("proxmox-lxc plugin", () => {
     (globalThis as unknown as { host: { env: unknown } }).host.env = (name: string) =>
       name === "PVE_API_TOKEN" ? token : "";
 
-    plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" });
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" });
 
     expect(calls.length).toBeGreaterThan(0);
     for (const c of calls) {
@@ -615,7 +814,7 @@ describe("proxmox-lxc plugin", () => {
       name === "PVE_API_TOKEN" ? token : "";
     (globalThis as unknown as { host: { onFail: unknown } }).host.onFail = onFail;
 
-    expect(() => plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" })).toThrow();
+    expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" })).toThrow();
 
     // No undo step, so core's unwind can never replay a token-bearing argv.
     expect(onFail).not.toHaveBeenCalled();
@@ -651,8 +850,8 @@ describe("proxmox-lxc plugin", () => {
     });
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
-    expect(() => plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" })).toThrow();
-    expect(ipam.allocate).toHaveBeenCalledWith("ws-abc");
-    expect(ipam.release).toHaveBeenCalledWith("ws-abc");
+    expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" })).toThrow();
+    expect(ipam.allocate).toHaveBeenCalledWith(instanceID);
+    expect(ipam.release).toHaveBeenCalledWith(instanceID);
   });
 });

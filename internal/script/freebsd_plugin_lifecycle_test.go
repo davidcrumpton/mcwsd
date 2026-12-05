@@ -22,9 +22,12 @@ func TestFreeBSDJailPluginLifecycle(t *testing.T) {
 	}
 	marker := filepath.Join(dir, "jail-created")
 	writeScript(t, filepath.Join(bin, "mdo"), "#!/bin/sh\nexec \"$@\"\n")
-	for _, name := range []string{"jexec", "jls", "tar", "chroot", "umount", "mount", "rm", "mkdir", "chmod", "chown", "cat", "test", "ls", "tee", "cp", "fetch"} {
+	for _, name := range []string{"jexec", "tar", "chroot", "umount", "mount", "rm", "mkdir", "chmod", "chown", "cat", "test", "ls", "tee", "cp"} {
 		writeScript(t, filepath.Join(bin, name), "#!/bin/sh\nexit 0\n")
 	}
+	// jls with no -j answers the startup check; `jls -j <name>` reports the jail
+	// absent, which is what destroy now verifies before removing the root.
+	writeScript(t, filepath.Join(bin, "jls"), "#!/bin/sh\ncase \"$*\" in *-j*) exit 1 ;; esac\nexit 0\n")
 	writeScript(t, filepath.Join(bin, "jail"), "#!/bin/sh\ncase \"$*\" in *-c*) touch "+marker+" ;; esac\nexit 0\n")
 
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -41,12 +44,12 @@ func TestFreeBSDJailPluginLifecycle(t *testing.T) {
 	}
 
 	h, err := p.Provision(context.Background(), runtime.ProvisionSpec{
-		WorkspaceID: "ws-1", WorkDir: "/workspace/repo",
+		WorkspaceID: "ws-1", InstanceID: "ac-1", WorkDir: "/workspace/repo",
 	})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}
-	if h.NativeID != "wsd-ws-1" || h.WorkDir != "/workspace/repo" {
+	if h.NativeID != "wsd-ac-1" || h.WorkDir != "/workspace/repo" {
 		t.Fatalf("handle = %#v", h)
 	}
 	if h.OS != runtime.OSFreeBSD || h.Isolation != runtime.IsolationJail {

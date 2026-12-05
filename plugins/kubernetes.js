@@ -8,8 +8,59 @@ function namespace() {
 function kubeconfig() {
   return str(host.options["kubernetes-kubeconfig"]);
 }
-function podName(workspaceID) {
-  return "wsd-" + workspaceID;
+function podName(instanceID) {
+  return "wsd-" + instanceID;
+}
+function requireInstanceID(id) {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("kubernetes requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (!/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(value) || value.length > 200) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
+function skipCNICheck() {
+  const v = host.options["kubernetes-skip-cni-check"];
+  return v === true || v === "true";
+}
+const policyCapableCNIRE = /^(calico-node|calico-typha|cilium|cilium-operator|antrea-agent|antrea-controller|weave-net|kube-router|ovnkube-node|ovnkube-master|canal)/;
+const policyIncapableCNIRE = /^(kube-flannel-ds|flannel|aws-node)/;
+function detectPolicyCapableCNI() {
+  const res = host.run(kubectlArgs(["get", "pods", "-n", "kube-system", "-o", "name"]));
+  if (res.exit_code !== 0) {
+    return { enforcing: false, capable: [], incapable: [] };
+  }
+  const capable = [];
+  const incapable = [];
+  for (const raw of str(res.stdout).split("\n")) {
+    const name = raw.trim().replace(/^pod\//, "");
+    if (name === "") {
+      continue;
+    }
+    if (policyCapableCNIRE.test(name)) {
+      capable.push(name);
+    } else if (policyIncapableCNIRE.test(name)) {
+      incapable.push(name);
+    }
+  }
+  return { enforcing: capable.length > 0, capable, incapable };
+}
+function verifyNetworkPolicyEnforcement() {
+  if (skipCNICheck()) {
+    host.log(1, "kubernetes: --kubernetes-skip-cni-check is set; assuming the cluster's CNI enforces NetworkPolicy");
+    return;
+  }
+  const det = detectPolicyCapableCNI();
+  if (det.enforcing) {
+    host.log(2, "kubernetes: NetworkPolicy is enforced by the cluster's CNI (" + det.capable.slice(0, 3).join(", ") + ")");
+    return;
+  }
+  const detail = det.incapable.length > 0 ? "detected a CNI without NetworkPolicy support: " + det.incapable.slice(0, 3).join(", ") : "no policy-capable CNI was found in kube-system";
+  throw new Error(
+    "refusing to run: this plugin turns network access off with a NetworkPolicy, and the cluster does not appear to enforce one (" + detail + "). Such a CNI accepts the deny-all policy and ignores it, so every workspace keeps full egress while the plugin reports network as off. Install a policy-capable CNI (Calico, Cilium, Antrea, Weave, OVN-Kubernetes, Canal), or set --kubernetes-skip-cni-check if you have verified enforcement another way."
+  );
 }
 const podNameRE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
 function validatePodName(name) {
@@ -136,7 +187,7 @@ function waitForRunning(name) {
 }
 const kubernetesPlugin = {
   name: "kubernetes",
-  description: "Kubernetes pods, driven through the kubectl CLI",
+  description: "Kubernetes pods, driven through the kubectl CLI. Network is switched off with a deny-all NetworkPolicy, so the cluster's CNI MUST enforce NetworkPolicy (Calico, Cilium, Antrea, Weave, OVN-Kubernetes, Canal); flannel in its default mode and the AWS VPC CNI do not, and init() refuses to start on them unless --kubernetes-skip-cni-check is set.",
   version: "1.0.0",
   os: "linux",
   isolation: "container",
@@ -153,6 +204,12 @@ const kubernetesPlugin = {
       type: "string",
       default: "",
       usage: "Path to a kubeconfig file; empty uses kubectl's own KUBECONFIG resolution"
+    },
+    {
+      flag: "kubernetes-skip-cni-check",
+      type: "bool",
+      default: "false",
+      usage: "Skip the startup check that the cluster's CNI enforces NetworkPolicy; set only if you have verified enforcement another way"
     }
   ],
   init() {
@@ -166,6 +223,7 @@ const kubernetesPlugin = {
     if (res.exit_code !== 0) {
       throw new Error("failed to initialize namespace " + ns + ": " + res.stderr);
     }
+    verifyNetworkPolicyEnforcement();
   },
   provision(spec) {
     if (!spec.workspace_id) {
@@ -174,7 +232,7 @@ const kubernetesPlugin = {
     if (!spec.image) {
       throw new Error("image must be set in the provision spec or provisioner defaults");
     }
-    const name = podName(spec.workspace_id);
+    const name = podName(requireInstanceID(str(spec.instance_id)));
     const manifest = buildPodManifest(name, spec.image, spec.work_dir, namespace());
     const applied = host.run(kubectlArgs(["apply", "-f", "-"]), { stdin: manifest });
     if (applied.exit_code !== 0) {

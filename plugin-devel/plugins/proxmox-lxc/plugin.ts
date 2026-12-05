@@ -274,6 +274,22 @@ function validateWorkspaceID(id: string): void {
   }
 }
 
+// requireInstanceID returns the instance identity core assigns to a runtime
+// instance, validated to the same safe-name rules as a workspace id. Every
+// host-visible name this plugin creates is derived from it rather than from the
+// workspace id, which is public: `pct list` and the PVE API would otherwise let
+// any tenant enumerate other tenants' workspace ids.
+function requireInstanceID(id: string): string {
+  const value = str(id).trim();
+  if (value === "") {
+    throw new Error("proxmox-lxc requires core to provide a non-empty instance_id (host-visible names are derived from it, not from the workspace id)");
+  }
+  if (value.indexOf("..") !== -1 || value.indexOf("/") !== -1 || value.indexOf("\\") !== -1 || !safeNameRE.test(value)) {
+    throw new Error("invalid instance id " + JSON.stringify(value));
+  }
+  return value;
+}
+
 function validateHostname(name: string): void {
   if (str(name).trim() === "") {
     throw new Error("proxmox container name is required");
@@ -332,8 +348,26 @@ function apiBase(): string {
 // the header in-process, so there is no argv to leak into and no curl config
 // syntax to quote around.
 //
-// apiCall runs an API request and returns the parsed `data` member (or the full
-// body when there is no `data`).
+// APIResult is the outcome of one API request, classified rather than thrown.
+//
+// A nullable "data or null" return cannot express the distinction a destructive
+// call depends on: "Proxmox answered and the object is not there" versus "we
+// could not ask" (expired token, 5xx, proxy error, transport failure). Folding
+// both into null is what let an auth failure disable the VMID-collision guard.
+interface APIResult {
+  /** The request completed with a 2xx and a well-formed PVE body. */
+  ok: boolean;
+  /** HTTP status, or 0 when the request never produced a response. */
+  status: number;
+  /** The parsed `data` member (or the whole body when there is no `data`). */
+  data: any;
+  /** Human-readable failure reason; "" when ok. */
+  error: string;
+  /** The API answered and said the object does not exist (404). */
+  absent: boolean;
+}
+
+// apiRequest runs an API request and classifies the outcome. It never throws.
 //
 // Proxmox takes GET/DELETE parameters as URL query parameters and POST/PUT
 // parameters as an x-www-form-urlencoded body; sending a body on DELETE is
@@ -341,7 +375,7 @@ function apiBase(): string {
 //
 // One-shot calls log their method+path and any error; poll loops pass
 // quiet=true to avoid a log line every poll interval.
-function apiCall(method: string, path: string, form: Array<[string, string]>, quiet?: boolean): any {
+function apiRequest(method: string, path: string, form: Array<[string, string]>, quiet?: boolean): APIResult {
   if (!quiet) {
     logInfo("proxmox-api " + method + " " + path);
   }
@@ -375,41 +409,103 @@ function apiCall(method: string, path: string, form: Array<[string, string]>, qu
       insecure_tls: insecureTLS(),
     });
   } catch (e) {
+    const msg = "proxmox API " + method + " " + path + " failed: " + str((e as Error).message);
     logWarn("proxmox-api " + method + " " + path + " failed: " + str((e as Error).message));
-    throw new Error("proxmox API " + method + " " + path + " failed: " + str((e as Error).message));
+    return { ok: false, status: 0, data: null, error: msg, absent: false };
   }
 
   const status = typeof res.status === "number" ? res.status : 0;
-  if (status >= 400) {
-    // Proxmox reports most errors in the body, handled below. The status is
-    // logged so a proxy's 502 is not mistaken for a PVE answer.
-    logWarn("proxmox-api " + method + " " + path + " returned HTTP " + status);
+  const bodyText = str(res.body).trim();
+  let parsed: any = null;
+  let parsedOK = true;
+  if (bodyText !== "") {
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch (e) {
+      parsedOK = false;
+    }
   }
 
-  const bodyText = str(res.body).trim();
-  let parsed: any;
-  try {
-    parsed = JSON.parse(bodyText);
-  } catch (e) {
+  if (status >= 400) {
+    // A 4xx/5xx is a failure even when the body parses to JSON with a `data`
+    // member. A reverse proxy's error envelope or a half-applied PVE response
+    // would otherwise be returned as a successful result to provision,
+    // waitForTask and cleanupOrphans.
+    const hasErrors = parsedOK && parsed && parsed.errors !== undefined && parsed.errors !== null;
+    const detail = hasErrors ? JSON.stringify(parsed.errors) : bodyText.slice(0, 200);
+    const msg = "proxmox API " + method + " " + path + " returned HTTP " + status + (detail !== "" ? ": " + detail : "");
+    logWarn("proxmox-api " + method + " " + path + " returned HTTP " + status + (detail !== "" ? ": " + detail : ""));
+    return { ok: false, status, data: null, error: msg, absent: status === 404 };
+  }
+
+  if (!parsedOK) {
+    const msg = "proxmox API " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200);
     logWarn("proxmox-api " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200));
-    throw new Error("proxmox API " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200));
+    return { ok: false, status, data: null, error: msg, absent: false };
   }
   if (parsed && parsed.errors !== undefined && parsed.errors !== null) {
+    const msg = "proxmox API " + method + " " + path + " error: " + JSON.stringify(parsed.errors);
     logWarn("proxmox-api " + method + " " + path + " error: " + JSON.stringify(parsed.errors));
-    throw new Error("proxmox API " + method + " " + path + " error: " + JSON.stringify(parsed.errors));
+    return { ok: false, status, data: null, error: msg, absent: false };
   }
-  return parsed && parsed.data !== undefined ? parsed.data : parsed;
+  const data = parsed && parsed.data !== undefined ? parsed.data : parsed;
+  return { ok: true, status, data, error: "", absent: false };
 }
 
-// apiCallLenient returns null instead of throwing on an API error, for cleanup
-// and readiness polling where "already gone" / "not ready yet" is the expected
-// end state. It never logs, so polling a not-yet-ready container stays quiet.
-function apiCallLenient(method: string, path: string, form: Array<[string, string]>): any {
-  try {
-    return apiCall(method, path, form, true);
-  } catch (e) {
-    return null;
+// apiCall runs an API request and throws unless it succeeded, returning the
+// parsed `data` member (or the full body when there is no `data`).
+function apiCall(method: string, path: string, form: Array<[string, string]>, quiet?: boolean): any {
+  const res = apiRequest(method, path, form, quiet);
+  if (!res.ok) {
+    throw new Error(res.error);
   }
+  return res.data;
+}
+
+// apiCallLenient returns null instead of throwing on an API error, for readiness
+// polling where "not ready yet" is the expected end state and the caller cannot
+// act on the distinction. Never use it where absence and failure must be told
+// apart — use apiTry for that.
+function apiCallLenient(method: string, path: string, form: Array<[string, string]>): any {
+  const res = apiRequest(method, path, form, true);
+  return res.ok ? res.data : null;
+}
+
+// apiTry returns the classified result for callers that must distinguish a
+// missing object from an API that did not answer.
+function apiTry(method: string, path: string, form: Array<[string, string]>): APIResult {
+  return apiRequest(method, path, form, true);
+}
+
+// ContainerListing is the answer to "which containers exist on this node?".
+// `known` is false when the API did not answer, so a caller can never mistake
+// "we could not ask" for "there is nothing there".
+interface ContainerListing {
+  known: boolean;
+  vmids: Record<string, boolean>;
+  reason: string;
+}
+
+// listContainers enumerates the node's containers. It is the authoritative
+// existence check: unlike a per-VMID GET it succeeds even when the container is
+// missing, and a body that is not a list is reported as unknown rather than as
+// an empty node.
+function listContainers(): ContainerListing {
+  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc", []);
+  if (!res.ok) {
+    return { known: false, vmids: {}, reason: res.error };
+  }
+  if (!Array.isArray(res.data)) {
+    return { known: false, vmids: {}, reason: "the container list was not an array: " + JSON.stringify(res.data).slice(0, 120) };
+  }
+  const vmids: Record<string, boolean> = {};
+  for (let i = 0; i < res.data.length; i++) {
+    const vmid = str(res.data[i] && res.data[i].vmid);
+    if (vmid !== "") {
+      vmids[vmid] = true;
+    }
+  }
+  return { known: true, vmids, reason: "" };
 }
 
 // workspaceVMID derives a candidate Proxmox VMID (100..999999999) from the
@@ -436,39 +532,61 @@ function workspaceVMID(workspaceID: string): number {
   return 100 + (h % 999999900);
 }
 
-// containerHostname returns the hostname configured on a container, or "" when
-// the container does not exist (or the API gives no answer). Used to confirm
-// that a VMID still names the container we think it does.
-function containerHostname(vmid: string): string {
-  const data = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
-  return data && data.hostname ? str(data.hostname) : "";
-}
-
-// assertContainerIdentity refuses to touch a container whose configured
-// hostname is not the expected "wsd-<workspace-id>". This is what makes the
-// 32-bit VMID safe to derive: a collision, a stale VMID, or an operator
-// renumbering can no longer redirect a destructive call to a stranger's
-// container. An absent container ("" hostname) is not an error, so destroy
-// stays idempotent for an already-removed container.
+// assertContainerIdentity refuses to touch a container that is not the expected
+// "wsd-<instance-id>". This is what makes the 32-bit VMID safe to derive: a
+// collision, a stale VMID, or an operator renumbering can no longer redirect a
+// destructive call to a stranger's container.
+//
+// The failure path is the whole point. Reading the config through a nullable
+// helper treated *every* error — a rotated token, a 500, a proxy 502, a network
+// blip — as "no hostname, therefore no conflict", which disabled the guard in
+// precisely the conditions it exists for. Instead: a config read that fails is
+// resolved by asking the node which containers exist, which is authoritative and
+// still answers when the per-VMID endpoint does not. Only a positive "absent"
+// passes; anything else throws, so destroy stays idempotent for a container that
+// is genuinely gone while refusing to act on one it could not verify.
 function assertContainerIdentity(vmid: string, expectedHostname: string): void {
   if (expectedHostname === "") {
     return;
   }
-  const actual = containerHostname(vmid);
-  if (actual === "") {
+  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  if (res.ok) {
+    const actual = res.data && res.data.hostname ? str(res.data.hostname) : "";
+    if (actual === "") {
+      throw new Error(
+        "refusing to act on container " + vmid + ": the API returned its config without a hostname, so it cannot be matched to " + JSON.stringify(expectedHostname),
+      );
+    }
+    if (actual !== expectedHostname) {
+      throw new Error(
+        "refusing to act on container " +
+          vmid +
+          ": it is " +
+          JSON.stringify(actual) +
+          ", expected " +
+          JSON.stringify(expectedHostname) +
+          " (VMID collision or stale mapping)",
+      );
+    }
     return;
   }
-  if (actual !== expectedHostname) {
-    throw new Error(
-      "refusing to act on container " +
-        vmid +
-        ": it is " +
-        JSON.stringify(actual) +
-        ", expected " +
-        JSON.stringify(expectedHostname) +
-        " (VMID collision or stale mapping)",
-    );
+
+  const listing = listContainers();
+  if (listing.known && !listing.vmids[vmid]) {
+    // Confirmed absent by an independent, authoritative read: nothing to guard.
+    return;
   }
+  throw new Error(
+    "cannot verify that container " +
+      vmid +
+      " is " +
+      JSON.stringify(expectedHostname) +
+      ": " +
+      res.error +
+      (listing.known
+        ? " (the node's container list still contains it)"
+        : " (and the container list could not be read either: " + listing.reason + ")"),
+  );
 }
 
 // containerNet0IP returns the static IPv4 address configured in a container's
@@ -542,10 +660,12 @@ function vmidFromHostname(hostname: string): string {
   return String(workspaceVMID(hostname.replace(/^wsd-/, "")));
 }
 
-// containerStatus returns the container's status string, or "" on error.
+// containerStatus returns the container's status string, or "" when the API
+// gives no status (absent container, or no answer). Callers that must tell the
+// two apart use apiTry directly.
 function containerStatus(vmid: string): string {
-  const data = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
-  return data && data.status ? str(data.status) : "";
+  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
+  return res.ok && res.data && res.data.status ? str(res.data.status) : "";
 }
 
 // taskLogTail returns the last few lines of a task's Proxmox-side log, so a
@@ -613,18 +733,26 @@ function waitForTask(upid: string): void {
 }
 
 // waitForRunning polls status/current until the container reports "running".
+// A definite API error (auth, 5xx, transport) will not clear by waiting, so it
+// is reported at once instead of burning the whole boot timeout and then
+// surfacing as a misleading "timed out".
 function waitForRunning(vmid: string): void {
   const deadline = Date.now() + bootTimeoutMs();
   let lastWarn = Date.now();
   for (;;) {
-    const status = containerStatus(vmid);
-    if (status === "running") {
-      return;
+    const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
+    if (res.ok) {
+      const status = res.data && res.data.status ? str(res.data.status) : "";
+      if (status === "running") {
+        return;
+      }
+    } else if (!res.absent) {
+      throw new Error("failed to query container " + vmid + " status: " + res.error);
     }
     if (Date.now() > deadline) {
-      throw new Error("timed out waiting for container " + vmid + " to become running (last status: " + status + ")");
+      throw new Error("timed out waiting for container " + vmid + " to become running");
     }
-    lastWarn = waitingWarn(lastWarn, "container " + vmid + " to run (status " + status + ")");
+    lastWarn = waitingWarn(lastWarn, "container " + vmid + " to run");
     host.sleep(pollIntervalMs());
   }
 }
@@ -855,15 +983,39 @@ function verifyGuestIdentity(ip: string, port: number, user: string, key: string
   }
 }
 
+// waitForContainerGone polls the node's container list until `vmid` is absent.
+// Deleting a container is an asynchronous PVE task, so the row can linger after
+// the DELETE returns; a fixed sleep would be a guess in both directions.
+function waitForContainerGone(vmid: string): ContainerListing {
+  const deadline = Date.now() + bootTimeoutMs();
+  let last: ContainerListing = { known: false, vmids: {}, reason: "no attempt made" };
+  for (;;) {
+    last = listContainers();
+    if (last.known && !last.vmids[vmid]) {
+      return last;
+    }
+    if (Date.now() > deadline) {
+      return last;
+    }
+    host.sleep(pollIntervalMs());
+  }
+}
+
 // destroyVM stops and removes a container by VMID, releasing its pooled IP.
 // It is idempotent: a container that is already stopped or gone is not an error.
-function destroyVM(vmid: string, workspaceID: string): void {
+//
+// The address is released only after the container is verified gone. Releasing
+// it earlier is the one failure this function must not have: a swallowed auth
+// error or 5xx on the DELETE would hand the address back to the allocator while
+// the container still held it, and the next workspace would be given the same
+// IP — two containers on one address.
+function destroyVM(vmid: string, instanceID: string): void {
   if (vmid === "") {
     return;
   }
   // Never act on a VMID that no longer names this workspace's container.
-  if (workspaceID !== "") {
-    assertContainerIdentity(vmid, hostnamePrefix + workspaceID);
+  if (instanceID !== "") {
+    assertContainerIdentity(vmid, hostnamePrefix + instanceID);
   }
   // Stop first: a running container cannot be removed. Wait for the stop task
   // so the delete below does not race an in-progress stop (which leaves the
@@ -876,17 +1028,27 @@ function destroyVM(vmid: string, workspaceID: string): void {
       logWarn("proxmox: stop task for " + vmid + " did not complete cleanly, deleting anyway");
     }
   }
-  // Remove, purging volumes and force-destroying if still running. Best-effort
-  // so a missing container is not an error.
-  apiCallLenient("DELETE", "/nodes/" + nodeName() + "/lxc/" + vmid, [
+  // Remove, purging volumes and force-destroying if still running. A 404 means
+  // it was already gone, which is the idempotent case rather than a failure.
+  const del = apiTry("DELETE", "/nodes/" + nodeName() + "/lxc/" + vmid, [
     ["force", "1"],
     ["purge", "1"],
     ["destroy-unreferenced-disks", "1"],
   ]);
+  if (!del.ok && !del.absent) {
+    throw new Error("failed to remove container " + vmid + ", so its address is not released: " + del.error);
+  }
+  const gone = waitForContainerGone(vmid);
+  if (!gone.known) {
+    throw new Error("container " + vmid + " may still exist: the container list could not be read after the delete (" + gone.reason + "); its address is not released");
+  }
+  if (gone.vmids[vmid]) {
+    throw new Error("container " + vmid + " is still present after the delete; its address is not released");
+  }
   // Releasing an unpooled workspace is a no-op in core, so this is safe to
   // call unconditionally (mirrors the FreeBSD jail plugin).
-  if (workspaceID !== "") {
-    host.ipam.release(workspaceID);
+  if (instanceID !== "") {
+    host.ipam.release(instanceID);
   }
 }
 
@@ -1095,6 +1257,10 @@ const proxmoxLXCPlugin: RuntimePlugin = {
     validateConfig();
     const workspaceID = str(spec.workspace_id);
     validateWorkspaceID(workspaceID);
+    // Host-visible names come from instance_id, never from workspace_id: the
+    // container's hostname and VMID are visible to every other tenant through
+    // `pct list` and the PVE API, and a workspace id is public and enumerable.
+    const instanceID = requireInstanceID(spec.instance_id);
 
     // Resolve the address: per-workspace, then explicit option, then the
     // shared pool, then DHCP (mirrors the FreeBSD jail plugin precedence).
@@ -1115,20 +1281,22 @@ const proxmoxLXCPlugin: RuntimePlugin = {
       throw new Error("invalid container gateway " + JSON.stringify(gw));
     }
 
-    const hostname = hostnamePrefix + workspaceID;
+    const hostname = hostnamePrefix + instanceID;
     validateHostname(hostname);
 
-    // Derive a stable VMID from the workspace ID (race-free, unlike
+    // Derive a stable VMID from the instance id (race-free, unlike
     // GET /cluster/nextid across concurrent provisions). Computed before the
-    // rollback region so the catch below can always name the container.
-    const vmid = String(workspaceVMID(workspaceID));
+    // rollback region so the catch below can always name the container. Hashing
+    // the instance id rather than the workspace id also removes the pure
+    // workspace-id -> VMID mapping that let an observer invert it.
+    const vmid = String(workspaceVMID(instanceID));
 
     // Allocate only after every pure check, so a request rejected for a bad
     // address or hostname never consumes a pool slot. From here on any failure
     // must roll back, which is why the allocation sits inside the try.
     try {
       if (ip4 === "" && hasIPPool()) {
-        ip4 = host.ipam.allocate(workspaceID);
+        ip4 = host.ipam.allocate(instanceID);
         if (gw === "") {
           gw = host.ipam.gateway();
         }
@@ -1209,9 +1377,12 @@ const proxmoxLXCPlugin: RuntimePlugin = {
       // as every other call (the token travels as a request header), and
       // returns the pooled address to core (a no-op when none was allocated).
       try {
-        destroyVM(vmid, workspaceID);
+        destroyVM(vmid, instanceID);
       } catch (cleanupErr) {
-        logWarn("proxmox: rollback of container " + vmid + " failed: " + str(cleanupErr));
+        // A failed rollback leaves a container (and possibly a reserved
+        // address) behind. That is an operator-visible orphan, not a warning:
+        // log it at Error so it is not lost among info lines.
+        host.log(3, "proxmox: rollback of container " + vmid + " (" + hostname + ") failed; it may be left behind: " + str(cleanupErr));
       }
       throw e;
     }
@@ -1229,11 +1400,11 @@ const proxmoxLXCPlugin: RuntimePlugin = {
     destroyVM(vmidFromHostname(hostname), hostname.replace(/^wsd-/, ""));
   },
 
-  destroyWorkspaceByID(workspaceID: string): void {
-    validateWorkspaceID(workspaceID);
-    const hostname = hostnamePrefix + workspaceID;
-    destroyVM(vmidFromHostname(hostname), workspaceID);
-  },
+  // There is deliberately no destroyWorkspaceByID: the container's hostname is
+  // derived from instance_id, which is random and independent of the workspace
+  // id, so it cannot be recomputed from a workspace id. Core reaches this
+  // resource through the state file (destroy/destroyByID) and, for a leftover
+  // with no state entry, through cleanupOrphans.
 
   recover(nativeID: string, workDir: string): Handle {
     const hostname = str(nativeID);
@@ -1262,8 +1433,14 @@ const proxmoxLXCPlugin: RuntimePlugin = {
     for (const name of keep) {
       keepSet[name] = true;
     }
+    // An unreadable container list is not an empty node: reporting 0 removed
+    // after an auth failure would tell core there is nothing left to clean up.
+    const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc", []);
+    if (!res.ok) {
+      throw new Error("cannot list containers to find orphans: " + res.error);
+    }
+    const list: any[] = Array.isArray(res.data) ? res.data : [];
     let removed = 0;
-    const list: any[] = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc", []) || [];
     for (let i = 0; i < list.length; i++) {
       const entry = list[i];
       const hostname = str(entry && entry.name);

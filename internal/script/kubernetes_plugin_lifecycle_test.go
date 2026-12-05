@@ -23,6 +23,7 @@ func TestKubernetesPluginLifecycle(t *testing.T) {
 case "$*" in
   *"jsonpath={.status.phase}"*) printf 'Running' ;;
   *"apply"*) cat > "$KUBECTL_MANIFEST" ;;
+  *"-o name"*) printf 'pod/calico-node-abc12\n' ;;
 esac
 exit 0
 `
@@ -43,12 +44,12 @@ exit 0
 		t.Fatal(err)
 	}
 	h, err := p.Provision(context.Background(), runtime.ProvisionSpec{
-		WorkspaceID: "ws-1", Image: "alpine", WorkDir: "/w",
+		WorkspaceID: "ws-1", InstanceID: "ac-1", Image: "alpine", WorkDir: "/w",
 	})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}
-	if h.NativeID != "wsd-ws-1" || h.WorkDir != "/w" {
+	if h.NativeID != "wsd-ac-1" || h.WorkDir != "/w" {
 		t.Fatalf("handle = %#v", h)
 	}
 
@@ -70,7 +71,7 @@ exit 0
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		t.Fatalf("manifest is not valid JSON: %v\n%s", err, data)
 	}
-	if manifest.Kind != "Pod" || manifest.Metadata.Name != "wsd-ws-1" || len(manifest.Spec.Containers) != 1 || manifest.Spec.Containers[0].Image != "alpine" {
+	if manifest.Kind != "Pod" || manifest.Metadata.Name != "wsd-ac-1" || len(manifest.Spec.Containers) != 1 || manifest.Spec.Containers[0].Image != "alpine" {
 		t.Fatalf("unexpected manifest: %#v", manifest)
 	}
 

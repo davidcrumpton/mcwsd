@@ -73,6 +73,7 @@ describe("apple container plugin", () => {
 
     const handle = plugin.provision({
       workspace_id: "ws-123",
+      instance_id: "ac-abc123",
       image: "ubuntu:latest",
       work_dir: "/workspace/repo",
       cache_mount_path: "/var/cache/wsd",
@@ -80,19 +81,19 @@ describe("apple container plugin", () => {
     });
 
     expect(handle).toEqual({
-      native_id: "wsd-ws-123",
+      native_id: "wsd-ac-abc123",
       work_dir: "/workspace/repo",
       username: "root",
       privilege: "root",
     });
 
     expect(runs[0].argv).toEqual(["container", "image", "pull", "ubuntu:latest"]);
-    expect(runs[1].argv).toEqual(["mkdir", "-p", "/home/u/wsd/ws-123"]);
+    expect(runs[1].argv).toEqual(["mkdir", "-p", "/home/u/wsd/ac-abc123"]);
     expect(runs[2].argv).toEqual([
       "container",
       "create",
       "--name",
-      "wsd-ws-123",
+      "wsd-ac-abc123",
       "--workdir",
       "/workspace/repo",
       "--network",
@@ -100,13 +101,13 @@ describe("apple container plugin", () => {
       "--volume",
       "/var/cache/wsd:/cache",
       "--volume",
-      "/home/u/wsd/ws-123:/workspace/repo",
+      "/home/u/wsd/ac-abc123:/workspace/repo",
       "ubuntu:latest",
       "sleep",
       "infinity",
     ]);
-    expect(runs[3].argv).toEqual(["container", "start", "wsd-ws-123"]);
-    expect(mock.onFail).toHaveBeenCalledWith(["container", "delete", "--force", "wsd-ws-123"]);
+    expect(runs[3].argv).toEqual(["container", "start", "wsd-ac-abc123"]);
+    expect(mock.onFail).toHaveBeenCalledWith(["container", "delete", "--force", "wsd-ac-abc123"]);
   });
 
   it("honours container-network none and omits optional mounts", () => {
@@ -115,6 +116,7 @@ describe("apple container plugin", () => {
 
     plugin.provision({
       workspace_id: "ws-1",
+      instance_id: "ac-abc123",
       image: "alpine",
       work_dir: "/workspace",
       cache_mount_path: "",
@@ -126,7 +128,7 @@ describe("apple container plugin", () => {
       "container",
       "create",
       "--name",
-      "wsd-ws-1",
+      "wsd-ac-abc123",
       "--workdir",
       "/workspace",
       "--network",
@@ -143,7 +145,7 @@ describe("apple container plugin", () => {
       run: () => ({ stdout: "", stderr: "manifest unknown", exit_code: 125 }),
     });
     expect(() =>
-      plugin.provision({ workspace_id: "ws-1", image: "missing", work_dir: "/w" }),
+      plugin.provision({ workspace_id: "ws-1", instance_id: "ac-abc123", image: "missing", work_dir: "/w" }),
     ).toThrow(/failed to pull image/);
   });
 
@@ -284,7 +286,7 @@ describe("apple container plugin", () => {
         return { stdout: "cid123", stderr: "", exit_code: 0 };
       },
     });
-    expect(() => plugin.provision({ workspace_id: "ws-abc", image: "--volume=/:/host", work_dir: "/w" })).toThrow(
+    expect(() => plugin.provision({ workspace_id: "ws-abc", instance_id: "ac-abc123", image: "--volume=/:/host", work_dir: "/w" })).toThrow(
       /invalid workspace image/,
     );
     expect(runs).toHaveLength(0);
@@ -301,5 +303,39 @@ describe("apple container plugin", () => {
     });
     expect(() => plugin.destroyByID("--force")).toThrow(/invalid container id/);
     expect(runs).toHaveLength(0);
+  });
+
+  // --- M12: host-visible names come from instance_id ---
+
+  it("names the container and host directory after instance_id", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { "container-network": "default" },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        return { stdout: "cid123", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.provision({
+      workspace_id: "ws-abc",
+      instance_id: "ac-abc123",
+      image: "alpine",
+      work_dir: "/workspace/repo",
+      workspace_base_path: "/srv/wsd",
+    });
+
+    // `container ls` and the filesystem must not disclose another tenant's
+    // workspace id.
+    const joined = runs.map((r) => r.argv.join(" "));
+    expect(joined.some((c) => c.indexOf("ws-abc") !== -1)).toBe(false);
+    expect(runs[1].argv).toEqual(["mkdir", "-p", "/srv/wsd/ac-abc123"]);
+  });
+
+  it("refuses to provision without an instance_id", () => {
+    installMockHost({
+      options: { "container-network": "default" },
+      run: () => ({ stdout: "", stderr: "", exit_code: 0 }),
+    });
+    expect(() => plugin.provision({ workspace_id: "ws-abc", image: "alpine", work_dir: "/w" })).toThrow(/instance_id/);
   });
 });

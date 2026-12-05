@@ -52,7 +52,7 @@ function captureHost(runs: RunCall[], overrides: Record<string, unknown> = {}) {
       runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
       const eff = argv[0] === "pfexec" ? argv.slice(1) : argv;
       if (eff[0] === "zoneadm" && eff[1] === "list" && eff[2] === "-pc") {
-        return { stdout: "0:global:running:/::ipkg:shared\n1:wsd-ws-test:running:/x:u:ipkg:shared\n", stderr: "", exit_code: 0 };
+        return { stdout: "0:global:running:/::ipkg:shared\n1:wsd-ac-ztest:running:/x:u:ipkg:shared\n", stderr: "", exit_code: 0 };
       }
       if (eff[0] === "ipadm" && eff[1] === "show-addr") {
         return { stdout: "192.168.1.10/24\n127.0.0.1/8\n", stderr: "", exit_code: 0 };
@@ -94,9 +94,9 @@ describe("zones plugin", () => {
 
   it("streams a plain exec through zlogin sh -s on stdin", () => {
     installMockHost({ options: { ...defaultOptions } });
-    const handle = { native_id: "wsd-ws-test", vnic: "" };
+    const handle = { native_id: "wsd-ac-ztest", vnic: "" };
     const r = plugin.execArgs(handle, ["git", "status"], "/workspace/repo", ["FOO=bar"], { stdin: false, root: false }) as { argv: string[]; stdin: string };
-    expect(r.argv).toEqual(["pfexec", "zlogin", "wsd-ws-test", "sh", "-s"]);
+    expect(r.argv).toEqual(["pfexec", "zlogin", "wsd-ac-ztest", "sh", "-s"]);
     expect(r.stdin).toContain("cd /workspace/repo &&");
     expect(r.stdin).toContain("env PATH=" + zonesPath);
     expect(r.stdin).toContain("FOO=bar");
@@ -105,19 +105,19 @@ describe("zones plugin", () => {
 
   it("maps WriteFile to zlogin tee and CopyDirIn to zlogin tar", () => {
     installMockHost({ options: { ...defaultOptions } });
-    const handle = { native_id: "wsd-ws-test", vnic: "" };
+    const handle = { native_id: "wsd-ac-ztest", vnic: "" };
     const write = plugin.execArgs(handle, ["sh", "-c", 'cat > "$1"', "sh", "/w/file"], "", [], { stdin: true, root: true }) as string[];
-    expect(write).toEqual(["pfexec", "zlogin", "wsd-ws-test", "tee", "/w/file"]);
+    expect(write).toEqual(["pfexec", "zlogin", "wsd-ac-ztest", "tee", "/w/file"]);
 
     const tar = plugin.execArgs(handle, ["tar", "-xf", "-", "-C", "/w"], "", [], { stdin: true, root: true }) as string[];
-    expect(tar).toEqual(["pfexec", "zlogin", "wsd-ws-test", "tar", "-xf", "-", "-C", "/w"]);
+    expect(tar).toEqual(["pfexec", "zlogin", "wsd-ac-ztest", "tar", "-xf", "-", "-C", "/w"]);
   });
 
   it("omits escalation when none is configured", () => {
     installMockHost({ options: { ...defaultOptions, "zones-escalation": "" } });
-    const handle = { native_id: "wsd-ws-test", vnic: "" };
+    const handle = { native_id: "wsd-ac-ztest", vnic: "" };
     const r = plugin.execArgs(handle, ["true"], "", [], { stdin: false, root: false }) as { argv: string[] };
-    expect(r.argv).toEqual(["zlogin", "wsd-ws-test", "sh", "-s"]);
+    expect(r.argv).toEqual(["zlogin", "wsd-ac-ztest", "sh", "-s"]);
   });
 
   it("returns the zones bootstrap script", () => {
@@ -131,8 +131,8 @@ describe("zones plugin", () => {
   it("is a no-op for shared-IP networking", () => {
     const runs: RunCall[] = [];
     captureHost(runs);
-    plugin.setNetwork({ native_id: "wsd-ws-test", vnic: "" }, true);
-    plugin.setNetwork({ native_id: "wsd-ws-test", vnic: "" }, false);
+    plugin.setNetwork({ native_id: "wsd-ac-ztest", vnic: "" }, true);
+    plugin.setNetwork({ native_id: "wsd-ac-ztest", vnic: "" }, false);
     expect(runs.length).toBe(0);
   });
 
@@ -145,18 +145,18 @@ describe("zones plugin", () => {
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
-    plugin.setNetwork({ native_id: "wsd-ws-test", vnic: "wsdws0" }, false);
-    plugin.setNetwork({ native_id: "wsd-ws-test", vnic: "wsdws0" }, true);
-    expect(runs[0].argv).toEqual(["pfexec", "zlogin", "wsd-ws-test", "ifconfig", "wsdws0", "down"]);
-    expect(runs[1].argv).toEqual(["pfexec", "zlogin", "wsd-ws-test", "ifconfig", "wsdws0", "up"]);
+    plugin.setNetwork({ native_id: "wsd-ac-ztest", vnic: "wsdws0" }, false);
+    plugin.setNetwork({ native_id: "wsd-ac-ztest", vnic: "wsdws0" }, true);
+    expect(runs[0].argv).toEqual(["pfexec", "zlogin", "wsd-ac-ztest", "ifconfig", "wsdws0", "down"]);
+    expect(runs[1].argv).toEqual(["pfexec", "zlogin", "wsd-ac-ztest", "ifconfig", "wsdws0", "up"]);
   });
 
   it("provisions a shared-IP zone and writes the expected zonecfg", () => {
     const runs: RunCall[] = [];
     captureHost(runs);
-    const handle = plugin.provision({ workspace_id: "ws-test", work_dir: "/workspace/repo", workspace_base_path: "/srv/wsd", cache_mount_path: "/cache" });
+    const handle = plugin.provision({ workspace_id: "ws-test", instance_id: "ac-ztest", work_dir: "/workspace/repo", workspace_base_path: "/srv/wsd", cache_mount_path: "/cache" });
 
-    expect(handle.native_id).toBe("wsd-ws-test");
+    expect(handle.native_id).toBe("wsd-ac-ztest");
     expect(handle.os).toBe("illumos");
 
     const tee = runs.find((r) => r.argv[0] === "tee" && r.argv[1].startsWith("/tmp/wsd-zonecfg-"))!;
@@ -164,25 +164,25 @@ describe("zones plugin", () => {
     const cfg = tee.stdin ?? "";
     expect(cfg).toContain("create\n");
     expect(cfg).toContain("set brand=ipkg");
-    expect(cfg).toContain("set zonepath=/rpool1/zones/wsd-ws-test");
+    expect(cfg).toContain("set zonepath=/rpool1/zones/wsd-ac-ztest");
     expect(cfg).toContain("set ip-type=shared");
     expect(cfg).toContain("set physical=net0");
     expect(cfg).toContain("set address=192.168.1.50/24");
     expect(cfg).toContain("set defrouter=192.168.1.1");
     expect(cfg).toContain("set dir=/workspace/repo");
-    expect(cfg).toContain("set special=/srv/wsd/ws-test");
+    expect(cfg).toContain("set special=/srv/wsd/ac-ztest");
     expect(cfg).toContain("set dir=/cache");
     expect(cfg).toContain("commit");
 
     const joined = runs.map((r) => r.argv.join(" "));
-    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ws-test install") !== -1)).toBe(true);
-    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ws-test boot") !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ac-ztest install") !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ac-ztest boot") !== -1)).toBe(true);
   });
 
   it("clones a golden zone and strips its net/fs resources", () => {
     const runs: RunCall[] = [];
     captureHost(runs, { "zones-base-zone": "wsd-golden" });
-    plugin.provision({ workspace_id: "ws-test", work_dir: "/workspace/repo" });
+    plugin.provision({ workspace_id: "ws-test", instance_id: "ac-ztest", work_dir: "/workspace/repo" });
 
     const tee = runs.find((r) => r.argv[0] === "tee" && r.argv[1].startsWith("/tmp/wsd-zonecfg-"))!;
     const cfg = tee.stdin ?? "";
@@ -191,14 +191,14 @@ describe("zones plugin", () => {
     expect(cfg).toContain("remove fs");
 
     const joined = runs.map((r) => r.argv.join(" "));
-    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ws-test clone -X wsd-golden") !== -1)).toBe(true);
-    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ws-test unmount") !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ac-ztest clone -X wsd-golden") !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ac-ztest unmount") !== -1)).toBe(true);
   });
 
   it("configures exclusive-IP zones with a VNIC and no address", () => {
     const runs: RunCall[] = [];
     captureHost(runs, { "zones-network-mode": "exclusive", "zones-interface": "e1000g0" });
-    plugin.provision({ workspace_id: "ws-test", work_dir: "/workspace/repo" });
+    plugin.provision({ workspace_id: "ws-test", instance_id: "ac-ztest", work_dir: "/workspace/repo" });
 
     const tee = runs.find((r) => r.argv[0] === "tee" && r.argv[1].startsWith("/tmp/wsd-zonecfg-"))!;
     const cfg = tee.stdin ?? "";
@@ -212,17 +212,17 @@ describe("zones plugin", () => {
   it("destroys a zone: halt, uninstall, delete, and release the VNIC", () => {
     const runs: RunCall[] = [];
     captureHost(runs, { "zones-network-mode": "exclusive" });
-    plugin.destroyByID("wsd-ws-test");
+    plugin.destroyByID("wsd-ac-ztest");
     const joined = runs.map((r) => r.argv.join(" "));
-    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ws-test halt") !== -1)).toBe(true);
-    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ws-test uninstall -F") !== -1)).toBe(true);
-    expect(joined.some((c) => c.indexOf("pfexec zonecfg -z wsd-ws-test delete -F") !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ac-ztest halt") !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("pfexec zoneadm -z wsd-ac-ztest uninstall -F") !== -1)).toBe(true);
+    expect(joined.some((c) => c.indexOf("pfexec zonecfg -z wsd-ac-ztest delete -F") !== -1)).toBe(true);
     expect(joined.some((c) => c.indexOf("pfexec dladm delete-vnic") !== -1)).toBe(true);
   });
 
   it("rejects an invalid network mode", () => {
     installMockHost({ options: { ...defaultOptions, "zones-network-mode": "vnet" } });
-    expect(() => plugin.provision({ workspace_id: "ws-test", work_dir: "/w" })).toThrow(/network mode/);
+    expect(() => plugin.provision({ workspace_id: "ws-test", instance_id: "ac-ztest", work_dir: "/w" })).toThrow(/network mode/);
   });
 
   it("releases the pooled address when a zone is destroyed", () => {
@@ -237,9 +237,9 @@ describe("zones plugin", () => {
     const host = captureHost(runs, { "ip-base-network": "192.168.1.200/24", "ip-pool-size": 50 });
     (host as unknown as { ipam: unknown }).ipam = ipam;
 
-    plugin.destroyByID("wsd-ws-test");
+    plugin.destroyByID("wsd-ac-ztest");
 
-    expect(ipam.release).toHaveBeenCalledWith("ws-test");
+    expect(ipam.release).toHaveBeenCalledWith("ac-ztest");
   });
 
   it("re-reserves the pooled address when a zone is recovered", () => {
@@ -255,7 +255,7 @@ describe("zones plugin", () => {
       run: (argv: string[]) => {
         const eff = argv[0] === "pfexec" ? argv.slice(1) : argv;
         if (eff[0] === "zoneadm" && eff[1] === "list") {
-          return { stdout: "1:wsd-ws-test:running:/x:u:ipkg:shared\n", stderr: "", exit_code: 0 };
+          return { stdout: "1:wsd-ac-ztest:running:/x:u:ipkg:shared\n", stderr: "", exit_code: 0 };
         }
         if (eff[0] === "zonecfg" && eff.indexOf("info") !== -1) {
           return { stdout: "net:\n\tphysical: net0\n\taddress: 192.168.1.50\n", stderr: "", exit_code: 0 };
@@ -265,9 +265,9 @@ describe("zones plugin", () => {
     });
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
-    plugin.recover("wsd-ws-test", "/w");
+    plugin.recover("wsd-ac-ztest", "/w");
 
-    expect(ipam.reserve).toHaveBeenCalledWith("ws-test", "192.168.1.50");
+    expect(ipam.reserve).toHaveBeenCalledWith("ac-ztest", "192.168.1.50");
   });
 
   it("returns the pooled address when a zone provision fails", () => {
@@ -295,8 +295,8 @@ describe("zones plugin", () => {
     });
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
-    expect(() => plugin.provision({ workspace_id: "zfail", work_dir: "/workspace/repo" })).toThrow();
-    expect(ipam.release).toHaveBeenCalledWith("zfail");
+    expect(() => plugin.provision({ workspace_id: "zfail", instance_id: "ac-zfail", work_dir: "/workspace/repo" })).toThrow();
+    expect(ipam.release).toHaveBeenCalledWith("ac-zfail");
   });
 
   // The test above fails at `zoneadm boot`, which is inside the try. The two
@@ -323,10 +323,10 @@ describe("zones plugin", () => {
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
     expect(() =>
-      plugin.provision({ workspace_id: "ziface", work_dir: "/workspace/repo", interface: "net 0" }),
+      plugin.provision({ workspace_id: "ziface", instance_id: "ac-ziface", work_dir: "/workspace/repo", interface: "net 0" }),
     ).toThrow(/invalid zones network interface/);
-    expect(ipam.allocate).toHaveBeenCalledWith("ziface");
-    expect(ipam.release).toHaveBeenCalledWith("ziface");
+    expect(ipam.allocate).toHaveBeenCalledWith("ac-ziface");
+    expect(ipam.release).toHaveBeenCalledWith("ac-ziface");
   });
 
   it("returns the pooled address when the workspace host directory is rejected after allocation", () => {
@@ -349,10 +349,10 @@ describe("zones plugin", () => {
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
     expect(() =>
-      plugin.provision({ workspace_id: "zbase", work_dir: "/workspace/repo", workspace_base_path: "relative/path" }),
+      plugin.provision({ workspace_id: "zbase", instance_id: "ac-zbase", work_dir: "/workspace/repo", workspace_base_path: "relative/path" }),
     ).toThrow(/must be absolute for zones/);
-    expect(ipam.allocate).toHaveBeenCalledWith("zbase");
-    expect(ipam.release).toHaveBeenCalledWith("zbase");
+    expect(ipam.allocate).toHaveBeenCalledWith("ac-zbase");
+    expect(ipam.release).toHaveBeenCalledWith("ac-zbase");
   });
 
   it("does not release an address it never allocated", () => {
@@ -404,7 +404,7 @@ describe("zones plugin", () => {
     });
     (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
 
-    expect(() => plugin.provision({ workspace_id: "ws-full", work_dir: "/workspace/repo" })).toThrow(/exhausted/);
+    expect(() => plugin.provision({ workspace_id: "ws-full", instance_id: "ac-full", work_dir: "/workspace/repo" })).toThrow(/exhausted/);
     // Nothing was created, so nothing needs releasing, and no zonecfg ran.
     expect(ipam.release).not.toHaveBeenCalled();
     const joined = runs.map((r) => r.argv.join(" "));
@@ -435,7 +435,8 @@ describe("zones plugin", () => {
 
     for (let i = 0; i < poolSize + 1; i++) {
       const id = "ws-cycle" + i;
-      const zoneName = "wsd-" + id;
+      const instance = "ac-cycle" + i;
+      const zoneName = "wsd-" + instance;
       installMockHost({
         options: { ...defaultOptions, "zones-ip-address": "", "ip-base-network": "192.168.1.200/24", "ip-pool-size": poolSize },
         run: (argv: string[]) => {
@@ -447,10 +448,130 @@ describe("zones plugin", () => {
         },
       });
       (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
-      expect(() => plugin.provision({ workspace_id: id, work_dir: "/workspace/repo" })).not.toThrow();
+      expect(() => plugin.provision({ workspace_id: id, instance_id: instance, work_dir: "/workspace/repo" })).not.toThrow();
       plugin.destroyByID(zoneName);
     }
     expect(ipam.allocate).toHaveBeenCalledTimes(poolSize + 1);
     expect(ipam.release).toHaveBeenCalledTimes(poolSize + 1);
   });
+
+  // --- M4: the zonecfg script is parsed as root, so its staging area must not
+  // be writable by any other local account ---
+
+  it("stages the zonecfg script in a fresh 0700 directory, not a predictable /tmp path", () => {
+    // Every other workspace on this host is an unprivileged local account that
+    // can write to /tmp. A fixed name there let one pre-create the file, or win
+    // the race between the write and the escalated zonecfg, and have root parse
+    // attacker-chosen directives.
+    const runs: RunCall[] = [];
+    captureHost(runs);
+    plugin.provision({ workspace_id: "ws-test", instance_id: "ac-ztest", work_dir: "/workspace/repo" });
+
+    const mkdir = runs.find((r) => r.argv[0] === "mkdir" && r.argv[1] === "-m" && r.argv[2] === "700")!;
+    expect(mkdir).toBeTruthy();
+    const dir = mkdir.argv[3];
+    // 128 bits of randomness: unpredictable, so it cannot be pre-created.
+    expect(dir).toMatch(/^\/tmp\/wsd-zonecfg-[0-9a-f]{32}$/);
+
+    // The script lives inside that directory, and zonecfg is handed that path.
+    const tee = runs.find((r) => r.argv[0] === "tee")!;
+    expect(tee.argv[1]).toBe(dir + "/zonecfg");
+    const zonecfg = runs.find((r) => r.argv.indexOf("zonecfg") !== -1 && r.argv.indexOf("-f") !== -1)!;
+    expect(zonecfg.argv[zonecfg.argv.indexOf("-f") + 1]).toBe(dir + "/zonecfg");
+
+    // mkdir runs before the write, and the directory is cleaned up afterwards.
+    expect(runs.indexOf(mkdir)).toBeLessThan(runs.indexOf(tee));
+    expect(runs.some((r) => r.argv[0] === "rm" && r.argv.indexOf("-rf") !== -1 && r.argv.indexOf(dir) !== -1)).toBe(true);
+  });
+
+  it("refuses a staging directory it did not create", () => {
+    // mkdir (without -p) fails on an existing path, including a symlink, so
+    // losing a race refuses the operation instead of adopting the directory.
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        if (argv[0] === "mkdir" && argv[1] === "-m") {
+          return { stdout: "", stderr: "mkdir: /tmp/wsd-zonecfg-x: File exists", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+
+    expect(() =>
+      plugin.provision({ workspace_id: "ws-test", instance_id: "ac-ztest", work_dir: "/workspace/repo" }),
+    ).toThrow(/private zonecfg directory/);
+    // No zonecfg ran against a directory we do not own.
+    expect(runs.some((r) => r.argv.indexOf("zonecfg") !== -1 && r.argv.indexOf("-f") !== -1)).toBe(false);
+  });
+
+  // --- M11: zonecfg is line-oriented; a control character in a value would end
+  // the directive and let the rest be parsed as a new subcommand ---
+
+  it("rejects a control character in a zonecfg value instead of quoting it", () => {
+    captureHost(runs(), { "zones-ip-address": "", "ip-base-network": "192.168.1.200/24", "ip-pool-size": 4 });
+    expect(() =>
+      plugin.provision({
+        workspace_id: "ws-test",
+        instance_id: "ac-ztest",
+        work_dir: "/workspace/repo",
+        cache_mount_path: "/cache\nadd fs\nset special=/",
+      }),
+    ).toThrow(/control character/);
+  });
+
+  it("rejects a brand or base zone that is not a plain name", () => {
+    // These reach zonecfg as bare tokens (`set brand=`, `create -t`) that cannot
+    // be quoted, and a base zone is also a ZFS dataset path.
+    for (const bad of ["ipkg\nset brand=x", "ipkg;reboot", "../evil", "ip kg"]) {
+      installMockHost({ options: { ...defaultOptions, "zones-brand": bad } });
+      expect(() =>
+        plugin.provision({ workspace_id: "ws-test", instance_id: "ac-ztest", work_dir: "/w" }),
+      ).toThrow(/invalid zones brand/);
+    }
+    for (const bad of ["wsd-golden\nadd fs", "wsd/golden", ".."]) {
+      installMockHost({ options: { ...defaultOptions, "zones-base-zone": bad } });
+      expect(() =>
+        plugin.provision({ workspace_id: "ws-test", instance_id: "ac-ztest", work_dir: "/w" }),
+      ).toThrow(/invalid zones base zone/);
+    }
+  });
+
+  // --- M12: host-visible names come from instance_id, not the public
+  // workspace id ---
+
+  it("names the zone, dataset and host directory after instance_id", () => {
+    const runs: RunCall[] = [];
+    captureHost(runs);
+    const handle = plugin.provision({
+      workspace_id: "ws-test",
+      instance_id: "ac-ztest",
+      work_dir: "/workspace/repo",
+      workspace_base_path: "/srv/wsd",
+    });
+
+    expect(handle.native_id).toBe("wsd-ac-ztest");
+    expect(handle.native_id).not.toContain("ws-test");
+    const joined = runs.map((r) => r.argv.join(" "));
+    // Nothing host-visible embeds the workspace id.
+    expect(joined.some((c) => c.indexOf("ws-test") !== -1)).toBe(false);
+    expect(joined.some((c) => c.indexOf("/srv/wsd/ac-ztest") !== -1)).toBe(true);
+  });
+
+  it("refuses to provision without an instance_id", () => {
+    captureHost(runs());
+    expect(() => plugin.provision({ workspace_id: "ws-test", work_dir: "/w" })).toThrow(/instance_id/);
+    expect(() => plugin.provision({ workspace_id: "ws-test", instance_id: "", work_dir: "/w" })).toThrow(/instance_id/);
+  });
+
+  it("does not export destroyWorkspaceByID", () => {
+    const p = plugin as unknown as { destroyWorkspaceByID?: unknown };
+    expect(p.destroyWorkspaceByID).toBeUndefined();
+  });
 });
+
+// Local helper: a throwaway run recorder for tests that do not inspect argv.
+function runs(): RunCall[] {
+  return [];
+}
