@@ -32,6 +32,15 @@ func (p *provisionStub) Provision(_ context.Context, spec runtime.ProvisionSpec)
 	if p.delay > 0 {
 		time.Sleep(p.delay)
 	}
+	// Mimic every runtime plugin: when a base path is configured, one host
+	// directory per instance, named after the instance ID and mounted into the
+	// runtime as the workspace's repo.
+	if spec.WorkspaceBasePath != "" {
+		hostDir := filepath.Join(spec.WorkspaceBasePath, spec.InstanceID)
+		if err := os.MkdirAll(hostDir, 0o755); err != nil {
+			return nil, err
+		}
+	}
 	workDir := filepath.Join(p.root, "repo")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return nil, err

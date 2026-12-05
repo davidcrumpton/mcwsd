@@ -73,6 +73,14 @@ type RuntimeHandle struct {
 	// never interpreted by anything outside the owning Provisioner.
 	NativeID string
 
+	// WorkspaceHostDir is the host directory the provisioner created for this
+	// instance under ProvisionSpec.WorkspaceBasePath, mounted into the runtime
+	// as WorkDir. The backend fills it in after Provision returns — no
+	// provisioner sets it — because it is core that chose the base path and
+	// generated the instance ID, and core that has to remove the directory
+	// once the runtime is gone. Empty when no base path is configured.
+	WorkspaceHostDir string
+
 	// Transport is how callers execute commands and move files in/out of
 	// this runtime. Never nil on a successfully provisioned handle.
 	Transport ExecTransport

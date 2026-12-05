@@ -40,6 +40,15 @@ type Entry struct {
 	// WorkDir is the working directory inside the runtime where the workspace's
 	// repo lives. Stored so workspaces can be recovered after a daemon restart.
 	WorkDir string `json:"work_dir,omitempty"`
+	// WorkspaceHostDir is the per-instance directory the runtime plugin created
+	// on the host under --workspace-base-path and mounted into the workspace as
+	// WorkDir. It holds the tenant's working copy, so it must be removed when
+	// the workspace is destroyed. Core records it here because the destroy
+	// payloads are not the only path that needs it: a leftover from a previous
+	// daemon run has no in-memory handle left, and this entry is then the only
+	// thing that still knows the directory exists. Empty when no base path is
+	// configured (the plugin then keeps the workspace inside the runtime).
+	WorkspaceHostDir string `json:"workspace_host_dir,omitempty"`
 	// OS is the operating system of the provisioned runtime (e.g. "linux",
 	// "freebsd", "openbsd"). Stored so workspaces can be recovered after a daemon restart.
 	OS string `json:"os,omitempty"`

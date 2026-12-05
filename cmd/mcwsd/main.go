@@ -877,14 +877,24 @@ func runDaemon(
 
 func newCleanupCmd() *cobra.Command {
 	var (
-		stateFile    string
-		jobsFile     string
-		pluginFlag   string
-		doOrphans    bool
-		doPrune      bool
-		workspaceTTL time.Duration
-		jobRetention time.Duration
+		stateFile         string
+		jobsFile          string
+		pluginFlag        string
+		workspaceBasePath string
+		doOrphans         bool
+		doPrune           bool
+		workspaceTTL      time.Duration
+		jobRetention      time.Duration
 	)
+
+	// Same default as the daemon's --workspace-base-path, so a cleanup run
+	// sweeps the directories the daemon actually created without the operator
+	// having to repeat the flag.
+	homeDir, homeErr := currentUserHomeDir()
+	defaultWorkspaceBasePath := ""
+	if homeErr == nil {
+		defaultWorkspaceBasePath = filepath.Join(homeDir, "wsd-workspaces")
+	}
 
 	cmd := &cobra.Command{
 		Use:   "cleanup",
@@ -915,7 +925,7 @@ Both flags may be combined. Neither requires forge configuration.`,
 			if jobsFile, err = resolvePerRuntimePath(jobsFile, baseDir, pluginName(), ".jobs.json"); err != nil {
 				return err
 			}
-			return runCleanup(stateFile, jobsFile, workspaceTTL, jobRetention, doOrphans, doPrune)
+			return runCleanup(stateFile, jobsFile, workspaceBasePath, workspaceTTL, jobRetention, doOrphans, doPrune)
 		},
 	}
 
@@ -928,6 +938,8 @@ Both flags may be combined. Neither requires forge configuration.`,
 		"Remove finished job records older than this")
 	f.StringVar(&pluginFlag, "plugin", "",
 		"Path to a single .js runtime plugin used when the state file was written")
+	f.StringVar(&workspaceBasePath, "workspace-base-path", defaultWorkspaceBasePath,
+		"Base directory for workspace repos on the host; --orphans sweeps the per-workspace directories under it that no tracked workspace owns")
 	f.BoolVar(&doOrphans, "orphans", false,
 		"Force-remove workspaces left behind by a previous not-cleanly-shut-down daemon run")
 	f.BoolVar(&doPrune, "prune", false,
@@ -942,7 +954,7 @@ Both flags may be combined. Neither requires forge configuration.`,
 	return cmd
 }
 
-func runCleanup(stateFile, jobsFile string, workspaceTTL, jobRetention time.Duration, doOrphans, doPrune bool) error {
+func runCleanup(stateFile, jobsFile, workspaceBasePath string, workspaceTTL, jobRetention time.Duration, doOrphans, doPrune bool) error {
 	if !doOrphans && !doPrune {
 		return fmt.Errorf("specify at least one of --orphans or --prune")
 	}
@@ -971,13 +983,15 @@ func runCleanup(stateFile, jobsFile string, workspaceTTL, jobRetention time.Dura
 		return err
 	}
 
-	// Use empty gitCfg — cleanup never touches forge auth.
+	// Use empty gitCfg — cleanup never touches forge auth. The workspace base
+	// path is passed through so --orphans can also sweep per-workspace host
+	// directories that no tracked entry claims.
 	backend, err := appbackend.NewBackend(
 		provisioner,
 		gitpush.Config{},
 		sessionID,
 		stateFile,
-		"", // workspaceBasePath unused for cleanup
+		workspaceBasePath,
 		"", "",
 	)
 	if err != nil {

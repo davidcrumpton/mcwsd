@@ -484,17 +484,26 @@ func (b *Backend) Provision(ctx context.Context, req internal.ProvisionRequest) 
 // container behind. The destroy runs on a context detached from the caller's
 // (which is usually already cancelled). If the destroy fails, the state entry
 // is kept so the runtime stays discoverable as a leftover rather than leaking
-// untracked.
-func (b *Backend) rollbackProvision(ctx context.Context, handle *runtime.RuntimeHandle, wsID string) {
+// untracked, and the workspace's files are handed back to their original owner.
+//
+// The returned error is the destroy failure, if any; the caller decides whether
+// to report it alongside its own.
+func (b *Backend) rollbackProvision(ctx context.Context, handle *runtime.RuntimeHandle, wsID string) error {
 	destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
 	defer cancel()
+	// Re-own the working copy while the runtime is still alive so the host
+	// directory can be removed below.
+	previousOwner := b.adoptWorkspaceHostDir(destroyCtx, handle, handle.WorkspaceHostDir, wsID)
 	if err := b.provisioner.Destroy(destroyCtx, handle); err != nil {
 		logger.Warn("provision_rollback_destroy_failed", "workspace_id", wsID, "error", err)
-		return
+		b.restoreWorkspaceHostDirOwner(destroyCtx, handle, previousOwner, wsID)
+		return err
 	}
+	b.removeWorkspaceHostDir(handle.WorkspaceHostDir, wsID)
 	if err := b.stateStore.Remove(wsID); err != nil {
 		logger.Warn("state_store_remove_failed", "workspace_id", wsID, "error", err)
 	}
+	return nil
 }
 
 // validateProvision performs the cheap, request-time gates that must fail
@@ -662,6 +671,16 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 		return nil, err
 	}
 
+	// The host directory the plugin will create for this instance, if any. Core
+	// computes it here because core is what has to remove it after the runtime
+	// is gone (see hostdir.go); a bad base path disables the removal rather
+	// than failing the provision, since the workspace itself is still usable.
+	hostDir, err := workspaceHostDir(b.workspaceBasePath, instanceID)
+	if err != nil {
+		logger.Warn("workspace_host_dir_invalid", "workspace_id", wsID, "base_path", b.workspaceBasePath, "error", err)
+		hostDir = ""
+	}
+
 	repoPath := "/workspace/repo"
 	handle, err := b.provisioner.Provision(ctx, runtime.ProvisionSpec{
 		WorkspaceID:       wsID,
@@ -676,6 +695,7 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	if err != nil {
 		return nil, err
 	}
+	handle.WorkspaceHostDir = hostDir
 	emit("runtime_ready", "runtime %s ready", handle.OS)
 
 	// The base image only means something to container runtimes. A jail,
@@ -717,6 +737,9 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 		LastAccessedAt: time.Now(),
 		WorkDir:        handle.WorkDir,
 		OS:             string(handle.OS),
+		// Recorded so the host directory can still be found and removed for a
+		// leftover from a previous daemon run, whose handle is gone.
+		WorkspaceHostDir: handle.WorkspaceHostDir,
 	}); err != nil {
 		logger.Warn("state_store_add_failed", "workspace_id", wsID, "error", err)
 	}
@@ -726,17 +749,10 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	if err := handle.Transport.CopyDirIn(ctx, tmpDir, handle.WorkDir); err != nil {
 		// Rollback is cleanup: it must run even though the request ctx that
 		// caused this failure is often already cancelled. If the destroy
-		// fails, keep the state entry so the container stays discoverable as
+		// fails, the state entry is kept so the container stays discoverable as
 		// a leftover instead of leaking untracked.
-		destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
-		destroyErr := b.provisioner.Destroy(destroyCtx, handle)
-		cancel()
-		if destroyErr != nil {
-			logger.Warn("provision_rollback_destroy_failed", "workspace_id", wsID, "error", destroyErr)
+		if destroyErr := b.rollbackProvision(ctx, handle, wsID); destroyErr != nil {
 			return nil, fmt.Errorf("failed to copy repo: %w (rollback destroy also failed: %v)", err, destroyErr)
-		}
-		if rmErr := b.stateStore.Remove(wsID); rmErr != nil {
-			logger.Warn("state_store_remove_failed", "workspace_id", wsID, "error", rmErr)
 		}
 		return nil, fmt.Errorf("failed to copy repo: %w", err)
 	}
@@ -792,7 +808,9 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	// fully provisioned, and tear down the runtime so a timed-out provision
 	// does not leave a running container behind.
 	if err := ctx.Err(); err != nil {
-		b.rollbackProvision(ctx, handle, wsID)
+		// The rollback logs a destroy failure itself; the deadline is the error
+		// worth reporting to the caller.
+		_ = b.rollbackProvision(ctx, handle, wsID)
 		return nil, fmt.Errorf("provisioning did not complete: %w", err)
 	}
 

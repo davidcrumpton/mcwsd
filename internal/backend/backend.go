@@ -362,22 +362,39 @@ func (b *Backend) WithJobs(path string, limits jobs.Limits) (*Backend, error) {
 	return b, nil
 }
 
-// CleanupOrphanResources asks the provisioner to remove resources it created
-// that are no longer tracked in the state file (e.g. a VM disk whose start
-// crashed before a state entry was written). It is a no-op for provisioners
-// that do not implement runtime.OrphanCleaner. Call it after DestroyLeftover
-// has cleared the state entries of removed leftovers, so the keep-set contains
-// only genuinely live workspaces.
+// CleanupOrphanResources removes resources no live workspace owns: first what
+// the provisioner created and no longer tracks (e.g. a VM disk whose start
+// crashed before a state entry was written), then the per-workspace host
+// directories under --workspace-base-path that no tracked entry claims. Call it
+// after DestroyLeftover has cleared the state entries of removed leftovers, so
+// the keep-sets contain only genuinely live workspaces. The provisioner half is
+// a no-op for provisioners that do not implement runtime.OrphanCleaner; the
+// host-directory half runs for every provisioner, since core is what created
+// those directories.
 func (b *Backend) CleanupOrphanResources(ctx context.Context) (int, error) {
-	cleaner, ok := b.provisioner.(runtime.OrphanCleaner)
-	if !ok {
-		return 0, nil
+	removed := 0
+	var firstErr error
+
+	if cleaner, ok := b.provisioner.(runtime.OrphanCleaner); ok {
+		keep := make(map[string]bool)
+		for _, e := range b.stateStore.List() {
+			keep[e.ContainerID] = true
+		}
+		n, err := cleaner.CleanupOrphans(ctx, keep)
+		if err != nil {
+			firstErr = err
+		} else {
+			removed += n
+		}
 	}
-	keep := make(map[string]bool)
-	for _, e := range b.stateStore.List() {
-		keep[e.ContainerID] = true
+
+	n, err := b.cleanupOrphanHostDirs()
+	if err != nil && firstErr == nil {
+		firstErr = err
 	}
-	return cleaner.CleanupOrphans(ctx, keep)
+	removed += n
+
+	return removed, firstErr
 }
 
 // Leftovers returns state-file entries whose session_id doesn't match this
@@ -423,9 +440,30 @@ func (b *Backend) DestroyLeftover(ctx context.Context, workspaceID string) error
 		return fmt.Errorf("no tracked entry for workspace %s", workspaceID)
 	}
 
+	// The leftover's runtime is usually still running, so its host directory
+	// can still be re-owned before it is torn down. Not every provisioner can
+	// rebuild a handle from a native ID; when it cannot, the removal below is
+	// attempted anyway and reports what it could not remove.
+	var previousOwner string
+	var recovered *runtime.RuntimeHandle
+	if entry.WorkspaceHostDir != "" {
+		if recoverer, ok := b.provisioner.(runtime.WorkspaceRecoverer); ok {
+			if h, err := recoverer.RecoverHandle(ctx, entry.ContainerID, entry.WorkDir); err == nil {
+				recovered = h
+				previousOwner = b.adoptWorkspaceHostDir(ctx, h, entry.WorkspaceHostDir, workspaceID)
+			}
+		}
+	}
+
 	if err := b.provisioner.DestroyByID(ctx, entry.ContainerID); err != nil {
+		b.restoreWorkspaceHostDirOwner(ctx, recovered, previousOwner, workspaceID)
 		return fmt.Errorf("failed to remove leftover container %s: %w", entry.ContainerName, err)
 	}
+
+	// The runtime is confirmed gone: remove its working copy before dropping
+	// the entry, so a crash in between leaves the entry behind for a later
+	// sweep to finish.
+	b.removeWorkspaceHostDir(entry.WorkspaceHostDir, workspaceID)
 
 	// Any job record for this workspace can no longer be running; mark the
 	// non-terminal ones interrupted so they are not reported as live.
@@ -553,6 +591,9 @@ func (b *Backend) RecoverWorkspaces(ctx context.Context) {
 			logger.Info("workspace_recovery_skipped", "workspace_id", e.WorkspaceID, "container_id", e.ContainerID, "reason", err.Error())
 			continue
 		}
+		// The rebuilt handle never went through the provisioning pipeline, so
+		// carry the host directory over from the entry it was recovered from.
+		handle.WorkspaceHostDir = e.WorkspaceHostDir
 
 		// Create a minimal Workspace object from the state entry
 		ws := &internal.Workspace{
@@ -1054,7 +1095,15 @@ func (b *Backend) Destroy(ctx context.Context, ws *internal.Workspace) error {
 	// Remove container. Only clear the state-file entry once this
 	// actually succeeds — if it fails, the entry stays behind as a
 	// record of a container that still needs cleanup.
+	//
+	// Re-own the workspace's host directory first, while the runtime is still
+	// alive: everything written through the mount belongs to the runtime's
+	// user, and the unprivileged daemon cannot remove it. A destroy that fails
+	// hands the tree back untouched.
+	hostDir := b.hostDirFor(wsState.handle, ws.ID)
+	previousOwner := b.adoptWorkspaceHostDir(ctx, wsState.handle, hostDir, ws.ID)
 	if err := b.provisioner.Destroy(ctx, wsState.handle); err != nil {
+		b.restoreWorkspaceHostDirOwner(ctx, wsState.handle, previousOwner, ws.ID)
 		return fmt.Errorf("failed to remove container: %w", err)
 	}
 
@@ -1063,6 +1112,11 @@ func (b *Backend) Destroy(ctx context.Context, ws *internal.Workspace) error {
 	delete(b.workspaces, ws.ID)
 	b.mu.Unlock()
 	b.removeProcessesForWorkspace(ws.ID)
+
+	// The runtime is confirmed gone, so its host directory can go too. Do this
+	// before the state entry is dropped: a crash in between leaves the entry
+	// behind, and a later sweep can still find and finish the removal.
+	b.removeWorkspaceHostDir(hostDir, ws.ID)
 
 	if err := b.stateStore.Remove(ws.ID); err != nil {
 		logger.Warn("state_store_remove_failed", "workspace_id", ws.ID, "error", err)

@@ -299,6 +299,12 @@ These control basic daemon behavior and resource management.
 - Default: `$HOME/wsd-workspaces`
 - Base directory for workspace repositories on the host.
 
+Each workspace gets one directory under it, named after the runtime instance
+(not the workspace ID, so enumerating the host reveals no workspace IDs). The
+directory holds the tenant's working copy and is removed when the workspace is
+destroyed. `mcwsd cleanup --orphans` sweeps any per-instance directory under it
+that no tracked workspace owns, including ones left behind by an older daemon.
+
 ### `--bind-address`
 
 - Type: string
