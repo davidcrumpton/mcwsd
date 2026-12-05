@@ -63,8 +63,19 @@ function homeBase(): string {
 function loginClassOpt(): string {
   return str(host.options["account-login-class"]);
 }
+// groupNameRE matches a NetBSD group name. accountGroup() is operator-supplied
+// and reaches two places where its shape matters: a grep(1) pattern
+// ("^<group>:") and `useradd -G <group>`, where a leading "-" would be read as
+// an option. It is validated at the accessor so no use site can miss it,
+// exactly as loginClassOpt() is validated before its grep.
+const groupNameRE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
 function accountGroup(): string {
-  return str(host.options["account-group"]) || "wsd";
+  const value = str(host.options["account-group"]) || "wsd";
+  if (!groupNameRE.test(value)) {
+    throw new Error("invalid shared group name " + JSON.stringify(value) + " (--account-group)");
+  }
+  return value;
 }
 function accountShell(): string {
   return str(host.options["account-shell"]) || "/sbin/nologin";
@@ -73,19 +84,32 @@ function escalator(): string {
   return str(host.options["escalation-command"]);
 }
 
+// escalatorArgv splits --escalation-command into argv. "sudo -n" is a command
+// plus a flag, not a single binary whose name contains a space: prepending it
+// whole produced an argv[0] that cannot exist, and the failure surfaced as
+// "the escalator cannot reach root" rather than as the config mistake it is.
+// The value is operator-supplied, so splitting on whitespace is enough; there
+// is no quoting syntax to honour.
+function escalatorArgv(): string[] {
+  const esc = escalator();
+  if (esc === "") {
+    return [];
+  }
+  return esc.split(/\s+/).filter((part) => part !== "");
+}
+
 // escalate prepends the host escalator (sudo/doas) to a host argv. Account
 // lifecycle commands (useradd/groupadd/userdel/...) require root and the
 // daemon is non-root, so they always go through the escalator.
 function escalate(argv: string[]): string[] {
-  const esc = escalator();
-  return esc ? [esc].concat(argv) : argv;
+  return escalatorArgv().concat(argv);
 }
 
 // dropAs runs argv as the given user: "<escalator> -u <user> ...". Both sudo
 // and doas accept -u with the same shape.
 function dropAs(user: string, argv: string[]): string[] {
-  const esc = escalator();
-  return esc ? [esc, "-u", user].concat(argv) : argv;
+  const esc = escalatorArgv();
+  return esc.length === 0 ? argv : esc.concat(["-u", user], argv);
 }
 
 // --- validation ---
@@ -297,11 +321,11 @@ const netbsdAccountPlugin: RuntimePlugin = {
   ],
 
   init(): void {
-    const esc = escalator();
-    const argv = esc !== "" ? [esc, "userinfo", "root"] : ["userinfo", "root"];
+    const esc = escalatorArgv();
+    const argv = esc.concat(["userinfo", "root"]);
     const res = host.run(argv);
     if (res.exit_code !== 0) {
-      throw new Error("userinfo(8) is unavailable through " + (esc !== "" ? esc : "the host") + ": " + str(res.stderr).trim());
+      throw new Error("userinfo(8) is unavailable through " + (esc.length > 0 ? escalator() : "the host") + ": " + str(res.stderr).trim());
     }
   },
 
@@ -312,7 +336,7 @@ const netbsdAccountPlugin: RuntimePlugin = {
     }
     // /etc/master.passwd is root-only on NetBSD, so reading it proves the
     // escalator actually reaches root (userinfo alone would not).
-    const res = host.run([esc, "test", "-r", "/etc/master.passwd"]);
+    const res = host.run(escalatorArgv().concat(["test", "-r", "/etc/master.passwd"]));
     if (res.exit_code !== 0) {
       throw new Error("escalator " + esc + " cannot reach root (test -r /etc/master.passwd): " + str(res.stderr).trim());
     }

@@ -42,8 +42,25 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : v === undefined || v === null ? "" : String(v);
 }
 
+// num accepts a number or a numeric string, and falls back to `def` only when
+// the value is neither. Durations and sizes arrive as float64/int64 from the
+// option binder; reading only `typeof v === "number"` would make a string-typed
+// default collapse to the built-in default (a boot timeout of 0, for instance,
+// which would make readiness polling give up immediately).
 function num(v: unknown, def: number): number {
-  return typeof v === "number" ? v : def;
+  if (typeof v === "number") {
+    return isFinite(v) ? v : def;
+  }
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (s !== "") {
+      const n = Number(s);
+      if (isFinite(n)) {
+        return n;
+      }
+    }
+  }
+  return def;
 }
 
 // Logging helpers. host.log levels: 1 warn, 2 info, 3 error. These make the
@@ -96,8 +113,19 @@ function ostemplate(): string {
 function ostype(): string {
   return str(host.options["proxmox-ostype"]) || "debian";
 }
+// bridgeNameRE matches a Proxmox bridge or SDN VNet name. The bridge is
+// interpolated into the net0 property string ("name=eth0,bridge=<value>,..."),
+// which is a comma-separated list: a value containing ",ip=" or ",gw=" would
+// append network settings of its own and rewrite the container's addressing, so
+// the shape is enforced here rather than trusted from the option.
+const bridgeNameRE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
 function bridge(): string {
-  return str(host.options["proxmox-bridge"]) || "vmbr0";
+  const value = str(host.options["proxmox-bridge"]) || "vmbr0";
+  if (!bridgeNameRE.test(value)) {
+    throw new Error("invalid proxmox bridge name " + JSON.stringify(value) + " (--proxmox-bridge)");
+  }
+  return value;
 }
 function ipAddress(): string {
   return str(host.options["proxmox-ip-address"]);
@@ -290,6 +318,30 @@ function requireInstanceID(id: string): string {
   return value;
 }
 
+// validateVMID accepts only the numeric VMID Proxmox uses (100..999999999,
+// the range workspaceVMID() derives). A VMID reaches API paths and, via
+// cleanupOrphans, comes straight out of a response body, so its shape is
+// checked rather than assumed.
+const vmidRE = /^[1-9][0-9]{2,8}$/;
+
+function validateVMID(vmid: string): void {
+  if (!vmidRE.test(vmid)) {
+    throw new Error("invalid proxmox VMID " + JSON.stringify(vmid));
+  }
+}
+
+// validateUPID guards a task id taken from a response body before it becomes a
+// URL path segment. A UPID is "UPID:node:pid:pstart:starttime:type:id:user:",
+// so its colons are structural and cannot be percent-encoded without changing
+// the path Proxmox routes on; the shape is checked instead.
+const upidRE = /^UPID:[A-Za-z0-9_.@!:-]+$/;
+
+function validateUPID(upid: string): void {
+  if (!upidRE.test(upid)) {
+    throw new Error("invalid proxmox task id " + JSON.stringify(upid));
+  }
+}
+
 function validateHostname(name: string): void {
   if (str(name).trim() === "") {
     throw new Error("proxmox container name is required");
@@ -308,6 +360,9 @@ function validateConfig(): void {
   }
   if (nodeName() === "") {
     throw new Error("proxmox node name is required (-proxmox-node)");
+  }
+  if (!nodeNameRE.test(nodeName())) {
+    throw new Error("invalid proxmox node name " + JSON.stringify(nodeName()));
   }
   if (ostemplate() === "") {
     throw new Error("proxmox OS template is required (-proxmox-ostemplate)");
@@ -329,6 +384,10 @@ function validateConfig(): void {
   if (gateway() !== "" && !isIPv4(gateway())) {
     throw new Error("invalid proxmox gateway " + JSON.stringify(gateway()));
   }
+  // bridge() is what validates the name (it becomes part of net0's
+  // comma-separated property string), so calling it here makes a bad value fail
+  // at startup instead of at the first provision.
+  bridge();
   for (const server of dnsServers()) {
     if (!isIPv4(server)) {
       throw new Error("invalid proxmox DNS server IP " + JSON.stringify(server));
@@ -340,6 +399,30 @@ function validateConfig(): void {
 
 function apiBase(): string {
   return apiURL().replace(/\/+$/, "") + "/api2/json";
+}
+
+// nodeNameRE matches a Proxmox node name: it is an operator option that becomes
+// a URL path segment, so a "/", "?" or "#" in it would silently address a
+// different endpoint. The accessor is not the only defence — apiPath()
+// percent-encodes every segment — but a node name that needs encoding is a
+// configuration mistake worth reporting as one.
+const nodeNameRE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+// apiPath builds an API path from a node-relative tail, percent-encoding the
+// node name and any further dynamic segments the caller passes through seg().
+//
+// Path segments used to be concatenated raw, which is the same class of bug as
+// an unencoded query value: a "?" in a vmid taken from an API response, or a
+// "#" in an operator's node name, truncates the path or injects a query, so the
+// request addresses an endpoint nobody asked for. encodeURIComponent is the
+// right encoder for a path segment (it is not a substitute for
+// host.url.buildQuery, which stays the only encoder used for form values).
+function seg(v: string): string {
+  return encodeURIComponent(v);
+}
+
+function apiPath(tail: string): string {
+  return "/nodes/" + seg(nodeName()) + tail;
 }
 
 // authConfig and apiArgs are gone: they built a curl invocation whose
@@ -491,7 +574,7 @@ interface ContainerListing {
 // missing, and a body that is not a list is reported as unknown rather than as
 // an empty node.
 function listContainers(): ContainerListing {
-  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc", []);
+  const res = apiTry("GET", apiPath("/lxc"), []);
   if (!res.ok) {
     return { known: false, vmids: {}, reason: res.error };
   }
@@ -549,7 +632,7 @@ function assertContainerIdentity(vmid: string, expectedHostname: string): void {
   if (expectedHostname === "") {
     return;
   }
-  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  const res = apiTry("GET", apiPath("/lxc/" + seg(vmid) + "/config"), []);
   if (res.ok) {
     const actual = res.data && res.data.hostname ? str(res.data.hostname) : "";
     if (actual === "") {
@@ -637,7 +720,7 @@ function assertContainerAddress(vmid: string, ip: string): void {
   if (ip === "") {
     return;
   }
-  const cfg = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  const cfg = apiCallLenient("GET", apiPath("/lxc/" + seg(vmid) + "/config"), []);
   const declared = containerNet0IP(cfg);
   if (declared === "") {
     return;
@@ -664,7 +747,7 @@ function vmidFromHostname(hostname: string): string {
 // gives no status (absent container, or no answer). Callers that must tell the
 // two apart use apiTry directly.
 function containerStatus(vmid: string): string {
-  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
+  const res = apiTry("GET", apiPath("/lxc/" + seg(vmid) + "/status/current"), []);
   return res.ok && res.data && res.data.status ? str(res.data.status) : "";
 }
 
@@ -672,7 +755,8 @@ function containerStatus(vmid: string): string {
 // stuck or failed task surfaces the actual worker error instead of just
 // "running"/"failed".
 function taskLogTail(upid: string, lines: number): string {
-  const data: any = apiCallLenient("GET", "/nodes/" + nodeName() + "/tasks/" + upid + "/log", []);
+  validateUPID(upid);
+  const data: any = apiCallLenient("GET", apiPath("/tasks/" + upid + "/log"), []);
   if (!data || !Array.isArray(data) || data.length === 0) {
     return "";
   }
@@ -703,10 +787,11 @@ function waitingWarn(lastWarn: number, what: string): number {
 // exit status. A stuck task surfaces its Proxmox-side log tail so the cause
 // (template/storage/lock) is visible from the daemon.
 function waitForTask(upid: string): void {
+  validateUPID(upid);
   const deadline = Date.now() + bootTimeoutMs();
   let lastWarn = Date.now();
   for (;;) {
-    const data: any = apiCall("GET", "/nodes/" + nodeName() + "/tasks/" + upid + "/status", [], true);
+    const data: any = apiCall("GET", apiPath("/tasks/" + upid + "/status"), [], true);
     if (data && data.status === "stopped") {
       const exit = str(data.exitstatus);
       if (exit !== "" && exit !== "OK" && exit !== "WARNINGS") {
@@ -740,7 +825,7 @@ function waitForRunning(vmid: string): void {
   const deadline = Date.now() + bootTimeoutMs();
   let lastWarn = Date.now();
   for (;;) {
-    const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
+    const res = apiTry("GET", apiPath("/lxc/" + seg(vmid) + "/status/current"), []);
     if (res.ok) {
       const status = res.data && res.data.status ? str(res.data.status) : "";
       if (status === "running") {
@@ -792,7 +877,7 @@ function getContainerIP(vmid: string, fallback: string): string {
   const deadline = Date.now() + bootTimeoutMs();
   let lastWarn = Date.now();
   for (;;) {
-    const raw: any = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/interfaces", []);
+    const raw: any = apiCallLenient("GET", apiPath("/lxc/" + seg(vmid) + "/interfaces"), []);
     const ifaces: any[] = Array.isArray(raw) ? raw : [];
     const ip = firstIPv4(ifaces);
     if (ip !== "") {
@@ -1013,6 +1098,10 @@ function destroyVM(vmid: string, instanceID: string): void {
   if (vmid === "") {
     return;
   }
+  // cleanupOrphans takes the VMID straight out of an API response. apiPath()
+  // percent-encodes it, but a VMID is a number in Proxmox, so anything else is
+  // a malformed answer and not something to send a DELETE for.
+  validateVMID(vmid);
   // Never act on a VMID that no longer names this workspace's container.
   if (instanceID !== "") {
     assertContainerIdentity(vmid, hostnamePrefix + instanceID);
@@ -1020,7 +1109,7 @@ function destroyVM(vmid: string, instanceID: string): void {
   // Stop first: a running container cannot be removed. Wait for the stop task
   // so the delete below does not race an in-progress stop (which leaves the
   // container locked). A container that is already stopped yields no task.
-  const stop = apiCallLenient("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/stop", []);
+  const stop = apiCallLenient("POST", apiPath("/lxc/" + seg(vmid) + "/status/stop"), []);
   if (typeof stop === "string" && stop !== "") {
     try {
       waitForTask(stop);
@@ -1030,7 +1119,7 @@ function destroyVM(vmid: string, instanceID: string): void {
   }
   // Remove, purging volumes and force-destroying if still running. A 404 means
   // it was already gone, which is the idempotent case rather than a failure.
-  const del = apiTry("DELETE", "/nodes/" + nodeName() + "/lxc/" + vmid, [
+  const del = apiTry("DELETE", apiPath("/lxc/" + seg(vmid)), [
     ["force", "1"],
     ["purge", "1"],
     ["destroy-unreferenced-disks", "1"],
@@ -1226,7 +1315,7 @@ const proxmoxLXCPlugin: RuntimePlugin = {
       logWarn("proxmox: TLS certificate verification is DISABLED (-proxmox-insecure-tls); the API token is exposed to any host that can impersonate " + apiURL());
     }
     // A harmless privileged query verifies the API endpoint, node, and token.
-    apiCall("GET", "/nodes/" + nodeName() + "/status", []);
+    apiCall("GET", apiPath("/status"), []);
   },
 
   validate(): void {
@@ -1342,7 +1431,7 @@ const proxmoxLXCPlugin: RuntimePlugin = {
       }
 
       logInfo("proxmox: creating container " + vmid + " from " + ostemplate());
-      const upid = apiCall("POST", "/nodes/" + nodeName() + "/lxc", form);
+      const upid = apiCall("POST", apiPath("/lxc"), form);
       if (typeof upid !== "string" || upid === "") {
         throw new Error("proxmox create returned no task id");
       }
@@ -1352,7 +1441,7 @@ const proxmoxLXCPlugin: RuntimePlugin = {
       // (filesystem-only) create task, and a stuck start is reported on its own.
       waitForTask(upid);
       logInfo("proxmox: starting container " + vmid);
-      const startUpid = apiCall("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/start", []);
+      const startUpid = apiCall("POST", apiPath("/lxc/" + seg(vmid) + "/status/start"), []);
       if (typeof startUpid === "string" && startUpid !== "") {
         waitForTask(startUpid);
       }
@@ -1418,7 +1507,7 @@ const proxmoxLXCPlugin: RuntimePlugin = {
       throw new Error("container " + hostname + " not found");
     }
     if (status !== "running") {
-      apiCall("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/start", []);
+      apiCall("POST", apiPath("/lxc/" + seg(vmid) + "/status/start"), []);
       waitForRunning(vmid);
     }
     const ip = getContainerIP(vmid, "");
@@ -1435,7 +1524,7 @@ const proxmoxLXCPlugin: RuntimePlugin = {
     }
     // An unreadable container list is not an empty node: reporting 0 removed
     // after an auth failure would tell core there is nothing left to clean up.
-    const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc", []);
+    const res = apiTry("GET", apiPath("/lxc"), []);
     if (!res.ok) {
       throw new Error("cannot list containers to find orphans: " + res.error);
     }

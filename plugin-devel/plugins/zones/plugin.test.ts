@@ -47,6 +47,9 @@ const defaultOptions: Record<string, unknown> = {
 
 function captureHost(runs: RunCall[], overrides: Record<string, unknown> = {}) {
   return installMockHost({
+    // The declared binaries gate every host.run: an undeclared binary is a test
+    // failure, not a silent no-op.
+    binaries: plugin.binaries,
     options: { ...defaultOptions, ...overrides },
     run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
       runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
@@ -568,6 +571,89 @@ describe("zones plugin", () => {
   it("does not export destroyWorkspaceByID", () => {
     const p = plugin as unknown as { destroyWorkspaceByID?: unknown };
     expect(p.destroyWorkspaceByID).toBeUndefined();
+  });
+
+  // --- Low findings ---
+
+  // L2: cleanupOrphans shells out to ls(1). With "ls" undeclared the strict
+  // binaries gate refused it, host.run threw, and orphan discovery by zonepath
+  // was dead code that no test noticed.
+  it("finds orphan zones through the zonepath listing (L2)", () => {
+    const runs: RunCall[] = [];
+    captureHost(runs, { "zones-zonepath": "/rpool1/zones" });
+    const removed = plugin.cleanupOrphans([]);
+    const joined = runs.map((r) => r.argv.join(" "));
+    expect(joined.some((c) => c === "ls -1 /rpool1/zones")).toBe(true);
+    expect(joined.some((c) => c.indexOf("zoneadm -z wsd-ac-ztest uninstall -F") !== -1)).toBe(true);
+    expect(removed).toBeGreaterThanOrEqual(1);
+  });
+
+  it("skips a truncated zonepath listing instead of acting on it (L5)", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions, "zones-zonepath": "/rpool1/zones" },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "pfexec" ? argv.slice(1) : argv;
+        if (eff[0] === "ls" && eff[1] === "-1") {
+          return { stdout: "wsd-ac-half", stderr: "", exit_code: 0, truncated: true };
+        }
+        if (eff[0] === "zoneadm" && eff[1] === "list" && eff[2] === "-pc") {
+          return { stdout: "", stderr: "", exit_code: 0, truncated: true };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(plugin.cleanupOrphans([])).toBe(0);
+    const joined = runs.map((r) => r.argv.join(" "));
+    expect(joined.some((c) => c.indexOf("uninstall") !== -1)).toBe(false);
+  });
+
+  // L4: durations arrive as float64 seconds, but a string-typed default must
+  // still be read rather than silently replaced by the built-in fallback.
+  it("reads poll-interval delivered as a string (L4)", () => {
+    let zlogins = 0;
+    const host = installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions, "zones-poll-interval": "5", "zones-boot-timeout": "600" },
+      run: (argv: string[]) => {
+        const eff = argv[0] === "pfexec" ? argv.slice(1) : argv;
+        if (eff[0] === "zoneadm" && eff[1] === "list" && eff[2] === "-pc") {
+          return { stdout: "0:global:running:/::ipkg:shared\n1:wsd-ac-ztest:running:/x:u:ipkg:shared\n", stderr: "", exit_code: 0 };
+        }
+        if (eff[0] === "ipadm" && eff[1] === "show-addr") {
+          return { stdout: "192.168.1.10/24\n127.0.0.1/8\n", stderr: "", exit_code: 0 };
+        }
+        if (eff[0] === "zonecfg" && eff.indexOf("info") !== -1) {
+          return { stdout: "net:\n", stderr: "", exit_code: 0 };
+        }
+        if (eff[0] === "dladm" && eff[1] === "show-link") {
+          return { stdout: "net0\n", stderr: "", exit_code: 0 };
+        }
+        // The readiness probe fails once, so the loop polls and sleeps once.
+        if (eff[0] === "zlogin" && eff[2] === "true") {
+          zlogins++;
+          return { stdout: "", stderr: "", exit_code: zlogins === 1 ? 1 : 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.provision({ workspace_id: "ws-test", instance_id: "ac-ztest", work_dir: "/w" });
+    // 5000ms is the parsed "5"; the built-in fallback would have been 2000.
+    const sleeps = (host.sleep as unknown as { mock: { calls: number[][] } }).mock.calls.map((c) => c[0]);
+    expect(sleeps).toEqual([5000]);
+  });
+
+  // L6: "--zones-escalation 'pfexec -a'" is a command plus a flag.
+  it("splits a multi-word escalator into argv (L6)", () => {
+    captureHost(runs(), { "zones-escalation": "pfexec -a" });
+    const res = plugin.execArgs({ native_id: "wsd-ac-ztest" }, ["echo", "hi"], "", [], { stdin: false, root: false }) as {
+      argv: string[];
+    };
+    expect(res.argv[0]).toBe("pfexec");
+    expect(res.argv[1]).toBe("-a");
+    expect(res.argv[2]).toBe("zlogin");
   });
 });
 

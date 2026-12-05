@@ -5,6 +5,27 @@ function str(v) {
 function namespace() {
   return str(host.options["kubernetes-namespace"]) || "default";
 }
+function num(v, def) {
+  if (typeof v === "number") {
+    return isFinite(v) ? v : def;
+  }
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (s !== "") {
+      const n = Number(s);
+      if (isFinite(n)) {
+        return n;
+      }
+    }
+  }
+  return def;
+}
+function bootTimeoutMs() {
+  return num(host.options["kubernetes-boot-timeout"], 120) * 1e3;
+}
+function pollIntervalMs() {
+  return num(host.options["kubernetes-poll-interval"], 1) * 1e3;
+}
 function kubeconfig() {
   return str(host.options["kubernetes-kubeconfig"]);
 }
@@ -175,15 +196,21 @@ function buildNetworkPolicyManifest(name, pod, ns) {
   return JSON.stringify(manifest);
 }
 function waitForRunning(name) {
-  const maxAttempts = 120;
+  const interval = Math.max(1, pollIntervalMs());
+  const budget = bootTimeoutMs();
+  const maxAttempts = Math.max(1, Math.ceil(budget / interval));
+  const deadline = Date.now() + budget;
   for (let i = 0; i < maxAttempts; i++) {
     const res = host.run(kubectlArgs(["get", "pod", name, "-o", "jsonpath={.status.phase}"]));
     if (res.exit_code === 0 && str(res.stdout).trim() === "Running") {
       return;
     }
-    host.sleep(1e3);
+    if (Date.now() > deadline) {
+      break;
+    }
+    host.sleep(interval);
   }
-  throw new Error("timed out waiting for pod " + name + " to become Running");
+  throw new Error("timed out after " + Math.round(budget / 1e3) + "s waiting for pod " + name + " to become Running (see --kubernetes-boot-timeout)");
 }
 const kubernetesPlugin = {
   name: "kubernetes",
@@ -210,6 +237,18 @@ const kubernetesPlugin = {
       type: "bool",
       default: "false",
       usage: "Skip the startup check that the cluster's CNI enforces NetworkPolicy; set only if you have verified enforcement another way"
+    },
+    {
+      flag: "kubernetes-boot-timeout",
+      type: "duration",
+      default: "2m",
+      usage: "How long to wait for a freshly created pod to reach phase Running; raise it when a first image pull is slow"
+    },
+    {
+      flag: "kubernetes-poll-interval",
+      type: "duration",
+      default: "1s",
+      usage: "How often to poll a starting pod's phase"
     }
   ],
   init() {
@@ -233,6 +272,7 @@ const kubernetesPlugin = {
       throw new Error("image must be set in the provision spec or provisioner defaults");
     }
     const name = podName(requireInstanceID(str(spec.instance_id)));
+    validatePodName(name);
     const manifest = buildPodManifest(name, spec.image, spec.work_dir, namespace());
     const applied = host.run(kubectlArgs(["apply", "-f", "-"]), { stdin: manifest });
     if (applied.exit_code !== 0) {

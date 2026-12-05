@@ -27,6 +27,33 @@ function namespace(): string {
   return str(host.options["kubernetes-namespace"]) || "default";
 }
 
+// num accepts a number or a numeric string, and falls back to `def` only when
+// the value is neither. Durations arrive as float64 seconds from the option
+// binder; reading only `typeof v === "number"` would make a string-typed
+// default collapse to the built-in default.
+function num(v: unknown, def: number): number {
+  if (typeof v === "number") {
+    return isFinite(v) ? v : def;
+  }
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (s !== "") {
+      const n = Number(s);
+      if (isFinite(n)) {
+        return n;
+      }
+    }
+  }
+  return def;
+}
+
+function bootTimeoutMs(): number {
+  return num(host.options["kubernetes-boot-timeout"], 120) * 1000;
+}
+function pollIntervalMs(): number {
+  return num(host.options["kubernetes-poll-interval"], 1) * 1000;
+}
+
 function kubeconfig(): string {
   return str(host.options["kubernetes-kubeconfig"]);
 }
@@ -273,16 +300,28 @@ function buildNetworkPolicyManifest(name: string, pod: string, ns: string): stri
 // waitForRunning polls pod phase the same way the native provisioner did:
 // there is no blocking "create and wait" verb in kubectl itself. host.sleep
 // honors request cancellation, so a cancelled provision aborts the loop.
+//
+// The bound is an operator option, not a constant: a first pull of a large
+// image can take far longer than two minutes, and failing provisioning at a
+// hard-coded deadline leaves no way to accommodate a slow registry. The attempt
+// count is derived from the same two options so the loop is still bounded when
+// host.sleep returns immediately (as a test double's does).
 function waitForRunning(name: string): void {
-  const maxAttempts = 120; // 2 minutes at 1s
+  const interval = Math.max(1, pollIntervalMs());
+  const budget = bootTimeoutMs();
+  const maxAttempts = Math.max(1, Math.ceil(budget / interval));
+  const deadline = Date.now() + budget;
   for (let i = 0; i < maxAttempts; i++) {
     const res = host.run(kubectlArgs(["get", "pod", name, "-o", "jsonpath={.status.phase}"]));
     if (res.exit_code === 0 && str(res.stdout).trim() === "Running") {
       return;
     }
-    host.sleep(1000);
+    if (Date.now() > deadline) {
+      break;
+    }
+    host.sleep(interval);
   }
-  throw new Error("timed out waiting for pod " + name + " to become Running");
+  throw new Error("timed out after " + Math.round(budget / 1000) + "s waiting for pod " + name + " to become Running (see --kubernetes-boot-timeout)");
 }
 
 const kubernetesPlugin: RuntimePlugin = {
@@ -312,6 +351,18 @@ const kubernetesPlugin: RuntimePlugin = {
       default: "false",
       usage: "Skip the startup check that the cluster's CNI enforces NetworkPolicy; set only if you have verified enforcement another way",
     },
+    {
+      flag: "kubernetes-boot-timeout",
+      type: "duration",
+      default: "2m",
+      usage: "How long to wait for a freshly created pod to reach phase Running; raise it when a first image pull is slow",
+    },
+    {
+      flag: "kubernetes-poll-interval",
+      type: "duration",
+      default: "1s",
+      usage: "How often to poll a starting pod's phase",
+    },
   ],
 
   init(): void {
@@ -338,6 +389,10 @@ const kubernetesPlugin: RuntimePlugin = {
     }
 
     const name = podName(requireInstanceID(str(spec.instance_id)));
+    // The same guard every other lifecycle entry point uses. Provision used to
+    // skip it, so an unusable name surfaced as an opaque `kubectl apply` error
+    // (or, worse, was accepted into a manifest) instead of a clear rejection.
+    validatePodName(name);
     const manifest = buildPodManifest(name, spec.image, spec.work_dir, namespace());
 
     const applied = host.run(kubectlArgs(["apply", "-f", "-"]), { stdin: manifest });

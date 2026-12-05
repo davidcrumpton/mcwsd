@@ -41,6 +41,15 @@ function validateContainerRef(id) {
     throw new Error("invalid container id " + JSON.stringify(id));
   }
 }
+const safeNameRE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+function validateWorkspaceID(id) {
+  if (str(id).trim() === "") {
+    throw new Error("workspace id is required");
+  }
+  if (id.indexOf("..") !== -1 || id.indexOf("/") !== -1 || id.indexOf("\\") !== -1 || !safeNameRE.test(id)) {
+    throw new Error("invalid workspace id " + JSON.stringify(id));
+  }
+}
 const appleContainerPlugin = {
   name: "apple-container",
   description: "Apple OCI containers on macOS, driven through the container CLI",
@@ -65,6 +74,7 @@ const appleContainerPlugin = {
     }
   },
   provision(spec) {
+    validateWorkspaceID(str(spec.workspace_id));
     validateImage(spec.image);
     const instanceID = requireInstanceID(str(spec.instance_id));
     const name = containerName(instanceID);
@@ -99,6 +109,7 @@ const appleContainerPlugin = {
       throw new Error("failed to create container " + name + ": " + created.stderr);
     }
     const id = str(created.stdout).trim() || name;
+    validateContainerRef(id);
     host.onFail(["container", "delete", "--force", id]);
     const started = host.run(["container", "start", id]);
     if (started.exit_code !== 0) {

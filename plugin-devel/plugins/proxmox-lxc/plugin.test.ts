@@ -22,6 +22,7 @@ const plugin = pluginModule as unknown as {
   net_allow?: string[];
   options: { flag: string; type: string; default?: string }[];
   init: () => void;
+  validate: () => void;
   provision: (spec: Record<string, unknown>) => Record<string, unknown>;
   destroy: (h: { native_id: string }) => void;
   destroyByID: (id: string) => void;
@@ -853,5 +854,93 @@ describe("proxmox-lxc plugin", () => {
     expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" })).toThrow();
     expect(ipam.allocate).toHaveBeenCalledWith(instanceID);
     expect(ipam.release).toHaveBeenCalledWith(instanceID);
+  });
+
+  // --- Low findings ---
+
+  // L7: the bridge is interpolated into the net0 property string, which is a
+  // comma-separated list, so a value carrying ",ip=" appends settings of its own.
+  it("rejects a bridge name that could rewrite the net0 property string (L7)", () => {
+    // validateConfig() runs before any API call, so this needs no stub.
+    for (const bad of ["vmbr0,ip=10.0.0.9/24", "vmbr0,gw=10.0.0.1", "vm br0", "-vmbr0"]) {
+      setup({ overrides: { "proxmox-bridge": bad } });
+      expect(() => plugin.validate()).toThrow(/invalid proxmox bridge name/);
+    }
+  });
+
+  // L8: path segments are built through apiPath(), which percent-encodes the
+  // node name; a node name needing encoding is also rejected outright.
+  it("rejects a node name that is not a single path segment (L8)", () => {
+    for (const bad of ["pve1/../../access", "pve1?x=1", "pve 1"]) {
+      setup({ overrides: { "proxmox-node": bad } });
+      expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" })).toThrow(
+        /invalid proxmox node name/,
+      );
+    }
+  });
+
+  it("does not send a DELETE for a VMID that is not numeric (L8)", () => {
+    // The VMID comes straight out of the container list; anything but a number
+    // is a malformed answer, not an address to delete.
+    const calls: HTTPCall[] = [];
+    const state = '{"data":[{"vmid":"601?x=1","name":"wsd-orphan","status":"running","type":"lxc"}]}';
+    setup({
+      http: (o) => {
+        calls.push({ url: o.url, path: pathOf(o.url), method: (o.method ?? "GET").toUpperCase(), headers: o.headers ?? {}, body: "", insecure_tls: false });
+        if (pathOf(o.url) === "/api2/json/nodes/pve1/lxc" && (o.method ?? "GET").toUpperCase() === "GET") {
+          return { status: 200, headers: {}, body: state };
+        }
+        return apiResponse(o);
+      },
+    });
+    expect(plugin.cleanupOrphans([])).toBe(0);
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+  });
+
+  it("does not put an unvalidated task id into a path (L8)", () => {
+    // A UPID is "UPID:node:pid:..." — the colons are structural, so the value is
+    // validated rather than encoded. A malformed one must not be fetched.
+    const calls: HTTPCall[] = [];
+    setup({
+      http: (o) => {
+        calls.push({ url: o.url, path: pathOf(o.url), method: (o.method ?? "GET").toUpperCase(), headers: o.headers ?? {}, body: "", insecure_tls: false });
+        if (pathOf(o.url) === "/api2/json/nodes/pve1/lxc" && (o.method ?? "GET").toUpperCase() === "POST") {
+          return { status: 200, headers: {}, body: '{"data":"UPID:pve1:1:1:1:start:100:root@pam:/../../access"}' };
+        }
+        return apiResponse(o);
+      },
+    });
+    expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/w" })).toThrow(
+      /invalid proxmox task id/,
+    );
+    expect(calls.some((c) => c.path.indexOf("access") !== -1)).toBe(false);
+  });
+
+  // L4: durations arrive as float64 seconds, but a string-typed value must be
+  // read rather than replaced by the built-in fallback.
+  it("reads poll-interval delivered as a string (L4)", () => {
+    let taskPolls = 0;
+    setup({
+      overrides: { "proxmox-poll-interval": "7" },
+      http: (o) => {
+        if (pathOf(o.url).indexOf("/tasks/") !== -1 && pathOf(o.url).endsWith("/status")) {
+          taskPolls++;
+          // Running once, so the task wait polls, sleeps, then completes.
+          const body = taskPolls === 1 ? '{"data":{"status":"running"}}' : '{"data":{"status":"stopped","exitstatus":"OK"}}';
+          return { status: 200, headers: {}, body };
+        }
+        return apiResponse(o);
+      },
+    });
+    try {
+      plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" });
+    } catch {
+      // The rest of the provision is not what this test is about.
+    }
+    const sleeps = (
+      globalThis as unknown as { host: { sleep: { mock: { calls: number[][] } } } }
+    ).host.sleep.mock.calls.map((c) => c[0]);
+    // 7000ms is the parsed "7"; the built-in fallback would have been 2000.
+    expect(sleeps).toContain(7000);
   });
 });

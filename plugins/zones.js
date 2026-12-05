@@ -3,7 +3,19 @@ function str(v) {
   return typeof v === "string" ? v : v === void 0 || v === null ? "" : String(v);
 }
 function num(v, def) {
-  return typeof v === "number" ? v : def;
+  if (typeof v === "number") {
+    return isFinite(v) ? v : def;
+  }
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (s !== "") {
+      const n = Number(s);
+      if (isFinite(n)) {
+        return n;
+      }
+    }
+  }
+  return def;
 }
 const zonesPath = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin";
 const bootstrapScript = "pkg install git system/ca-certificates && git config --system --add safe.directory '*'";
@@ -55,9 +67,15 @@ function bootTimeoutMs() {
 function pollIntervalMs() {
   return num(host.options["zones-poll-interval"], 2) * 1e3;
 }
-function escalate(argv) {
+function escalatorArgv() {
   const esc = escalationCommand();
-  return esc ? [esc].concat(argv) : argv;
+  if (esc === "") {
+    return [];
+  }
+  return esc.split(/\s+/).filter((part) => part !== "");
+}
+function escalate(argv) {
+  return escalatorArgv().concat(argv);
 }
 function zonePathFor(zoneName) {
   return zonepath() + "/" + zoneName;
@@ -634,6 +652,7 @@ const zonesPlugin = {
     "rm",
     "test",
     "cat",
+    "ls",
     "pfexec",
     "sudo",
     "doas"
@@ -872,16 +891,25 @@ const zonesPlugin = {
     if (zonepath() !== "") {
       const ls = host.run(["ls", "-1", zonepath()]);
       if (ls.exit_code === 0) {
-        for (const raw of ls.stdout.split("\n")) {
-          const name = raw.trim();
-          if (name !== "" && name.indexOf(zoneNamePrefix) === 0 && isDir(zonepath() + "/" + name)) {
-            names[name] = true;
+        if (ls.truncated) {
+          host.log(1, "cleanupOrphans: " + zonepath() + " listing was truncated; not using it to find orphan zones");
+        } else {
+          for (const raw of ls.stdout.split("\n")) {
+            const name = raw.trim();
+            if (name !== "" && name.indexOf(zoneNamePrefix) === 0 && isDir(zonepath() + "/" + name)) {
+              names[name] = true;
+            }
           }
         }
+      } else {
+        host.log(1, "cleanupOrphans: cannot list " + zonepath() + ": " + str(ls.stderr).trim());
       }
     }
     const list = host.run(escalate(["zoneadm", "list", "-pc"]));
     if (list.exit_code === 0) {
+      if (list.truncated) {
+        host.log(1, "cleanupOrphans: 'zoneadm list -pc' output was truncated; some orphan zones may not be found");
+      }
       for (const line of list.stdout.split("\n")) {
         const fields = line.split(":");
         if (fields.length >= 2 && fields[1].indexOf(zoneNamePrefix) === 0) {

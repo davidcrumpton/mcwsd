@@ -12,8 +12,13 @@ function homeBase() {
 function loginClassOpt() {
   return str(host.options["account-login-class"]);
 }
+const groupNameRE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 function accountGroup() {
-  return str(host.options["account-group"]) || "wsd";
+  const value = str(host.options["account-group"]) || "wsd";
+  if (!groupNameRE.test(value)) {
+    throw new Error("invalid shared group name " + JSON.stringify(value) + " (--account-group)");
+  }
+  return value;
 }
 function accountShell() {
   return str(host.options["account-shell"]) || "/sbin/nologin";
@@ -21,13 +26,19 @@ function accountShell() {
 function escalator() {
   return str(host.options["escalation-command"]);
 }
-function escalate(argv) {
+function escalatorArgv() {
   const esc = escalator();
-  return esc ? [esc].concat(argv) : argv;
+  if (esc === "") {
+    return [];
+  }
+  return esc.split(/\s+/).filter((part) => part !== "");
+}
+function escalate(argv) {
+  return escalatorArgv().concat(argv);
 }
 function dropAs(user, argv) {
-  const esc = escalator();
-  return esc ? [esc, "-u", user].concat(argv) : argv;
+  const esc = escalatorArgv();
+  return esc.length === 0 ? argv : esc.concat(["-u", user], argv);
 }
 function validateWorkspaceID(id) {
   if (str(id).trim() === "") {
@@ -185,11 +196,11 @@ const netbsdAccountPlugin = {
     }
   ],
   init() {
-    const esc = escalator();
-    const argv = esc !== "" ? [esc, "userinfo", "root"] : ["userinfo", "root"];
+    const esc = escalatorArgv();
+    const argv = esc.concat(["userinfo", "root"]);
     const res = host.run(argv);
     if (res.exit_code !== 0) {
-      throw new Error("userinfo(8) is unavailable through " + (esc !== "" ? esc : "the host") + ": " + str(res.stderr).trim());
+      throw new Error("userinfo(8) is unavailable through " + (esc.length > 0 ? escalator() : "the host") + ": " + str(res.stderr).trim());
     }
   },
   validate() {
@@ -197,7 +208,7 @@ const netbsdAccountPlugin = {
     if (esc === "") {
       throw new Error("netbsd-account requires --escalation-command (sudo or doas); the daemon must run non-root");
     }
-    const res = host.run([esc, "test", "-r", "/etc/master.passwd"]);
+    const res = host.run(escalatorArgv().concat(["test", "-r", "/etc/master.passwd"]));
     if (res.exit_code !== 0) {
       throw new Error("escalator " + esc + " cannot reach root (test -r /etc/master.passwd): " + str(res.stderr).trim());
     }

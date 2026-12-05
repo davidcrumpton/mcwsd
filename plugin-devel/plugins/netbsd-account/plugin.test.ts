@@ -350,4 +350,40 @@ describe("netbsd-account plugin", () => {
     const p = pluginModule as unknown as { destroyWorkspaceByID?: unknown };
     expect(p.destroyWorkspaceByID).toBeUndefined();
   });
+
+  // --- Low findings ---
+
+  // L6: "--escalation-command 'sudo -n'" is a command plus a flag. Prepending
+  // it whole produced an argv[0] that cannot exist.
+  it("splits a multi-word escalator into argv (L6)", () => {
+    installMockHost({ options: { ...hostOptions, "escalation-command": "sudo -n" } });
+    const argv = plugin.execArgs({ username: account, home }, ["true"], "/workspace/repo", [], { stdin: false, root: false });
+    expect(argv.slice(0, 4)).toEqual(["sudo", "-n", "-u", account]);
+  });
+
+  it("probes the escalator as a split argv in init and validate (L6)", () => {
+    const runs: string[][] = [];
+    installMockHost({ options: { ...hostOptions, "escalation-command": "sudo -n" }, run: mockRun(runs) });
+    plugin.init();
+    plugin.validate();
+    expect(runs[0].slice(0, 3)).toEqual(["sudo", "-n", "userinfo"]);
+    expect(runs.some((r) => r.slice(0, 4).join(" ") === "sudo -n test -r")).toBe(true);
+  });
+
+  // L12: --account-group reaches a grep(1) pattern and `useradd -G`, so its
+  // shape is checked rather than trusted.
+  it("rejects an account-group that is not a group name (L12)", () => {
+    for (const bad of ["bad;group", "-o", "^root", "a b", ""]) {
+      installMockHost({ options: { ...hostOptions, "account-group": bad }, run: mockRun([]) });
+      if (bad === "") {
+        // Empty falls back to the documented default, which is valid.
+        expect(() => plugin.validate()).not.toThrow();
+        continue;
+      }
+      expect(() => plugin.validate()).toThrow(/invalid shared group name/);
+      expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: account, work_dir: "/workspace/repo" })).toThrow(
+        /invalid shared group name/,
+      );
+    }
+  });
 });

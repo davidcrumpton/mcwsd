@@ -149,8 +149,9 @@ after the slash, so they exclude children without matching the directory's
 own trailing-slash entry. Do not use `--exclude './tmp'` or
 `--exclude './tmp/*'`: the latter can also match `./tmp/` and omit the
 directory itself. `/tmp` should be mode `1777` (world-writable with the sticky bit).
-mcwsd also ensures `/tmp` exists before mounting the host's `/tmp` there,
-but the archive should still contain a complete root filesystem.
+mcwsd also ensures `/tmp` exists (and is `1777`) in each jail root, so the
+archive should still contain a complete root filesystem, but a missing `/tmp`
+is not fatal.
 `--one-file-system` is an additional guard against descending into mounted
 filesystems, not a substitute for stopping the jail and checking mounts.
 If your source intentionally uses separate filesystems for installed packages
@@ -637,12 +638,26 @@ inherits its minimal `PATH`, and tools installed by `pkg` into `/usr/local/bin`
 The generated jail config mounts:
 
 - `devfs` at the jail's `/dev` (`mount.devfs`).
-- The host's `/tmp` at the jail's `/tmp` (`nullfs`). This is **required**:
-  `wsd` transfers the repo by writing a tar into the host's `/tmp`, which the
-  jail then reads.
 - The per-workspace host checkout (`<workspace-base-path>/<workspace-id>`)
   at the jail's `/workspace/repo`.
 - An optional dependency cache at the jail's `/cache`, when a cache is in use.
+
+The jail's `/tmp` is its **own** directory inside the jail root, created and
+chmod `1777` by mcwsd. Earlier releases nullfs-mounted the host's `/tmp` there,
+which let every workspace read and write every other tenant's — and the
+daemon's — temporary files; the repo and file transfers are streamed over
+`jexec(8)`'s stdin, so nothing needs the host's `/tmp` to be visible inside the
+jail. Jails created by an earlier release still have that mount: mcwsd unmounts
+`<jail-root>/tmp` before removing a jail root, so the host's `/tmp` is never
+deleted with it.
+
+### Raw sockets
+
+`allow.raw_sockets` is granted to VNET jails, whose network stack is their own.
+A shared-IP jail shares the host's stack and addresses, so a raw socket there
+can spoof neighbours and poison ARP beyond the workspace's own traffic; it is
+off by default. If workspaces need `ping(8)` or `traceroute(8)` in shared mode,
+set `--freebsd-shared-raw-sockets`.
 
 ---
 
@@ -670,6 +685,7 @@ go build -o /usr/local/bin/mcwsd cmd/mcwsd/main.go
 | `--ip-pool-size` | Number of IPs to allocate from `--ip-base-network` | `0` |
 | `--freebsd-dns-servers` | Comma-separated DNS server IPs; required for static VNET | *(empty)* |
 | `--escalation-command` | Host escalator for jail(8)/jexec(8)/tar (`mdo`, `sudo`, `doas`, or empty) | `mdo` |
+| `--freebsd-shared-raw-sockets` | Also grant `allow.raw_sockets` to shared-IP jails (VNET jails always get it); needed for `ping`/`traceroute` in shared mode | `false` |
 | `--workspace-base-path` | Host dir for per-workspace checkouts | `~/wsd-workspaces` |
 | `--cache-dir` | Dependency cache directory | `~/wsd/cache` |
 | `--state-file` | Workspace tracking file | `~/wsd/<plugin>.state.json` |
@@ -801,8 +817,10 @@ mcwsd daemon --plugin plugins/freebsd-jail.js ... 2>&1 | grep -v '\[DEBUG\]'
 ### Stale jail root: "does not look like a FreeBSD jail root"
 
 A failed `jail -c` can leave `devfs`/`nullfs` mounts behind; `rm -rf` cannot
-remove a mount point, so the directory survives. The current build unmounts
-and rebuilds automatically, but to clean up manually:
+remove a mount point, so the directory survives. mcwsd unmounts and rebuilds a
+jail root it created (it carries a `.wsd-jail-root` marker); a non-empty
+directory **without** that marker is refused rather than deleted, because it is
+not a jail root. To clean up manually:
 
 ```sh
 mount | grep /usr/local/jails/containers/<jail-name>

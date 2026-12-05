@@ -57,9 +57,34 @@ function vmDiskDir(vmName) {
 function diskPath(vmName) {
   return vmDiskDir(vmName) + "/" + diskFileName;
 }
-function escalate(argv) {
+function nearestExistingAncestor(p) {
+  if (p.indexOf("/") !== 0) {
+    return "";
+  }
+  let dir = p;
+  for (; ; ) {
+    const slash = dir.lastIndexOf("/");
+    if (slash < 0) {
+      return "";
+    }
+    dir = slash === 0 ? "/" : dir.slice(0, slash);
+    if (host.run(["test", "-d", dir]).exit_code === 0) {
+      return dir;
+    }
+    if (dir === "/") {
+      return "";
+    }
+  }
+}
+function escalatorArgv() {
   const esc = hostEscalation();
-  return esc ? [esc].concat(argv) : argv;
+  if (esc === "") {
+    return [];
+  }
+  return esc.split(/\s+/).filter((part) => part !== "");
+}
+function escalate(argv) {
+  return escalatorArgv().concat(argv);
 }
 function validateWorkspaceID(id) {
   if (str(id).trim() === "") {
@@ -126,6 +151,9 @@ function vmctlStatusReachable(res) {
   return /\bID\b/.test(header) && /\bPID\b/.test(header) && /\bSTATE\b/.test(header) && /\bNAME\b/.test(header);
 }
 function vmctlStatusOk(res) {
+  if (res.truncated === true) {
+    return false;
+  }
   return res.exit_code === 0 || vmctlStatusReachable(res);
 }
 function isBenignVMError(stderr) {
@@ -387,11 +415,14 @@ const openbsdVMDPlugin = {
     }
   ],
   init() {
-    if (hostEscalation() !== "") {
-      const res = host.run(escalate(["vmctl", "log", "brief"]));
-      if (res.exit_code !== 0) {
-        throw new Error("privilege escalator " + hostEscalation() + " is unavailable: " + res.stderr);
-      }
+    if (hostEscalation() === "") {
+      return;
+    }
+    const res = host.run(escalate(["vmctl", "log", "brief"]));
+    if (res.exit_code !== 0) {
+      throw new Error(
+        "'" + hostEscalation() + " vmctl log brief' failed: " + str(res.stderr).trim() + " (either " + hostEscalation() + " is not permitted to run vmctl as root, or vmd(8) is not running; compare `doas vmctl status` as the daemon user)"
+      );
     }
   },
   validate() {
@@ -410,11 +441,18 @@ const openbsdVMDPlugin = {
       throw new Error("openbsd VM master image " + master + " is empty");
     }
     const root = vmRoot();
-    if (host.run(["mkdir", "-p", root]).exit_code !== 0) {
-      throw new Error("openbsd VM root " + root + " is not creatable");
-    }
-    if (host.run(["test", "-w", root]).exit_code !== 0) {
-      throw new Error("openbsd VM root " + root + " is not writable");
+    if (host.run(["test", "-d", root]).exit_code === 0) {
+      if (host.run(["test", "-w", root]).exit_code !== 0) {
+        throw new Error("openbsd VM root " + root + " is not writable");
+      }
+    } else {
+      const parent = nearestExistingAncestor(root);
+      if (parent === "") {
+        throw new Error("openbsd VM root " + root + " does not exist and has no existing ancestor to create it in");
+      }
+      if (host.run(["test", "-w", parent]).exit_code !== 0) {
+        throw new Error("openbsd VM root " + root + " does not exist and " + parent + " is not writable, so it cannot be created");
+      }
     }
     const status = host.run(escalate(["vmctl", "status"]));
     if (!vmctlStatusOk(status)) {

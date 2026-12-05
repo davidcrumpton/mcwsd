@@ -29,12 +29,42 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : v === undefined || v === null ? "" : String(v);
 }
 
+// num accepts a number or a numeric string, and falls back to `def` only when
+// the value is neither. The option binder delivers int64/float64, so a string
+// never appears today; reading only `typeof v === "number"` would turn a
+// string-typed default into the built-in default instead, which is a silent
+// behaviour change in a security-relevant option (see boolVal).
 function num(v: unknown, def: number): number {
-  return typeof v === "number" ? v : def;
+  if (typeof v === "number") {
+    return isFinite(v) ? v : def;
+  }
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (s !== "") {
+      const n = Number(s);
+      if (isFinite(n)) {
+        return n;
+      }
+    }
+  }
+  return def;
 }
 
+// boolVal reads a boolean option. Accepting the string spellings matters
+// because this gates verifySignature(): a default delivered as the string
+// "true" must not read as false and skip template signature verification.
 function boolVal(v: unknown): boolean {
-  return v === true;
+  if (v === true) {
+    return true;
+  }
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    return s === "true" || s === "1" || s === "yes" || s === "on";
+  }
+  if (typeof v === "number") {
+    return v !== 0;
+  }
+  return false;
 }
 
 // --- constants (mirroring the native provisioner) ---
@@ -51,6 +81,11 @@ const jailPath = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
 // HTTPS, pkg bootstrap installs the real pkg(8), and pkg install -y installs
 // git plus the CA bundle. The git safe.directory entry lets git (running as
 // root inside the jail) touch the nullfs-mounted, non-root-owned repo.
+//
+// sh/certctl/env/pkg/git below run *inside* the jail, so none of them belongs in
+// `binaries`: that list gates argv[0] of a host command, and the host command
+// here is jexec (or the escalator). bootstrapCmd returns the in-jail argv, which
+// core hands to execArgs, which is what turns it into a host argv.
 const bootstrapScript = "certctl rehash && env ASSUME_ALWAYS_YES=yes pkg bootstrap -y && pkg install -y git ca_root_nss && git config --system --add safe.directory '*'";
 
 const safeNameRE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -111,6 +146,13 @@ function templateHeaderEnv(): string {
 function verifySignature(): boolean {
   return boolVal(host.options["verify-signature"]);
 }
+// sharedRawSockets reports whether shared-IP jails also get allow.raw_sockets.
+// VNET jails always do (their stack is their own, and dhclient(8)/ifconfig(8)
+// inside the jail need it); in shared mode a raw socket reaches the host's L2
+// segment and IP stack, so it is opt-in.
+function sharedRawSockets(): boolean {
+  return boolVal(host.options["freebsd-shared-raw-sockets"]);
+}
 function templatePublicKey(): string {
   return str(host.options["template-public-key"]);
 }
@@ -126,13 +168,26 @@ function jailStopTimeoutMs(): number {
   return num(host.options["jail-stop-timeout"], 30) * 1000;
 }
 
+// escalatorArgv splits --escalation-command into argv. "doas -n" is a command
+// plus a flag, not a single binary whose name contains a space: prepending it
+// whole produced an argv[0] that cannot exist, and the failure surfaced as
+// "the privilege escalator is unavailable" rather than as the config mistake it
+// is. The value is operator-supplied, so splitting on whitespace is enough;
+// there is no quoting syntax to honour.
+function escalatorArgv(): string[] {
+  const esc = escalator();
+  if (esc === "") {
+    return [];
+  }
+  return esc.split(/\s+/).filter((part) => part !== "");
+}
+
 // escalate prepends the host escalator (mdo/sudo/doas) to a host argv. jail(8)
 // lifecycle, archive extraction, and in-jail-root privileged file operations
 // need root; the disk removal is escalated for the same reason the native
 // provisioner escalated removeJailRoot (extracted contents are root-owned).
 function escalate(argv: string[]): string[] {
-  const esc = escalator();
-  return esc ? [esc].concat(argv) : argv;
+  return escalatorArgv().concat(argv);
 }
 
 // --- path helpers ---
@@ -536,6 +591,27 @@ function removeJailRoot(jailRoot: string): void {
   }
 }
 
+// jailRootMarker is written into every jail root this plugin builds. It is what
+// separates "our own half-extracted root, safe to wipe and rebuild" from "an
+// unrelated directory that happens to sit at the jail's path", which must never
+// be deleted. The marker is a plain file at the root of the jail's own
+// filesystem; nothing inside the jail reads it.
+const jailRootMarker = ".wsd-jail-root";
+
+function jailRootIsOurs(jailRoot: string): boolean {
+  return host.run(["test", "-e", jailRoot + "/" + jailRootMarker]).exit_code === 0;
+}
+
+function markJailRoot(jailRoot: string): void {
+  // Escalated: the root's contents are written by the escalated tar, so on a
+  // host where the daemon runs non-root the directory itself may not be
+  // writable by the daemon user.
+  const res = host.run(escalate(["tee", jailRoot + "/" + jailRootMarker]), { stdin: "wsd jail root\n" });
+  if (res.exit_code !== 0) {
+    throw new Error("failed to mark jail root " + jailRoot + ": " + str(res.stderr).trim());
+  }
+}
+
 // ensureSafeJailRoot throws when the jail root is non-empty but does not look
 // like a FreeBSD root (no bin/sh), so a base archive is never unpacked over an
 // unrelated directory.
@@ -635,12 +711,28 @@ function populateJailRoot(jailRoot: string, baseArchive: string): void {
     ensureSafeJailRoot(jailRoot);
   } catch (e) {
     // A previous failed start can leave a non-empty directory that no longer
-    // looks like a FreeBSD root. Wipe and rebuild from the base archive.
+    // looks like a FreeBSD root. Rebuild over it only when the marker proves
+    // this plugin created it: an unmarked directory is somebody else's data,
+    // and wiping it would be an unrecorded, unrecoverable deletion.
+    if (!jailRootIsOurs(jailRoot)) {
+      throw new Error(
+        "refusing to provision into " +
+          jailRoot +
+          ": it is non-empty and was not created by this plugin (no " +
+          jailRootMarker +
+          " marker), so it is not a jail root and will not be removed",
+      );
+    }
+    // Recorded before the removal so a later failure in this provision replays
+    // it: without the entry the wipe would be the one destructive step with no
+    // undo record.
+    host.onFail(escalate(["rm", "-rf", jailRoot]));
     removeJailRoot(jailRoot);
     if (host.run(["mkdir", "-p", jailRoot]).exit_code !== 0) {
       throw new Error("failed to recreate jail root " + jailRoot);
     }
   }
+  markJailRoot(jailRoot);
 
   const extract = host.run(escalate(["tar", "-xpf", baseArchive, "-C", jailRoot]));
   if (extract.exit_code !== 0) {
@@ -738,7 +830,13 @@ function buildJailConfig(
     lines.push("  ip4 = inherit;");
   }
   lines.push("  mount.devfs;");
-  lines.push('  mount += "/tmp ' + jailRoot + '/tmp nullfs rw 0 0";');
+  // No /tmp nullfs mount. The host's /tmp used to be mounted read-write into
+  // every jail, which handed each workspace every other tenant's and the
+  // daemon's temporary files; the jail now uses its own /tmp inside its root
+  // (created and chmod 1777 by ensureJailMountPoints). unmountJailRoot still
+  // unmounts <root>/tmp, because jails created by an earlier release do have
+  // the host's /tmp mounted there and rm -rf'ing the root without unmounting it
+  // would delete the host's /tmp contents.
   if (cacheMountPath !== "") {
     lines.push('  mount += "' + cacheMountPath + ' ' + jailRoot + '/cache nullfs rw 0 0";');
   }
@@ -751,7 +849,16 @@ function buildJailConfig(
     lines.push('  exec.start = "/bin/sh /etc/rc";');
   }
   lines.push('  exec.stop = "/bin/sh /etc/rc.shutdown";');
-  lines.push("  allow.raw_sockets = 1;");
+  // Raw sockets are granted by default only to VNET jails, whose network stack
+  // is their own. A shared-IP jail sits on the host's stack with the host's
+  // addresses, so a raw socket there can spoof neighbours and poison ARP for
+  // hosts that never talked to a workspace at all — an escalation past the
+  // isolation this runtime advertises. --freebsd-shared-raw-sockets restores
+  // the old behaviour for operators who need ping(8)/traceroute(8) inside
+  // shared-IP jails.
+  if (mode === "vnet" || sharedRawSockets()) {
+    lines.push("  allow.raw_sockets = 1;");
+  }
   lines.push("  allow.sysvipc;");
   lines.push("}");
   return lines.join("\n");
@@ -897,6 +1004,7 @@ const freebsdJailPlugin: RuntimePlugin = {
     { flag: "base-template-header-env", type: "string", default: "", usage: "Environment variable containing the complete template authentication header value" },
     { flag: "verify-signature", type: "bool", default: "false", usage: "Require a valid detached OpenPGP signature at <archive>.sig before using a jail template" },
     { flag: "template-public-key", type: "string", default: "", usage: "Local trusted OpenPGP public-key file for verify-signature (armored or binary)" },
+    { flag: "freebsd-shared-raw-sockets", type: "bool", default: "false", usage: "Also grant allow.raw_sockets to shared-IP jails (VNET jails always get it). Needed for ping(8)/traceroute(8) in shared mode, but lets a workspace spoof packets on the host's L2 segment" },
   ],
 
   init(): void {
@@ -1047,6 +1155,14 @@ const freebsdJailPlugin: RuntimePlugin = {
     if (res.exit_code !== 0) {
       throw new Error("jail " + nativeID + " not found");
     }
+    // host.run truncates stdout at 8 MiB. A truncated jail.conf would still
+    // parse, but a missing ip4.addr line would silently skip ipam.reserve and
+    // let the next provision hand this jail's address to another workspace.
+    // A jail.conf is a few hundred bytes, so truncation means something is
+    // wrong and recovery must not proceed on a partial read.
+    if (res.truncated) {
+      throw new Error("refusing to recover jail " + nativeID + ": its config at " + jailConfigPath(nativeID) + " was truncated by host.run, so its address cannot be read");
+    }
     const config = res.stdout;
     if (hasIPPool()) {
       const ip = extractJailIPv4(config);
@@ -1065,6 +1181,13 @@ const freebsdJailPlugin: RuntimePlugin = {
     let removed = 0;
     const ls = host.run(["ls", "-1", baseJailPath + "/" + containersDirName]);
     if (ls.exit_code !== 0) {
+      return 0;
+    }
+    // A truncated listing ends mid-name, and the tail entry would then be a
+    // directory that does not exist. Refuse to guess: report nothing removed
+    // rather than act on a partial view of the containers directory.
+    if (ls.truncated) {
+      host.log(1, "cleanupOrphans: " + baseJailPath + "/" + containersDirName + " listing was truncated; skipping orphan cleanup");
       return 0;
     }
     for (const raw of str(ls.stdout).split("\n")) {

@@ -302,4 +302,68 @@ describe("kubernetes plugin", () => {
     captureHost([]);
     expect(() => plugin.provision({ workspace_id: "ws-123", image: "alpine", work_dir: "/w" })).toThrow(/instance_id/);
   });
+
+  // --- Low findings ---
+
+  // L3: provision now runs the same pod-name guard as destroy/destroyByID/
+  // recover. requireInstanceID already restricts the shape, so the invariant to
+  // hold is that the name provision builds is one every other entry point
+  // accepts: an unusable name must be a clear rejection, never a kubectl error.
+  it("builds a pod name that the destroy guard accepts (L3)", () => {
+    const runs: RunCall[] = [];
+    captureHost(runs);
+    const handle = plugin.provision({ workspace_id: "ws-123", instance_id: instanceID, image: "alpine", work_dir: "/w" });
+    const name = String(handle.native_id);
+    expect(name).toMatch(/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/);
+    expect(name.length).toBeLessThanOrEqual(253);
+    // The same name passes the destroy path without throwing.
+    expect(() => plugin.destroyByID(name)).not.toThrow();
+  });
+
+  it("rejects a pod name that is not a DNS-1123 name (L3)", () => {
+    captureHost([]);
+    // A leading "-" is parsed by kubectl as a flag, so it must never reach argv.
+    expect(() => plugin.destroyByID("-all")).toThrow(/invalid pod name/);
+    expect(() => plugin.provision({ workspace_id: "ws-123", instance_id: "-bad", image: "alpine", work_dir: "/w" })).toThrow(
+      /invalid instance id/,
+    );
+  });
+
+  // L10: the Running wait was a fixed 120 x 1s with no way to accommodate a
+  // slow first image pull.
+  it("honours --kubernetes-boot-timeout (L10)", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { "kubernetes-namespace": "default", "kubernetes-kubeconfig": "", "kubernetes-boot-timeout": 3, "kubernetes-poll-interval": 1 },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        if (argv.includes("jsonpath={.status.phase}")) {
+          return { stdout: "Pending\n", stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.provision({ workspace_id: "ws-123", instance_id: instanceID, image: "alpine", work_dir: "/w" })).toThrow(
+      /timed out after 3s/,
+    );
+    const gets = runs.filter((r) => r.argv.includes("jsonpath={.status.phase}"));
+    expect(gets.length).toBe(3);
+  });
+
+  it("reads a string-typed boot timeout (L10/L4)", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { "kubernetes-namespace": "default", "kubernetes-kubeconfig": "", "kubernetes-boot-timeout": "4", "kubernetes-poll-interval": "2" },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.provision({ workspace_id: "ws-123", instance_id: instanceID, image: "alpine", work_dir: "/w" })).toThrow(
+      /timed out after 4s/,
+    );
+    const gets = runs.filter((r) => r.argv.includes("jsonpath={.status.phase}"));
+    // 4s budget at a 2s poll is two attempts, not the 120-attempt default.
+    expect(gets.length).toBe(2);
+  });
 });

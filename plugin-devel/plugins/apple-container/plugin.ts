@@ -86,6 +86,22 @@ function validateContainerRef(id: string): void {
   }
 }
 
+// validateWorkspaceID guards the workspace id. Nothing in this plugin derives a
+// host-visible name from it (those come from instance_id), so this is defence
+// in depth: the contract requires a plugin to validate every id it is handed,
+// and a future change that puts the id back into a name or a path would
+// otherwise inherit no check at all.
+const safeNameRE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function validateWorkspaceID(id: string): void {
+  if (str(id).trim() === "") {
+    throw new Error("workspace id is required");
+  }
+  if (id.indexOf("..") !== -1 || id.indexOf("/") !== -1 || id.indexOf("\\") !== -1 || !safeNameRE.test(id)) {
+    throw new Error("invalid workspace id " + JSON.stringify(id));
+  }
+}
+
 const appleContainerPlugin: RuntimePlugin = {
   name: "apple-container",
   description: "Apple OCI containers on macOS, driven through the container CLI",
@@ -113,6 +129,7 @@ const appleContainerPlugin: RuntimePlugin = {
   },
 
   provision(spec: ProvisionSpec): Handle {
+    validateWorkspaceID(str(spec.workspace_id));
     validateImage(spec.image);
     const instanceID = requireInstanceID(str(spec.instance_id));
     const name = containerName(instanceID);
@@ -149,7 +166,13 @@ const appleContainerPlugin: RuntimePlugin = {
     if (created.exit_code !== 0) {
       throw new Error("failed to create container " + name + ": " + created.stderr);
     }
+    // `container create` prints the new container's id, which becomes both the
+    // handle's native_id and the target of the failure-path delete. It goes
+    // through the same ref check as every other id, and so does the name
+    // fallback used when the CLI prints nothing: an unvalidated value here ends
+    // up as an argument to `container delete --force`.
     const id = str(created.stdout).trim() || name;
+    validateContainerRef(id);
     host.onFail(["container", "delete", "--force", id]);
 
     const started = host.run(["container", "start", id]);

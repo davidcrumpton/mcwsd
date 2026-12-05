@@ -35,6 +35,15 @@ function requireInstanceID(id) {
   }
   return value;
 }
+const safeNameRE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+function validateWorkspaceID(id) {
+  if (str(id).trim() === "") {
+    throw new Error("workspace id is required");
+  }
+  if (id.indexOf("..") !== -1 || id.indexOf("/") !== -1 || id.indexOf("\\") !== -1 || !safeNameRE.test(id)) {
+    throw new Error("invalid workspace id " + JSON.stringify(id));
+  }
+}
 const podmanPlugin = {
   name: "podman",
   description: "Podman rootless OCI runtime, driven through the podman CLI",
@@ -50,6 +59,7 @@ const podmanPlugin = {
     }
   },
   provision(spec) {
+    validateWorkspaceID(str(spec.workspace_id));
     validateImage(spec.image);
     const instanceID = requireInstanceID(str(spec.instance_id));
     const name = "wsd-" + instanceID;

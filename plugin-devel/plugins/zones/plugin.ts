@@ -26,8 +26,25 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : v === undefined || v === null ? "" : String(v);
 }
 
+// num accepts a number or a numeric string, and falls back to `def` only when
+// the value is neither. Durations arrive as float64 seconds from the option
+// binder; reading only `typeof v === "number"` would make a string-typed
+// default silently collapse to the built-in default (a boot timeout of 0, for
+// instance, which would make readiness polling give up immediately).
 function num(v: unknown, def: number): number {
-  return typeof v === "number" ? v : def;
+  if (typeof v === "number") {
+    return isFinite(v) ? v : def;
+  }
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (s !== "") {
+      const n = Number(s);
+      if (isFinite(n)) {
+        return n;
+      }
+    }
+  }
+  return def;
 }
 
 // --- constants (mirroring the native provisioner/transport) ---
@@ -96,10 +113,23 @@ function pollIntervalMs(): number {
   return num(host.options["zones-poll-interval"], 2) * 1000;
 }
 
+// escalatorArgv splits --zones-escalation into argv. "pfexec -a" is a command
+// plus a flag, not a single binary whose name contains a space: prepending it
+// whole produced an argv[0] that cannot exist, and the failure surfaced as
+// "the privilege escalator is unavailable" rather than as the config mistake it
+// is. The value is operator-supplied, so splitting on whitespace is enough;
+// there is no quoting syntax to honour.
+function escalatorArgv(): string[] {
+  const esc = escalationCommand();
+  if (esc === "") {
+    return [];
+  }
+  return esc.split(/\s+/).filter((part) => part !== "");
+}
+
 // escalate prepends the host escalator (pfexec/sudo/doas) to a host argv.
 function escalate(argv: string[]): string[] {
-  const esc = escalationCommand();
-  return esc ? [esc].concat(argv) : argv;
+  return escalatorArgv().concat(argv);
 }
 
 function zonePathFor(zoneName: string): string {
@@ -814,7 +844,7 @@ const zonesPlugin: RuntimePlugin = {
   isolation: "zone",
   binaries: [
     "zoneadm", "zonecfg", "zlogin", "zfs", "dladm", "ipadm", "chroot", "umount",
-    "mkdir", "tee", "rm", "test", "cat", "pfexec", "sudo", "doas",
+    "mkdir", "tee", "rm", "test", "cat", "ls", "pfexec", "sudo", "doas",
   ],
   options: [
     { flag: "zones-zonepath", type: "string", default: "", usage: "Parent ZFS dataset for workspace zone roots, e.g. /rpool1/zones" },
@@ -1088,16 +1118,32 @@ const zonesPlugin: RuntimePlugin = {
     if (zonepath() !== "") {
       const ls = host.run(["ls", "-1", zonepath()]);
       if (ls.exit_code === 0) {
-        for (const raw of ls.stdout.split("\n")) {
-          const name = raw.trim();
-          if (name !== "" && name.indexOf(zoneNamePrefix) === 0 && isDir(zonepath() + "/" + name)) {
-            names[name] = true;
+        // "ls" has to be in `binaries` or host.run refuses it and this whole
+        // discovery path is silently dead code. A truncated listing would end
+        // mid-name, so it is skipped rather than parsed.
+        if (ls.truncated) {
+          host.log(1, "cleanupOrphans: " + zonepath() + " listing was truncated; not using it to find orphan zones");
+        } else {
+          for (const raw of ls.stdout.split("\n")) {
+            const name = raw.trim();
+            if (name !== "" && name.indexOf(zoneNamePrefix) === 0 && isDir(zonepath() + "/" + name)) {
+              names[name] = true;
+            }
           }
         }
+      } else {
+        host.log(1, "cleanupOrphans: cannot list " + zonepath() + ": " + str(ls.stderr).trim());
       }
     }
     const list = host.run(escalate(["zoneadm", "list", "-pc"]));
     if (list.exit_code === 0) {
+      // A truncated "zoneadm list -pc" ends mid-row, and a partial row is not a
+      // zone name; the rows it did deliver are still complete, but a name that
+      // is missing entirely would be an orphan this pass never destroys. Say so
+      // rather than report a complete cleanup.
+      if (list.truncated) {
+        host.log(1, "cleanupOrphans: 'zoneadm list -pc' output was truncated; some orphan zones may not be found");
+      }
       for (const line of list.stdout.split("\n")) {
         const fields = line.split(":");
         if (fields.length >= 2 && fields[1].indexOf(zoneNamePrefix) === 0) {

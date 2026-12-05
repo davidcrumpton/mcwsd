@@ -78,7 +78,10 @@ function jlsGone(argv: string[]): { stdout: string; stderr: string; exit_code: n
 
 /** installJailHost installs the mock host with the jls(8) model layered on. */
 function installJailHost(options: MockHostOptions): Host {
-  const h = installMockHost(options);
+  // Enforce the plugin's declared `binaries` list on every call, so a lifecycle
+  // step that runs a binary the manifest does not declare fails here instead of
+  // in production (that is how the undeclared `ls` in zones stayed invisible).
+  const h = installMockHost({ binaries: plugin.binaries, ...options });
   const inner = h.run;
   h.run = (argv, opts) => {
     const gone = jlsGone(argv);
@@ -344,7 +347,7 @@ describe("freebsd-jail plugin", () => {
     expect(() => plugin.provision({ workspace_id: "pooled", instance_id: "ac-pooled", work_dir: "/workspace/repo" })).not.toThrow();
 
     // The pool hands out "addr/prefix"; shared mode must emit it verbatim.
-    const tee = runs.find((r) => r.argv[0] === "tee");
+    const tee = runs.find((r) => r.argv[0] === "tee" && r.argv[1].endsWith(".conf"));
     expect(tee?.stdin).toContain('ip4.addr += "192.168.1.200/24";');
     expect(ipam.release).not.toHaveBeenCalled();
   });
@@ -526,5 +529,179 @@ describe("freebsd-jail plugin", () => {
   it("does not export destroyWorkspaceByID", () => {
     const p = plugin as unknown as { destroyWorkspaceByID?: unknown };
     expect(p.destroyWorkspaceByID).toBeUndefined();
+  });
+
+  // --- Low findings ---
+
+  // L1: bootstrapCmd's argv is the *in-jail* command. Core hands it to
+  // execArgs, so the host argv[0] is jexec (or the escalator) and both are
+  // declared. Asserting that under the strict gate is what makes the manifest
+  // claim true rather than assumed.
+  it("runs the bootstrap argv through the declared binaries (L1)", () => {
+    installJailHost({ options: { ...defaultOptions }, binaries: plugin.binaries });
+    const cmd = plugin.bootstrapCmd()!;
+    expect(cmd[0]).toBe("sh");
+    const argv = plugin.execArgs({ native_id: jailName }, cmd, "/workspace/repo", [], { stdin: false, root: true });
+    expect(argv[0]).toBe("mdo");
+    expect(argv.slice(0, 2)).toEqual(["mdo", "jexec"]);
+    expect(plugin.binaries).toContain(argv[0]);
+  });
+
+  // L4: num()/boolVal() must read the string spellings. A bool delivered as
+  // "true" used to read as false, which silently skipped template signature
+  // verification; a string "50" pool size used to disable the pool entirely.
+  it("reads verify-signature delivered as the string \"true\" (L4)", () => {
+    installJailHost({ options: { ...defaultOptions, "verify-signature": "true" } });
+    expect(() => plugin.init()).toThrow(/verify-signature requires template-public-key/);
+  });
+
+  it("reads ip-pool-size delivered as a string (L4)", () => {
+    const ipam = { allocate: vi.fn(() => "192.168.1.201/24"), release: vi.fn(), reserve: vi.fn(), gateway: vi.fn(() => "192.168.1.1"), network: vi.fn(() => "192.168.1.0/24") };
+    const runs: RunCall[] = [];
+    installJailHost({
+      options: { ...defaultOptions, "freebsd-ip4-address": "", "ip-base-network": "192.168.1.200/24", "ip-pool-size": "50" },
+      run: (argv: string[], opts?: { stdin?: string; input?: string }) => {
+        runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" });
+    expect(ipam.allocate).toHaveBeenCalled();
+  });
+
+  // L5: a truncated read must not be parsed. A partial jail.conf would drop the
+  // ip4.addr line and skip ipam.reserve.
+  it("refuses to recover from a truncated jail.conf (L5)", () => {
+    installJailHost({
+      options: { ...defaultOptions, "ip-base-network": "192.168.1.200/24", "ip-pool-size": 50 },
+      run: (argv: string[]) => {
+        if (argv[0] === "cat") {
+          return { stdout: 'ip4.addr += "192.168.1.7/24"', stderr: "", exit_code: 0, truncated: true };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.recover(jailName, "/workspace/repo")).toThrow(/truncated/);
+  });
+
+  it("does not act on a truncated containers listing in cleanupOrphans (L5)", () => {
+    const runs: RunCall[] = [];
+    const h = installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        if (argv[0] === "ls" && argv[1] === "-1") {
+          return { stdout: "wsd-ac-orphan\nwsd-ac-orph", stderr: "", exit_code: 0, truncated: true };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(plugin.cleanupOrphans([])).toBe(0);
+    expect(runs.some((r) => r.argv.join(" ").indexOf("wsd-ac-orphan") !== -1)).toBe(false);
+    expect(h.log).toHaveBeenCalled();
+  });
+
+  it("discovers and destroys orphan jails by jail root (L2/L5 shape)", () => {
+    const runs: RunCall[] = [];
+    installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "mdo" ? argv.slice(1) : argv;
+        if (eff[0] === "ls" && eff[1] === "-1") {
+          return { stdout: "wsd-ac-orphan\n", stderr: "", exit_code: 0 };
+        }
+        if (eff[0] === "jls" && eff[1] === "-j") {
+          return { stdout: "", stderr: "jls: unknown jail", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(plugin.cleanupOrphans([])).toBe(1);
+    expect(runs.some((r) => r.argv.join(" ").indexOf("rm -rf") !== -1)).toBe(true);
+  });
+
+  // L6: "--escalation-command 'doas -n'" is a command plus a flag.
+  it("splits a multi-word escalator into argv (L6)", () => {
+    installJailHost({ options: { ...defaultOptions, "escalation-command": "doas -n" } });
+    const argv = plugin.execArgs({ native_id: jailName }, ["echo", "hi"], "", [], { stdin: false, root: false });
+    expect(argv.slice(0, 3)).toEqual(["doas", "-n", "jexec"]);
+  });
+
+  // L13: the host's /tmp must not be mounted into the jail, and raw sockets
+  // must not be granted to a shared-IP jail by default.
+  it("does not share the host's /tmp with the jail (L13)", () => {
+    const runs: RunCall[] = [];
+    captureHost(runs);
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" });
+    const config = runs.find((r) => r.argv[0] === "tee" && r.argv[1].endsWith(".conf"))!.stdin ?? "";
+    expect(config).not.toContain("/tmp " + jailRoot + "/tmp");
+    expect(config).not.toContain("allow.raw_sockets");
+  });
+
+  it("grants raw sockets to VNET jails and to shared jails only on request (L13)", () => {
+    const vnetRuns: RunCall[] = [];
+    captureHost(vnetRuns, {
+      "freebsd-network-mode": "vnet",
+      "freebsd-ip4-address": "192.168.122.100/24",
+      "freebsd-vnet-gateway": "192.168.122.1",
+      "freebsd-dns-servers": "192.168.122.1",
+    });
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" });
+    const vnet = vnetRuns.find((r) => r.argv[0] === "tee" && r.argv[1].endsWith(".conf"))!.stdin ?? "";
+    expect(vnet).toContain("allow.raw_sockets = 1;");
+
+    const sharedRuns: RunCall[] = [];
+    captureHost(sharedRuns, { "freebsd-shared-raw-sockets": true });
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" });
+    const shared = sharedRuns.find((r) => r.argv[0] === "tee" && r.argv[1].endsWith(".conf"))!.stdin ?? "";
+    expect(shared).toContain("allow.raw_sockets = 1;");
+  });
+
+  // L15: an unmarked non-empty directory is somebody else's data.
+  it("refuses to wipe a non-empty jail root it did not create (L15)", () => {
+    const runs: RunCall[] = [];
+    installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "mdo" ? argv.slice(1) : argv;
+        if (eff[0] === "ls" && eff[1] === "-A") {
+          return { stdout: "important-data\n", stderr: "", exit_code: 0 };
+        }
+        if (eff[0] === "test" && eff[1] === "-e") {
+          // neither bin/sh nor the marker exists
+          return { stdout: "", stderr: "", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" })).toThrow(/was not created by this plugin/);
+    expect(runs.some((r) => r.argv.join(" ").indexOf("rm -rf") !== -1)).toBe(false);
+  });
+
+  it("rebuilds a marked jail root and records the removal (L15)", () => {
+    const runs: RunCall[] = [];
+    const h = installJailHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "mdo" ? argv.slice(1) : argv;
+        if (eff[0] === "ls" && eff[1] === "-A") {
+          return { stdout: ".wsd-jail-root\npartial\n", stderr: "", exit_code: 0 };
+        }
+        if (eff[0] === "test" && eff[1] === "-e") {
+          const exists = eff[2] === jailRoot + "/.wsd-jail-root";
+          return { stdout: "", stderr: "", exit_code: exists ? 0 : 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.provision({ workspace_id: workspaceID, instance_id: instanceID, work_dir: "/workspace/repo" });
+    expect(runs.some((r) => r.argv.join(" ").indexOf("rm -rf " + jailRoot) !== -1)).toBe(true);
+    // The wipe is registered with host.onFail, so a later failure replays it.
+    const undo = (h.onFail as unknown as { mock: { calls: string[][][] } }).mock.calls.map((c) => c[0].join(" "));
+    expect(undo.some((c) => c.indexOf("rm -rf " + jailRoot) !== -1)).toBe(true);
   });
 });

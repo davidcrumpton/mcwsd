@@ -418,6 +418,9 @@ workspace-id → host resource a pure function. Fix: derive host-visible names f
 
 # Low
 
+> **Update:** all fifteen are addressed — see "Remediation — Low findings" at the
+> end of this document. Line numbers below refer to the pre-fix sources.
+
 1. **`freebsd-jail:747-751` vs `:982`** — `bootstrapCmd` returns
    `["sh", "-c", bootstrapScript]` but `"sh"` is not in `binaries`. Any core path
    that runs that argv through `host.run` is refused. (`bootstrapScript` also
@@ -783,3 +786,158 @@ no state entry — the same pattern `netbsd-account` already used.
 `npx tsc --noEmit` is clean; `npx vitest run` is 216 tests passing (was 169);
 `node scripts/build.js --check` reports every deployed artifact up to date;
 `go build ./...` and `go test ./...` pass.
+
+---
+
+# Remediation — Low findings
+
+All fifteen Low findings are addressed. Two turned out not to be bugs as
+described (L1, L11) and are closed with an invariant test rather than a code
+change; the rest are code changes, each with a regression test that fails
+against the previous code. The deployed artifacts in `plugins/*.js` were
+regenerated.
+
+## L1 — `freebsd-jail`: the bootstrap argv never reaches `host.run`
+
+Not a defect. `bootstrapCmd` returns the **in-jail** argv; core hands it to
+`execArgs`, so the host `argv[0]` is `jexec` (or the escalator), both declared.
+The gate at `internal/script/transport.go:135` therefore never sees `sh`. The
+`sh`/`env`/`pkg`/`git`/`certctl` names run inside the jail, where the list does
+not apply — now stated in the source. A test runs `bootstrapCmd()` through
+`execArgs` with the strict `binaries` gate and asserts the resulting `argv[0]`
+is declared, so the manifest claim is checked rather than assumed.
+
+## L2 — `zones`: `ls` is declared, so orphan discovery works
+
+`cleanupOrphans` calls `host.run(["ls", "-1", zonepath()])` and `"ls"` was not in
+`binaries`, so the call threw and the zonepath half of orphan discovery was dead
+code. `"ls"` is now declared, a failed listing is logged instead of silently
+ignored, and a test drives `cleanupOrphans` through the strict gate.
+
+## L3 — `kubernetes`: `provision` runs the pod-name guard
+
+`provision` now calls `validatePodName` like `destroy`, `destroyByID` and
+`recover`. `requireInstanceID` already restricts the shape, so the guard is
+unreachable today; the test asserts the invariant instead — the name `provision`
+builds is one the destroy path accepts.
+
+## L4 — `num()`/`boolVal()` read the string spellings
+
+`num()` in `freebsd-jail`, `zones`, `proxmox-lxc` and `kubernetes`, and
+`boolVal()` in `freebsd-jail`, accept a numeric/boolean string before falling
+back to the built-in default. The binder delivers `int64`/`bool`/`float64`
+seconds, so nothing changes today; what changes is the failure mode if a default
+is ever delivered as a string — `verify-signature: "true"` now verifies
+signatures instead of silently skipping them, and a string-typed poll interval is
+read instead of collapsing to the default. Tests assert the parsed value through
+observable behaviour (`host.sleep`, `init()` rejecting a missing public key).
+
+## L5 — truncated output is never parsed
+
+`host.run` truncates stdout at 8 MiB and reports it. That flag is now checked
+before the output is used:
+
+- `freebsd-jail` `recover` **throws** — a truncated `jail.conf` would drop the
+  `ip4.addr` line and silently skip `ipam.reserve`, letting the next workspace
+  be given this jail's address.
+- `freebsd-jail` `cleanupOrphans` returns 0 without destroying anything: a
+  truncated `ls` ends mid-name.
+- `zones` `cleanupOrphans` skips a truncated listing and logs it, and warns when
+  `zoneadm list -pc` was truncated.
+- `openbsd-vmd` `vmctlStatusOk` treats a truncated table as unknown, so
+  `destroyVM` refuses to remove a disk it cannot prove is not in use.
+
+## L6 — a multi-word escalator is split into argv
+
+`--escalation-command "doas -n"` is a command plus a flag. `freebsd-jail`,
+`zones`, `openbsd-vmd` and `netbsd-account` now split the value on whitespace
+(`escalatorArgv()`), including in `netbsd-account`'s `init`/`validate` probes and
+`dropAs`. Previously the whole string became one `argv[0]`, and the resulting
+ENOENT was reported as "the escalator is unavailable".
+
+## L7 — `proxmox-lxc`: the bridge name is validated
+
+`net0` is a comma-separated property string, so a bridge value containing
+`,ip=`/`,gw=` appended network settings of its own. `bridge()` enforces
+`^[A-Za-z0-9][A-Za-z0-9_.-]*$` at the accessor, and `validateConfig()` calls it
+so a bad value fails at startup.
+
+## L8 — `proxmox-lxc`: URL path segments are encoded and validated
+
+Every API path is built through `apiPath()`, which percent-encodes the node name
+and any segment passed through `seg()`. `nodeName()` is additionally validated as
+a single path segment (and rejected in `validateConfig`). A VMID taken from a
+container-list response is validated as numeric before a DELETE
+(`validateVMID`), and a task UPID — whose colons are structural, so encoding it
+would change the path Proxmox routes on — is validated instead
+(`validateUPID`).
+
+## L9 — `openbsd-vmd`: `init()` and `validate()` tell the truth
+
+`init()` no longer asserts a cause it cannot know. The single escalated probe
+(`vmctl log brief`) is kept, because the documented `doas.conf` rule is narrow
+(`cmd rm`, `cmd vmctl`) and probing the escalator with anything else — a
+`test -d /` was the obvious candidate — would fail on a correctly configured
+host. The error now names **both** possible causes, quotes the escalator's own
+stderr (which says which one it is: `doas: ... not permitted` or `vmctl: connect:
+/var/run/vmd.sock`), and suggests the operator compare `doas vmctl status`.
+
+`validate()` no longer creates the VM root: it checks the existing directory for
+writability, or the nearest existing ancestor when the root does not exist yet.
+
+## L10 — `kubernetes`: the Running wait is an option
+
+`waitForRunning` used a fixed 120 x 1 s. It now honours
+`--kubernetes-boot-timeout` (default `2m`) and `--kubernetes-poll-interval`
+(default `1s`), and the attempt count is derived from both so the loop stays
+bounded when `host.sleep` returns immediately.
+
+## L11 — the container trio validates the workspace id
+
+`docker`, `podman` and `apple-container` now have `validateWorkspaceID` and call
+it in `provision`. None of the three derives a host-visible name from the
+workspace id any more (M12 moved that to `instance_id`), so this is defence in
+depth: the contract requires the check, and a future change that puts the id back
+into a name or a path must not inherit nothing.
+
+## L12 — `netbsd-account`: `--account-group` is validated
+
+The group reached a `grep(1)` pattern (`"^<group>:"`) and `useradd -G <group>`,
+where a leading `-` is an option. `accountGroup()` now validates against
+`^[A-Za-z0-9_][A-Za-z0-9_.-]*$` at the accessor, so no use site can miss it.
+
+## L13 — `freebsd-jail`: no shared host `/tmp`, no raw sockets in shared mode
+
+The host's `/tmp` is no longer nullfs-mounted into the jail; each jail uses its
+own `/tmp` inside its root. The repo and file transfers are streamed over
+`jexec(8)`'s stdin, so nothing needed the host directory. `unmountJailRoot` still
+unmounts `<root>/tmp`, because jails created by an earlier release do have it
+mounted and `rm -rf` on the root would otherwise delete the host's `/tmp`.
+
+`allow.raw_sockets` is now granted only to VNET jails (whose stack is their own)
+and to shared-IP jails only with `--freebsd-shared-raw-sockets`, because a raw
+socket on the host's stack can spoof neighbours. Both are documented in
+`FREEBSD-SETUP.md`.
+
+## L14 — `apple-container`: the created id is validated
+
+The id `container create` prints is used as the failure-path delete target. It
+now goes through `validateContainerRef`, and so does the name fallback used when
+the CLI prints nothing.
+
+## L15 — `freebsd-jail`: a jail root is wiped only if it is ours
+
+`populateJailRoot` wiped a non-empty directory that did not look like a FreeBSD
+root, with no undo record and no check that the plugin had created it. Every jail
+root now carries a `.wsd-jail-root` marker; an unmarked non-empty directory is
+**refused** with an explicit error, and a marked one is wiped with the removal
+registered through `host.onFail` before it happens.
+
+## Verification
+
+`npx tsc --noEmit` is clean; `npx vitest run` is 252 tests passing (was 216);
+`node scripts/build.js --check` reports every deployed artifact up to date;
+`go build ./...` and `go test ./...` pass. The `freebsd-jail`, `zones` and
+`openbsd-vmd` test helpers now pass `binaries: plugin.binaries` to the mock host,
+so an undeclared binary is a test failure rather than a silent no-op — the gap
+that hid L2.

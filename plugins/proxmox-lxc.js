@@ -3,7 +3,19 @@ function str(v) {
   return typeof v === "string" ? v : v === void 0 || v === null ? "" : String(v);
 }
 function num(v, def) {
-  return typeof v === "number" ? v : def;
+  if (typeof v === "number") {
+    return isFinite(v) ? v : def;
+  }
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (s !== "") {
+      const n = Number(s);
+      if (isFinite(n)) {
+        return n;
+      }
+    }
+  }
+  return def;
 }
 function logInfo(msg) {
   host.log(2, msg);
@@ -39,8 +51,13 @@ function ostemplate() {
 function ostype() {
   return str(host.options["proxmox-ostype"]) || "debian";
 }
+const bridgeNameRE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 function bridge() {
-  return str(host.options["proxmox-bridge"]) || "vmbr0";
+  const value = str(host.options["proxmox-bridge"]) || "vmbr0";
+  if (!bridgeNameRE.test(value)) {
+    throw new Error("invalid proxmox bridge name " + JSON.stringify(value) + " (--proxmox-bridge)");
+  }
+  return value;
 }
 function ipAddress() {
   return str(host.options["proxmox-ip-address"]);
@@ -182,6 +199,18 @@ function requireInstanceID(id) {
   }
   return value;
 }
+const vmidRE = /^[1-9][0-9]{2,8}$/;
+function validateVMID(vmid) {
+  if (!vmidRE.test(vmid)) {
+    throw new Error("invalid proxmox VMID " + JSON.stringify(vmid));
+  }
+}
+const upidRE = /^UPID:[A-Za-z0-9_.@!:-]+$/;
+function validateUPID(upid) {
+  if (!upidRE.test(upid)) {
+    throw new Error("invalid proxmox task id " + JSON.stringify(upid));
+  }
+}
 function validateHostname(name) {
   if (str(name).trim() === "") {
     throw new Error("proxmox container name is required");
@@ -199,6 +228,9 @@ function validateConfig() {
   }
   if (nodeName() === "") {
     throw new Error("proxmox node name is required (-proxmox-node)");
+  }
+  if (!nodeNameRE.test(nodeName())) {
+    throw new Error("invalid proxmox node name " + JSON.stringify(nodeName()));
   }
   if (ostemplate() === "") {
     throw new Error("proxmox OS template is required (-proxmox-ostemplate)");
@@ -220,6 +252,7 @@ function validateConfig() {
   if (gateway() !== "" && !isIPv4(gateway())) {
     throw new Error("invalid proxmox gateway " + JSON.stringify(gateway()));
   }
+  bridge();
   for (const server of dnsServers()) {
     if (!isIPv4(server)) {
       throw new Error("invalid proxmox DNS server IP " + JSON.stringify(server));
@@ -228,6 +261,13 @@ function validateConfig() {
 }
 function apiBase() {
   return apiURL().replace(/\/+$/, "") + "/api2/json";
+}
+const nodeNameRE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+function seg(v) {
+  return encodeURIComponent(v);
+}
+function apiPath(tail) {
+  return "/nodes/" + seg(nodeName()) + tail;
 }
 function apiRequest(method, path, form, quiet) {
   if (!quiet) {
@@ -309,7 +349,7 @@ function apiTry(method, path, form) {
   return apiRequest(method, path, form, true);
 }
 function listContainers() {
-  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc", []);
+  const res = apiTry("GET", apiPath("/lxc"), []);
   if (!res.ok) {
     return { known: false, vmids: {}, reason: res.error };
   }
@@ -337,7 +377,7 @@ function assertContainerIdentity(vmid, expectedHostname) {
   if (expectedHostname === "") {
     return;
   }
-  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  const res = apiTry("GET", apiPath("/lxc/" + seg(vmid) + "/config"), []);
   if (res.ok) {
     const actual = res.data && res.data.hostname ? str(res.data.hostname) : "";
     if (actual === "") {
@@ -385,7 +425,7 @@ function assertContainerAddress(vmid, ip) {
   if (ip === "") {
     return;
   }
-  const cfg = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  const cfg = apiCallLenient("GET", apiPath("/lxc/" + seg(vmid) + "/config"), []);
   const declared = containerNet0IP(cfg);
   if (declared === "") {
     return;
@@ -400,11 +440,12 @@ function vmidFromHostname(hostname) {
   return String(workspaceVMID(hostname.replace(/^wsd-/, "")));
 }
 function containerStatus(vmid) {
-  const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
+  const res = apiTry("GET", apiPath("/lxc/" + seg(vmid) + "/status/current"), []);
   return res.ok && res.data && res.data.status ? str(res.data.status) : "";
 }
 function taskLogTail(upid, lines) {
-  const data = apiCallLenient("GET", "/nodes/" + nodeName() + "/tasks/" + upid + "/log", []);
+  validateUPID(upid);
+  const data = apiCallLenient("GET", apiPath("/tasks/" + upid + "/log"), []);
   if (!data || !Array.isArray(data) || data.length === 0) {
     return "";
   }
@@ -427,10 +468,11 @@ function waitingWarn(lastWarn, what) {
   return lastWarn;
 }
 function waitForTask(upid) {
+  validateUPID(upid);
   const deadline = Date.now() + bootTimeoutMs();
   let lastWarn = Date.now();
   for (; ; ) {
-    const data = apiCall("GET", "/nodes/" + nodeName() + "/tasks/" + upid + "/status", [], true);
+    const data = apiCall("GET", apiPath("/tasks/" + upid + "/status"), [], true);
     if (data && data.status === "stopped") {
       const exit = str(data.exitstatus);
       if (exit !== "" && exit !== "OK" && exit !== "WARNINGS") {
@@ -459,7 +501,7 @@ function waitForRunning(vmid) {
   const deadline = Date.now() + bootTimeoutMs();
   let lastWarn = Date.now();
   for (; ; ) {
-    const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/current", []);
+    const res = apiTry("GET", apiPath("/lxc/" + seg(vmid) + "/status/current"), []);
     if (res.ok) {
       const status = res.data && res.data.status ? str(res.data.status) : "";
       if (status === "running") {
@@ -502,7 +544,7 @@ function getContainerIP(vmid, fallback) {
   const deadline = Date.now() + bootTimeoutMs();
   let lastWarn = Date.now();
   for (; ; ) {
-    const raw = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/interfaces", []);
+    const raw = apiCallLenient("GET", apiPath("/lxc/" + seg(vmid) + "/interfaces"), []);
     const ifaces = Array.isArray(raw) ? raw : [];
     const ip = firstIPv4(ifaces);
     if (ip !== "") {
@@ -656,10 +698,11 @@ function destroyVM(vmid, instanceID) {
   if (vmid === "") {
     return;
   }
+  validateVMID(vmid);
   if (instanceID !== "") {
     assertContainerIdentity(vmid, hostnamePrefix + instanceID);
   }
-  const stop = apiCallLenient("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/stop", []);
+  const stop = apiCallLenient("POST", apiPath("/lxc/" + seg(vmid) + "/status/stop"), []);
   if (typeof stop === "string" && stop !== "") {
     try {
       waitForTask(stop);
@@ -667,7 +710,7 @@ function destroyVM(vmid, instanceID) {
       logWarn("proxmox: stop task for " + vmid + " did not complete cleanly, deleting anyway");
     }
   }
-  const del = apiTry("DELETE", "/nodes/" + nodeName() + "/lxc/" + vmid, [
+  const del = apiTry("DELETE", apiPath("/lxc/" + seg(vmid)), [
     ["force", "1"],
     ["purge", "1"],
     ["destroy-unreferenced-disks", "1"]
@@ -858,7 +901,7 @@ const proxmoxLXCPlugin = {
     if (insecureTLS()) {
       logWarn("proxmox: TLS certificate verification is DISABLED (-proxmox-insecure-tls); the API token is exposed to any host that can impersonate " + apiURL());
     }
-    apiCall("GET", "/nodes/" + nodeName() + "/status", []);
+    apiCall("GET", apiPath("/status"), []);
   },
   validate() {
     validateConfig();
@@ -942,14 +985,14 @@ const proxmoxLXCPlugin = {
         form.push(["nameserver", dns[0]]);
       }
       logInfo("proxmox: creating container " + vmid + " from " + ostemplate());
-      const upid = apiCall("POST", "/nodes/" + nodeName() + "/lxc", form);
+      const upid = apiCall("POST", apiPath("/lxc"), form);
       if (typeof upid !== "string" || upid === "") {
         throw new Error("proxmox create returned no task id");
       }
       logInfo("proxmox: create task " + upid);
       waitForTask(upid);
       logInfo("proxmox: starting container " + vmid);
-      const startUpid = apiCall("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/start", []);
+      const startUpid = apiCall("POST", apiPath("/lxc/" + seg(vmid) + "/status/start"), []);
       if (typeof startUpid === "string" && startUpid !== "") {
         waitForTask(startUpid);
       }
@@ -995,7 +1038,7 @@ const proxmoxLXCPlugin = {
       throw new Error("container " + hostname + " not found");
     }
     if (status !== "running") {
-      apiCall("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/start", []);
+      apiCall("POST", apiPath("/lxc/" + seg(vmid) + "/status/start"), []);
       waitForRunning(vmid);
     }
     const ip = getContainerIP(vmid, "");
@@ -1009,7 +1052,7 @@ const proxmoxLXCPlugin = {
     for (const name of keep) {
       keepSet[name] = true;
     }
-    const res = apiTry("GET", "/nodes/" + nodeName() + "/lxc", []);
+    const res = apiTry("GET", apiPath("/lxc"), []);
     if (!res.ok) {
       throw new Error("cannot list containers to find orphans: " + res.error);
     }

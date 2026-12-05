@@ -138,4 +138,19 @@ describe("podman plugin", () => {
     installMockHost({ run: () => ({ stdout: "", stderr: "", exit_code: 0 }) });
     expect(() => plugin.provision({ workspace_id: "ws-abc", image: "alpine", work_dir: "/w" })).toThrow(/instance_id/);
   });
+
+  // --- Low findings ---
+
+  // L11: none of the three container plugins derives a host-visible name from
+  // the workspace id any more, so this is defence in depth — but the contract
+  // requires the id to be validated, and a future change that puts it back into
+  // a name or a path must not silently inherit no check at all.
+  it("rejects a workspace id that is not a safe name (L11)", () => {
+    installMockHost({ run: () => ({ stdout: "", stderr: "", exit_code: 0 }) });
+    for (const bad of ["../etc", "ws/abc", "ws\\abc", "-ws", "", "  "]) {
+      expect(() => plugin.provision({ workspace_id: bad, instance_id: "ac-abc123", image: "alpine", work_dir: "/w" })).toThrow(
+        /workspace id/,
+      );
+    }
+  });
 });

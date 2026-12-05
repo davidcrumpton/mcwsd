@@ -96,8 +96,46 @@ function probeTimeoutSec(): number {
 function vmDiskDir(vmName: string): string {
   return vmRoot() + "/" + vmName;
 }
+
 function diskPath(vmName: string): string {
   return vmDiskDir(vmName) + "/" + diskFileName;
+}
+
+// nearestExistingAncestor walks up from an absolute path until it finds a
+// directory that exists, without creating anything. It returns "" when no
+// ancestor exists (a relative path, or a path above a missing root).
+function nearestExistingAncestor(p: string): string {
+  if (p.indexOf("/") !== 0) {
+    return "";
+  }
+  let dir = p;
+  for (;;) {
+    const slash = dir.lastIndexOf("/");
+    if (slash < 0) {
+      return "";
+    }
+    dir = slash === 0 ? "/" : dir.slice(0, slash);
+    if (host.run(["test", "-d", dir]).exit_code === 0) {
+      return dir;
+    }
+    if (dir === "/") {
+      return "";
+    }
+  }
+}
+
+// escalatorArgv splits --openbsd-escalation-command into argv. "doas -n" is a
+// command plus a flag, not a single binary whose name contains a space:
+// prepending it whole produced an argv[0] that cannot exist, and the failure
+// surfaced as "the privilege escalator is unavailable" rather than as the config
+// mistake it is. The value is operator-supplied, so splitting on whitespace is
+// enough; there is no quoting syntax to honour.
+function escalatorArgv(): string[] {
+  const esc = hostEscalation();
+  if (esc === "") {
+    return [];
+  }
+  return esc.split(/\s+/).filter((part) => part !== "");
 }
 
 // escalate prepends the host escalator (doas/sudo) to a host argv. vmctl(8)
@@ -105,8 +143,7 @@ function diskPath(vmName: string): string {
 // the same reason the native provisioner escalated removeJailRoot: the disk
 // file was written by root (via the escalated vmctl create).
 function escalate(argv: string[]): string[] {
-  const esc = hostEscalation();
-  return esc ? [esc].concat(argv) : argv;
+  return escalatorArgv().concat(argv);
 }
 
 // --- validation helpers (ported from the native provisioner) ---
@@ -199,8 +236,12 @@ function vmctlStatusReachable(res: { stdout: string; stderr: string; exit_code: 
 
 // vmctlStatusOk reports whether a `vmctl status` result can be trusted as a
 // listing: either it exited 0, or it exited non-zero with a genuine table
-// (the empty case).
-function vmctlStatusOk(res: { stdout: string; stderr: string; exit_code: number }): boolean {
+// (the empty case). A truncated table is never trustworthy: the row for the VM
+// being looked for may be the one that was cut, which would read as "gone".
+function vmctlStatusOk(res: { stdout: string; stderr: string; exit_code: number; truncated?: boolean }): boolean {
+  if (res.truncated === true) {
+    return false;
+  }
   return res.exit_code === 0 || vmctlStatusReachable(res);
 }
 
@@ -550,11 +591,26 @@ const openbsdVMDPlugin: RuntimePlugin = {
   ],
 
   init(): void {
-    if (hostEscalation() !== "") {
-      const res = host.run(escalate(["vmctl", "log", "brief"]));
-      if (res.exit_code !== 0) {
-        throw new Error("privilege escalator " + hostEscalation() + " is unavailable: " + res.stderr);
-      }
+    if (hostEscalation() === "") {
+      return;
+    }
+    // One escalated call proves two things at once, so its failure is reported
+    // as exactly that rather than as "the escalator is unavailable": the old
+    // message sent an operator with a stopped vmd(8) hunting a doas.conf
+    // problem. It is not split into two probes on purpose — the documented
+    // doas.conf rule is narrow (`cmd rm`, `cmd vmctl`), so probing the escalator
+    // with anything else would fail on a correctly configured host.
+    const res = host.run(escalate(["vmctl", "log", "brief"]));
+    if (res.exit_code !== 0) {
+      throw new Error(
+        "'" +
+          hostEscalation() +
+          " vmctl log brief' failed: " +
+          str(res.stderr).trim() +
+          " (either " +
+          hostEscalation() +
+          " is not permitted to run vmctl as root, or vmd(8) is not running; compare `doas vmctl status` as the daemon user)",
+      );
     }
   },
 
@@ -576,11 +632,23 @@ const openbsdVMDPlugin: RuntimePlugin = {
     }
 
     const root = vmRoot();
-    if (host.run(["mkdir", "-p", root]).exit_code !== 0) {
-      throw new Error("openbsd VM root " + root + " is not creatable");
-    }
-    if (host.run(["test", "-w", root]).exit_code !== 0) {
-      throw new Error("openbsd VM root " + root + " is not writable");
+    // validate() must not change the host, so the VM root is not created here:
+    // a failed validation (a missing master image, a stopped vmd) used to leave
+    // a new directory behind on every startup attempt. If the root is missing,
+    // the nearest existing ancestor is checked for writability instead, which is
+    // the property provisioning actually depends on.
+    if (host.run(["test", "-d", root]).exit_code === 0) {
+      if (host.run(["test", "-w", root]).exit_code !== 0) {
+        throw new Error("openbsd VM root " + root + " is not writable");
+      }
+    } else {
+      const parent = nearestExistingAncestor(root);
+      if (parent === "") {
+        throw new Error("openbsd VM root " + root + " does not exist and has no existing ancestor to create it in");
+      }
+      if (host.run(["test", "-w", parent]).exit_code !== 0) {
+        throw new Error("openbsd VM root " + root + " does not exist and " + parent + " is not writable, so it cannot be created");
+      }
     }
 
     // A harmless privileged query verifies both that escalation works and

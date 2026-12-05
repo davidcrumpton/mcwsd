@@ -3,10 +3,32 @@ function str(v) {
   return typeof v === "string" ? v : v === void 0 || v === null ? "" : String(v);
 }
 function num(v, def) {
-  return typeof v === "number" ? v : def;
+  if (typeof v === "number") {
+    return isFinite(v) ? v : def;
+  }
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (s !== "") {
+      const n = Number(s);
+      if (isFinite(n)) {
+        return n;
+      }
+    }
+  }
+  return def;
 }
 function boolVal(v) {
-  return v === true;
+  if (v === true) {
+    return true;
+  }
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    return s === "true" || s === "1" || s === "yes" || s === "on";
+  }
+  if (typeof v === "number") {
+    return v !== 0;
+  }
+  return false;
 }
 const jailConfPath = "/etc/jail.conf.d";
 const baseJailPath = "/usr/local/jails";
@@ -67,6 +89,9 @@ function templateHeaderEnv() {
 function verifySignature() {
   return boolVal(host.options["verify-signature"]);
 }
+function sharedRawSockets() {
+  return boolVal(host.options["freebsd-shared-raw-sockets"]);
+}
 function templatePublicKey() {
   return str(host.options["template-public-key"]);
 }
@@ -76,9 +101,15 @@ function templateSHA256() {
 function jailStopTimeoutMs() {
   return num(host.options["jail-stop-timeout"], 30) * 1e3;
 }
-function escalate(argv) {
+function escalatorArgv() {
   const esc = escalator();
-  return esc ? [esc].concat(argv) : argv;
+  if (esc === "") {
+    return [];
+  }
+  return esc.split(/\s+/).filter((part) => part !== "");
+}
+function escalate(argv) {
+  return escalatorArgv().concat(argv);
 }
 function jailRootPath(jailName) {
   return baseJailPath + "/" + containersDirName + "/" + jailName;
@@ -392,6 +423,16 @@ function removeJailRoot(jailRoot) {
     throw new Error("failed to remove jail root " + jailRoot + ": " + str(res.stderr).trim());
   }
 }
+const jailRootMarker = ".wsd-jail-root";
+function jailRootIsOurs(jailRoot) {
+  return host.run(["test", "-e", jailRoot + "/" + jailRootMarker]).exit_code === 0;
+}
+function markJailRoot(jailRoot) {
+  const res = host.run(escalate(["tee", jailRoot + "/" + jailRootMarker]), { stdin: "wsd jail root\n" });
+  if (res.exit_code !== 0) {
+    throw new Error("failed to mark jail root " + jailRoot + ": " + str(res.stderr).trim());
+  }
+}
 function ensureSafeJailRoot(jailRoot) {
   const ls = host.run(["ls", "-A", jailRoot]);
   if (ls.exit_code !== 0 || str(ls.stdout).trim() === "") {
@@ -472,11 +513,18 @@ function populateJailRoot(jailRoot, baseArchive) {
   try {
     ensureSafeJailRoot(jailRoot);
   } catch (e) {
+    if (!jailRootIsOurs(jailRoot)) {
+      throw new Error(
+        "refusing to provision into " + jailRoot + ": it is non-empty and was not created by this plugin (no " + jailRootMarker + " marker), so it is not a jail root and will not be removed"
+      );
+    }
+    host.onFail(escalate(["rm", "-rf", jailRoot]));
     removeJailRoot(jailRoot);
     if (host.run(["mkdir", "-p", jailRoot]).exit_code !== 0) {
       throw new Error("failed to recreate jail root " + jailRoot);
     }
   }
+  markJailRoot(jailRoot);
   const extract = host.run(escalate(["tar", "-xpf", baseArchive, "-C", jailRoot]));
   if (extract.exit_code !== 0) {
     throw new Error("failed to extract base archive into " + jailRoot + ": " + extract.stderr);
@@ -553,7 +601,6 @@ function buildJailConfig(jailName, jailRoot, mode, iface, ip4, gateway, workDir,
     lines.push("  ip4 = inherit;");
   }
   lines.push("  mount.devfs;");
-  lines.push('  mount += "/tmp ' + jailRoot + '/tmp nullfs rw 0 0";');
   if (cacheMountPath !== "") {
     lines.push('  mount += "' + cacheMountPath + " " + jailRoot + '/cache nullfs rw 0 0";');
   }
@@ -566,7 +613,9 @@ function buildJailConfig(jailName, jailRoot, mode, iface, ip4, gateway, workDir,
     lines.push('  exec.start = "/bin/sh /etc/rc";');
   }
   lines.push('  exec.stop = "/bin/sh /etc/rc.shutdown";');
-  lines.push("  allow.raw_sockets = 1;");
+  if (mode === "vnet" || sharedRawSockets()) {
+    lines.push("  allow.raw_sockets = 1;");
+  }
   lines.push("  allow.sysvipc;");
   lines.push("}");
   return lines.join("\n");
@@ -699,7 +748,8 @@ const freebsdJailPlugin = {
     { flag: "base-template-header", type: "string", default: "", usage: "Authentication header name for jail template downloads, e.g. Authorization" },
     { flag: "base-template-header-env", type: "string", default: "", usage: "Environment variable containing the complete template authentication header value" },
     { flag: "verify-signature", type: "bool", default: "false", usage: "Require a valid detached OpenPGP signature at <archive>.sig before using a jail template" },
-    { flag: "template-public-key", type: "string", default: "", usage: "Local trusted OpenPGP public-key file for verify-signature (armored or binary)" }
+    { flag: "template-public-key", type: "string", default: "", usage: "Local trusted OpenPGP public-key file for verify-signature (armored or binary)" },
+    { flag: "freebsd-shared-raw-sockets", type: "bool", default: "false", usage: "Also grant allow.raw_sockets to shared-IP jails (VNET jails always get it). Needed for ping(8)/traceroute(8) in shared mode, but lets a workspace spoof packets on the host's L2 segment" }
   ],
   init() {
     validateTemplate();
@@ -815,6 +865,9 @@ const freebsdJailPlugin = {
     if (res.exit_code !== 0) {
       throw new Error("jail " + nativeID + " not found");
     }
+    if (res.truncated) {
+      throw new Error("refusing to recover jail " + nativeID + ": its config at " + jailConfigPath(nativeID) + " was truncated by host.run, so its address cannot be read");
+    }
     const config = res.stdout;
     if (hasIPPool()) {
       const ip = extractJailIPv4(config);
@@ -832,6 +885,10 @@ const freebsdJailPlugin = {
     let removed = 0;
     const ls = host.run(["ls", "-1", baseJailPath + "/" + containersDirName]);
     if (ls.exit_code !== 0) {
+      return 0;
+    }
+    if (ls.truncated) {
+      host.log(1, "cleanupOrphans: " + baseJailPath + "/" + containersDirName + " listing was truncated; skipping orphan cleanup");
       return 0;
     }
     for (const raw of str(ls.stdout).split("\n")) {

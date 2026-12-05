@@ -16,6 +16,7 @@ const plugin = pluginModule as unknown as {
   provision: (spec: Record<string, unknown>) => Record<string, unknown>;
   destroy: (h: { native_id: string }) => void;
   destroyByID: (id: string) => void;
+  init: () => void;
   validate: () => void;
   destroyWorkspaceByID?: (id: string) => void;
   recover: (id: string, workDir: string) => Record<string, unknown>;
@@ -55,6 +56,9 @@ const defaultOptions = {
 
 function captureHost(runs: RunCall[], probes: Array<{ host: string; port: number }> = []) {
   return installMockHost({
+    // The declared binaries gate every host.run: an undeclared binary is a test
+    // failure, not a silent no-op.
+    binaries: plugin.binaries,
     options: { ...defaultOptions },
     netAllow: plugin.net_allow,
     tcpProbe: (host: string, port: number) => {
@@ -465,5 +469,90 @@ describe("openbsd-vmd plugin", () => {
 
   it("does not export destroyWorkspaceByID", () => {
     expect(plugin.destroyWorkspaceByID).toBeUndefined();
+  });
+
+  // --- Low findings ---
+
+  // L5: a truncated `vmctl status` may have cut the row for the VM being looked
+  // for, which reads as "gone" and would let destroy remove a live VM's disk.
+  it("treats a truncated vmctl status as unknown, not as an absent VM (L5)", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions, "openbsd-vm-stop-timeout": 0 },
+      tcpProbe: probeOpen,
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        if (argv.join(" ").indexOf("vmctl status") !== -1) {
+          return {
+            stdout: "   ID   PID VCPUS  MAXMEM  CURMEM     TTY        OWNER    STATE NAME\n    6     0     2     1G      0B   ttyp0       root    running wsd-ac-",
+            stderr: "",
+            exit_code: 0,
+            truncated: true,
+          };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.destroyByID(vmName)).toThrow(/could not confirm/);
+    expect(runs.some((r) => r.argv.join(" ").indexOf("rm -rf") !== -1)).toBe(false);
+  });
+
+  // L6: "--openbsd-escalation-command 'doas -n'" is a command plus a flag.
+  it("splits a multi-word escalator into argv (L6)", () => {
+    const runs: RunCall[] = [];
+    captureHost(runs);
+    const host = installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions, "openbsd-escalation-command": "doas -n" },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.validate();
+    const status = runs.find((r) => r.argv.join(" ").indexOf("vmctl status") !== -1)!;
+    expect(status.argv.slice(0, 3)).toEqual(["doas", "-n", "vmctl"]);
+    expect(host).toBeTruthy();
+  });
+
+  // L9: a failed startup probe has two possible causes, and the old message
+  // asserted the wrong one ("the escalator is unavailable") for both. The
+  // message now names both and carries the escalator's own stderr.
+  it("names both possible causes when the startup probe fails (L9)", () => {
+    installMockHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        const eff = argv[0] === "doas" ? argv.slice(1) : argv;
+        if (eff[0] === "vmctl") {
+          return { stdout: "", stderr: "vmctl: connect: /var/run/vmd.sock: No such file or directory", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.init()).toThrow(/is not permitted to run vmctl as root, or vmd\(8\) is not running/);
+    // The raw escalator stderr is included, so the actual cause is visible.
+    expect(() => plugin.init()).toThrow(/vmd.sock/);
+    // And it no longer claims to know which one it is.
+    expect(() => plugin.init()).not.toThrow(/is unavailable/);
+  });
+
+  it("does not create the VM root as a side effect of validate() (L9)", () => {
+    const runs: RunCall[] = [];
+    const root = "/var/wsd/vms/openbsd";
+    installMockHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "doas" ? argv.slice(1) : argv;
+        if (eff[0] === "test" && eff[1] === "-d" && eff[2] === root) {
+          return { stdout: "", stderr: "", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.validate()).not.toThrow();
+    expect(runs.some((r) => r.argv[0] === "mkdir" && r.argv.join(" ").indexOf(root) !== -1)).toBe(false);
+    // The nearest existing ancestor was checked for writability instead.
+    expect(runs.some((r) => r.argv.join(" ") === "test -w /var/wsd/vms")).toBe(true);
   });
 });

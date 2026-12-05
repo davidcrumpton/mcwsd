@@ -338,4 +338,52 @@ describe("apple container plugin", () => {
     });
     expect(() => plugin.provision({ workspace_id: "ws-abc", image: "alpine", work_dir: "/w" })).toThrow(/instance_id/);
   });
+
+  // --- Low findings ---
+
+  // L11: none of the three container plugins derives a host-visible name from
+  // the workspace id any more, so this is defence in depth — but the contract
+  // requires the id to be validated, and a future change that puts it back into
+  // a name or a path must not silently inherit no check at all.
+  it("rejects a workspace id that is not a safe name (L11)", () => {
+    installMockHost({ run: () => ({ stdout: "", stderr: "", exit_code: 0 }) });
+    for (const bad of ["../etc", "ws/abc", "ws\\abc", "-ws", "", "  "]) {
+      expect(() => plugin.provision({ workspace_id: bad, instance_id: "ac-abc123", image: "alpine", work_dir: "/w" })).toThrow(
+        /workspace id/,
+      );
+    }
+  });
+
+  // L14: the id `container create` prints is used as the delete target on the
+  // failure path, so it goes through the same ref check as every other id.
+  it("rejects an unusable container id from `container create` (L14)", () => {
+    installMockHost({
+      options: { "container-network": "default" },
+      run: (argv: string[]) => {
+        if (argv[1] === "create") {
+          return { stdout: "--force\n", stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.provision({ workspace_id: "ws-abc", instance_id: "ac-abc123", image: "alpine", work_dir: "/w" })).toThrow(
+      /invalid container id/,
+    );
+  });
+
+  it("falls back to the validated container name when create prints nothing (L14)", () => {
+    const runs: string[][] = [];
+    const host = installMockHost({
+      options: { "container-network": "default" },
+      run: (argv: string[]) => {
+        runs.push(argv);
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    const handle = plugin.provision({ workspace_id: "ws-abc", instance_id: "ac-abc123", image: "alpine", work_dir: "/w" });
+    expect(handle.native_id).toBe("wsd-ac-abc123");
+    const undo = (host.onFail as unknown as { mock: { calls: string[][][] } }).mock.calls.map((c) => c[0].join(" "));
+    expect(undo).toContain("container delete --force wsd-ac-abc123");
+    expect(runs.some((r) => r.join(" ").indexOf("container start") !== -1)).toBe(true);
+  });
 });

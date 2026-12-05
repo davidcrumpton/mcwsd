@@ -77,6 +77,22 @@ function validateContainerRef(id: string): void {
   }
 }
 
+// validateWorkspaceID guards the workspace id. Nothing in this plugin derives a
+// host-visible name from it (those come from instance_id), so this is defence
+// in depth: the contract requires a plugin to validate every id it is handed,
+// and a future change that puts the id back into a name or a path would
+// otherwise inherit no check at all.
+const safeNameRE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function validateWorkspaceID(id: string): void {
+  if (str(id).trim() === "") {
+    throw new Error("workspace id is required");
+  }
+  if (id.indexOf("..") !== -1 || id.indexOf("/") !== -1 || id.indexOf("\\") !== -1 || !safeNameRE.test(id)) {
+    throw new Error("invalid workspace id " + JSON.stringify(id));
+  }
+}
+
 const dockerPlugin: RuntimePlugin = {
   name: "docker",
   description: "Docker Engine runtime, driven through the docker CLI",
@@ -101,6 +117,7 @@ const dockerPlugin: RuntimePlugin = {
   },
 
   provision(spec: ProvisionSpec): Handle {
+    validateWorkspaceID(str(spec.workspace_id));
     validateImage(spec.image);
     const instanceID = requireInstanceID(str(spec.instance_id));
     const name = "wsd-" + instanceID;
