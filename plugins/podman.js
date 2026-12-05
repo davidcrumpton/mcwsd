@@ -47,7 +47,7 @@ function validateWorkspaceID(id) {
 const podmanPlugin = {
   name: "podman",
   description: "Podman rootless OCI runtime, driven through the podman CLI",
-  version: "1.0.1",
+  version: "1.0.2",
   os: "linux",
   isolation: "container",
   binaries: ["podman", "mkdir"],

@@ -144,7 +144,7 @@ function destroyAccount(account, home) {
 const netbsdAccountPlugin = {
   name: "netbsd-account",
   description: "NetBSD workspace accounts (process isolation), driven through useradd(8) and sudo/doas",
-  version: "1.0.1",
+  version: "1.0.2",
   os: "netbsd",
   isolation: "process",
   binaries: [
