@@ -25,22 +25,39 @@ and opaque.
 
 ## Fix status (updated 2026-12-05)
 
-The three High findings are fixed and shipped in `plugin-devel/dist/*.js` and the deployed
-`plugins/*.js` (rebuilt with `npm run deploy`; `node scripts/build.js --check` is clean).
-`tsc --noEmit` is clean and the suite is 121/121 (was 113). Each new test was run against the
-pre-fix sources first and failed with the expected message before the fix went in.
+The three High findings and all five Mediums are fixed and shipped in `plugin-devel/dist/*.js`
+and the deployed `plugins/*.js` (rebuilt with `npm run deploy`). `tsc --noEmit` is clean and the
+suite is 133/133 (was 113 before any fix). Each new test was run against the pre-fix sources
+first and failed with the expected message before the fix went in.
 
 | # | Status | Change |
 |---|---|---|
 | H1 | Fixed | proxmox: the auth header moved out of `curl` argv into a `curl -K -` config on stdin; the `host.onFail` DELETE (the undo-log leak) replaced with an inline rollback; the pool allocation moved inside the rollback region so a failed *create* also returns the IP |
 | H2 | Fixed | zones: `host.ipam.release` on destroy and on failed provision; `host.ipam.reserve` on recover (address read from `zonecfg info net`, or the zone's `ipadm` for exclusive-IP) |
 | H3 | Fixed | freebsd-jail: shared mode accepts a CIDR `ip4.addr`; the pooled address is released on any failure after allocation |
+| M1 | Fixed | `validateImage` (alphanumeric first character) in docker/podman/apple-container; `validateContainerRef`/`validatePodName`/`validateHostname` on every destroy/recover id in those four plus kubernetes and proxmox-lxc |
+| M2 | **Partially fixed** | vmd: the ARP substring match replaced with an exact parenthesised-field comparison. proxmox: the guest must answer `hostname` with `wsd-<workspace-id>` before the handle is returned, so a hijacked address is caught before any secret is sent. Host-key pinning itself is *not* fixed — see below |
+| M3 | Fixed | proxmox: `proxmox-insecure-tls` defaults to `false` and `insecureTLS()` tests `=== true`, so an absent option means verified TLS; a WARN is logged at startup when it is on |
+| M4 | Fixed (exploit path) | proxmox: `assertContainerIdentity` compares the container's configured hostname against the expected one before every destroy/stop/recover and refuses on a mismatch, so a VMID collision or stale mapping is a clean error instead of acting on a stranger's container. The VMID is still hash-derived — see below |
+| M5 | Fixed | all six contract/implementation disagreements documented in `types/mcwsd-runtime.d.ts` |
 
-Not yet addressed: M1–M5, L1–L5. One item from H1's minimal fix is deliberately left undone —
-making `internal/script.redactCommand` actually redact (`Authorization:`, `PVEAPIToken=`,
-`Bearer `) rather than only shell-quote. The plugin-side change removes the proxmox leak, but
-that core helper is still a quoter, so any *future* plugin that puts a credential in argv
-would leak it through the undo/error paths.
+Three items are deliberately left undone, each because the fix belongs in core, not a plugin:
+
+1. **`internal/script.redactCommand` still only shell-quotes.** The plugin-side change removes
+   the proxmox leak, but any *future* plugin that puts a credential in argv would leak it
+   through the undo/error paths.
+2. **M2 host-key pinning.** A per-workspace `known_hosts` needs somewhere to persist across
+   calls, and `host.fs` is scoped to a single call's scratch root, so a plugin cannot do it.
+   The compensating control shipped here is guest *identity* (hostname), which catches
+   address substitution but not an on-path attacker who can both spoof the address and answer
+   `hostname` correctly. `openbsd-vmd` guests do not set a hostname, so there only the exact
+   ARP comparison applies.
+3. **M4 VMID derivation.** Deriving the VMID from `spec.instance_id` (as the contract wants
+   for host-visible identifiers) would change the VMID of every already-provisioned container
+   and make them unreachable to destroy/recover. That needs a state migration, so this round
+   closes the harm (acting on the wrong container) and leaves the naming convention alone.
+
+Not yet addressed: L1–L5.
 
 ## Summary
 
@@ -56,9 +73,10 @@ would leak it through the undo/error paths.
 | M5 | Medium | `types/mcwsd-runtime.d.ts` | Six contract/implementation disagreements (throw behaviour, `keep` semantics, the two destroy ids, log levels, `env` scope) |
 | L1–L5 | Low | see below | unvalidated `ls` output in vmd orphan cleanup; stray `mount` per destroy; non-crypto identifiers; `remapPath` doesn't normalise `..`; the test double hides every defect above |
 
-Definitely wrong: **H1, H2, H3, M3, M4, M5**. Likely wrong if X: **M1** (X = a second
-agent-controlled field is appended to the CLI argv, or a destroy id becomes caller-supplied),
-**M2** (X = the guests share an L2 segment), **L3**.
+Definitely wrong: **H1, H2, H3, M1, M3, M4, M5** — and **M2** for the ARP substring match.
+Still wrong by design after this round: **M2**'s missing host-key verification (needs core
+support) and **M4**'s hash-derived VMID (needs a state migration); both are now backstopped
+by an explicit identity check. Open: **L1–L5**.
 
 ---
 
@@ -200,6 +218,17 @@ catch, or register the release as an undo step — note `host.onFail` cannot exp
 
 ## M1 — agent-influenced values in privileged CLI argv; no leading-`-` rejection, no `--`
 
+**Fixed.** `validateImage` in `docker`, `podman` and `apple-container` requires an
+alphanumeric first character (`^[A-Za-z0-9][A-Za-z0-9._\/:@+-]*$`, 512-char cap) and runs
+before the first `host.run`, so `--volume=/:/host` never reaches argv. Destroy/recover ids are
+now validated in all five plugins that take them: `validateContainerRef` (docker, podman,
+apple-container), `validatePodName` (kubernetes), `validateHostname` (proxmox-lxc, which
+previously validated only on `destroyWorkspaceByID`). Each validator rejects a leading `-`,
+so the option-injection class is closed rather than merely unreachable. Kubernetes' `spec.image`
+is untouched: it travels inside the manifest on stdin, not in argv.
+
+Original finding follows.
+
 **Likely wrong if X.** Today the positional order happens to save you; the pattern does not.
 
 Enumerating every host `exec.Command` reachable from a plugin, and the attacker-influenced
@@ -257,8 +286,25 @@ recover paths.
 
 ## M2 — `openbsd-vmd` / `proxmox-lxc` `sshArgv` — the guest is never authenticated, and the address can be wrong
 
-**Likely wrong if the guests share an L2 segment (vmd) or can claim the discovered address
-(proxmox).**
+**Partially fixed.** Two of the three defects are closed:
+
+- The ARP stage in `openbsd-vmd` now compares the parenthesised address field exactly
+  (`arpHasAddress`) instead of doing `stdout.indexOf(ip)`, so `100.64.1.30` no longer satisfies
+  a wait for `100.64.1.3`. Covered by a test that fails on the old substring test.
+- `proxmox-lxc` now asks the guest for its hostname after the readiness probe succeeds and
+  compares it to `wsd-<workspace-id>` (`verifyGuestIdentity`), refusing to return the handle on
+  a mismatch. Since the handle is what core uses to deliver secret environment variables, a
+  hijacked address is rejected *before* any secret crosses. A test drives the wrong-IP case.
+
+Not fixed: `StrictHostKeyChecking=no` / `UserKnownHostsFile=/dev/null` are still in both
+`sshArgv` builders. Pinning a host key needs a per-workspace store that survives across calls,
+and `host.fs` is scoped to one call's scratch root, so no plugin can build one. An on-path
+attacker who can spoof the address *and* answer `hostname` correctly still gets the command —
+which is why this is a Medium and not a High, and why the real fix is core-side.
+`openbsd-vmd` guests do not set a hostname, so the identity check has nothing to compare there;
+only the exact ARP match applies.
+
+Original finding follows.
 
 ```ts
 const args = ["ssh",
@@ -295,6 +341,22 @@ secrets until it matches.
 
 ## M3 — `proxmox-lxc/plugin.ts:insecureTLS` — TLS verification defaults to *off*
 
+**Fixed (fail-closed default).**
+
+```ts
+function insecureTLS(): boolean {
+  return host.options["proxmox-insecure-tls"] === true;   // was !== false
+}
+```
+
+The declared default is now `"false"`, and the `=== true` test means an *absent* option also
+means verified TLS — a value the loader did not populate can no longer silently disable
+certificate validation. `init()` logs a WARN naming the URL when the flag is on. The test
+asserts the declared default, that unset and `false` both leave `-k` off argv, and that only an
+explicit `true` adds it.
+
+Original finding follows.
+
 **Definitely wrong (fail-open default).**
 
 ```ts
@@ -313,6 +375,26 @@ containers and `pct exec` on the node.
 and log a WARN at startup when it is on (the way the Go side treats a non-loopback bind).
 
 ## M4 — `proxmox-lxc/plugin.ts:workspaceVMID` — a 32-bit hash of the public id keys destructive operations
+
+**Fixed (the harm, not the naming).** The reasoning was wrong and is corrected in the comment,
+which now states the real collision bound (≈ N²/2³³; ~1.2% at 10,000 workspaces) and says the
+hash is a *hint*, not proof of identity.
+
+The harm — a collision making destroy/stop/recover address another workspace's container — is
+closed by `assertContainerIdentity(vmid, "wsd-<workspace-id>")`: it reads the container's
+configured hostname from `GET /nodes/{node}/lxc/{vmid}/config` and throws on a mismatch before
+any destructive call. It is called at the top of `destroyVM` and in `recover`. A container that
+is already gone yields an empty hostname and is treated as a no-op, so destroy stays
+idempotent. A test makes the API report a foreign hostname and asserts that neither the stop
+nor the DELETE is issued.
+
+Still not done: deriving the VMID from `spec.instance_id`, as the contract wants for
+host-visible identifiers. That changes the VMID of every container already provisioned by this
+plugin, which would make them unreachable to `destroy`/`recover`; it needs a state migration.
+With identity verified on every destructive path, the collision now degrades to a clean error
+instead of the wrong container being touched.
+
+Original finding follows.
 
 **Definitely wrong (reasoning); exploitability is birthday-bound.**
 
@@ -343,6 +425,19 @@ verify `entry.name === hostname` from the `GET /nodes/{node}/lxc` listing before
 destructive call.
 
 ## M5 — `types/mcwsd-runtime.d.ts` — six places where the published contract and `internal/script` disagree
+
+**Fixed (documentation).** All six are now stated in `types/mcwsd-runtime.d.ts`: `allocate` and
+`reserve` are documented as throwing (pool exhaustion is an exception, not `""`); `fs.write` /
+`fs.read` as throwing and as always scratch-root-relative with a leading `/` stripped, which is
+containment rather than an error; `cleanupOrphans`'s `keep` as holding **native** ids;
+`destroyByID` as taking a native id while `destroyWorkspaceByID` takes an **agent-supplied**
+workspace id and must validate it (the M1 distinction, now on the contract instead of only in
+this report); `host.log`'s actual mapping (`<=1` Warn, `2` Info, `>=3` Error, no debug — 4 logs
+at Error) replacing the misleading "4=debug" comment; and `host.env` as reading the daemon's
+environment with no per-plugin allow-list, including through `fetch`'s `password_env` /
+`header_env`.
+
+Original finding follows.
 
 The brief makes a d.ts/implementation disagreement a finding in its own right. All six are
 definitely wrong as *documentation*; none is independently exploitable.

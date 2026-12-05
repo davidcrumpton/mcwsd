@@ -97,6 +97,18 @@ function apiResponse(argv: string[]): { stdout: string; stderr: string; exit_cod
   return ok("{}");
 }
 
+// sshResponse emulates the guest: it answers the `hostname` identity probe with
+// the container name the plugin created, and produces no output for the plain
+// `true` readiness probe.
+function sshResponse(argv: string[]): { stdout: string; stderr: string; exit_code: number } {
+  const payload = argv[argv.length - 1];
+  return {
+    stdout: /(^|[^a-z])hostname([^a-z]|$)/.test(payload) ? "wsd-ws-abc\n" : "",
+    stderr: "",
+    exit_code: 0,
+  };
+}
+
 function captureHost(runs: RunCall[], responses?: (argv: string[]) => { stdout: string; stderr: string; exit_code: number }) {
   return installMockHost({
     options: { ...defaultOptions },
@@ -112,7 +124,7 @@ function captureHost(runs: RunCall[], responses?: (argv: string[]) => { stdout: 
         return { stdout: "", stderr: "", exit_code: 0 };
       }
       if (argv[0] === "ssh") {
-        return { stdout: "", stderr: "", exit_code: 0 };
+        return sshResponse(argv);
       }
       if (argv[0] === "test") {
         return { stdout: "", stderr: "", exit_code: 0 };
@@ -251,6 +263,7 @@ describe("proxmox-lxc plugin", () => {
           return apiResponse(argv);
         }
         if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+        if (argv[0] === "ssh") return sshResponse(argv);
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
@@ -266,6 +279,7 @@ describe("proxmox-lxc plugin", () => {
         runs.push({ argv });
         if (argv[0] === "curl") return apiResponse(argv);
         if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+        if (argv[0] === "ssh") return sshResponse(argv);
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
@@ -293,6 +307,7 @@ describe("proxmox-lxc plugin", () => {
         runs.push({ argv });
         if (argv[0] === "curl") return apiResponse(argv);
         if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+        if (argv[0] === "ssh") return sshResponse(argv);
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
@@ -372,6 +387,72 @@ describe("proxmox-lxc plugin", () => {
     expect(() => plugin.provision({ workspace_id: "bad", work_dir: "/w" })).toThrow(/CIDR|invalid/);
   });
 
+  it("verifies TLS by default and only disables it when explicitly enabled", () => {
+    // The declared default is what an operator gets without passing the flag.
+    const opt = plugin.options.find((o) => o.flag === "proxmox-insecure-tls")!;
+    expect(opt.default).toBe("false");
+
+    const curlArgs = (overrides: Record<string, unknown>): string[] => {
+      const runs: RunCall[] = [];
+      installMockHost({
+        options: { ...defaultOptions, ...overrides },
+        run: (argv: string[]) => {
+          runs.push({ argv });
+          if (argv[0] === "curl") return apiResponse(argv);
+          if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+          if (argv[0] === "ssh") return sshResponse(argv);
+          return { stdout: "", stderr: "", exit_code: 0 };
+        },
+      });
+      plugin.init();
+      return runs.find((r) => r.argv[0] === "curl")!.argv;
+    };
+
+    // Unset, and explicitly false: certificate validation stays on.
+    expect(curlArgs({ "proxmox-insecure-tls": undefined })).not.toContain("-k");
+    expect(curlArgs({ "proxmox-insecure-tls": false })).not.toContain("-k");
+    // Opt-in only.
+    expect(curlArgs({ "proxmox-insecure-tls": true })).toContain("-k");
+  });
+
+  it("refuses to destroy a container whose configured hostname does not match", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        if (argv[0] === "curl") {
+          // The VMID resolves to a container belonging to another workspace.
+          if (url(argv).indexOf("/config") !== -1) {
+            return { stdout: '{"data":{"hostname":"wsd-someone-else"}}', stderr: "", exit_code: 0 };
+          }
+          return apiResponse(argv);
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+
+    expect(() => plugin.destroyByID("wsd-ws-abc")).toThrow(/refusing to act on container/);
+    // Nothing destructive ran: no stop, no DELETE.
+    const destructive = runs.filter(
+      (r) => r.argv[0] === "curl" && (curlMethod(r.argv) === "DELETE" || url(r.argv).indexOf("/status/stop") !== -1),
+    );
+    expect(destructive).toHaveLength(0);
+  });
+
+  it("rejects a container name that is not a wsd- hostname before destroying", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.destroyByID("--force")).toThrow(/must start with/);
+    expect(runs).toHaveLength(0);
+  });
+
   it("keeps the API token off argv and sends it on stdin", () => {
     const runs: Array<{ argv: string[]; stdin?: string }> = [];
     const token = "root@pam!wsd=super-secret-token";
@@ -381,6 +462,7 @@ describe("proxmox-lxc plugin", () => {
         runs.push({ argv, stdin: opts?.stdin ?? opts?.input });
         if (argv[0] === "curl") return apiResponse(argv);
         if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+        if (argv[0] === "ssh") return sshResponse(argv);
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
@@ -414,6 +496,7 @@ describe("proxmox-lxc plugin", () => {
           return apiResponse(argv);
         }
         if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+        if (argv[0] === "ssh") return sshResponse(argv);
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });
@@ -458,6 +541,7 @@ describe("proxmox-lxc plugin", () => {
           return apiResponse(argv);
         }
         if (argv[0] === "cat") return { stdout: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test key\n", stderr: "", exit_code: 0 };
+        if (argv[0] === "ssh") return sshResponse(argv);
         return { stdout: "", stderr: "", exit_code: 0 };
       },
     });

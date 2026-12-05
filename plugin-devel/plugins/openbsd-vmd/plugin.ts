@@ -283,6 +283,26 @@ function handleFor(vmName: string, ip: string, workDir: string): Handle {
   };
 }
 
+// arpHasAddress reports whether the host's ARP table contains an entry for
+// exactly ip. OpenBSD's `arp -an` prints lines like
+//
+//	? (100.64.1.3) at 00:11:22:33:44:55 on vio0 expires in 1155 seconds
+//
+// A substring test would also match the entry for 100.64.1.30, and the guest
+// address is 100.64.<vmID>.3, so .3 and .30 coexisting is routine — that would
+// let a wait succeed against the wrong guest. Compare the parenthesised field
+// exactly instead.
+function arpHasAddress(stdout: string, ip: string): boolean {
+  const re = /\(([^)]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stdout)) !== null) {
+    if (m[1] === ip) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // waitForSSH polls until the guest at ip answers on SSH, or bootTimeout
 // elapses. It proceeds in three stages so a failure is reported precisely: the
 // address appearing in the ARP table, the TCP port opening, then a real SSH
@@ -301,7 +321,7 @@ function waitForSSH(ip: string): void {
       throw new Error("timed out waiting for " + ip + " to appear in the ARP table");
     }
     const res = host.run(["arp", "-an"]);
-    if (res.exit_code === 0 && str(res.stdout).indexOf(ip) !== -1) {
+    if (res.exit_code === 0 && arpHasAddress(str(res.stdout), ip)) {
       break;
     }
     host.sleep(2000);

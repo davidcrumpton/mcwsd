@@ -12,6 +12,7 @@ const plugin = pluginModule as unknown as {
   options: { flag: string; type: string; default?: string }[];
   provision: (spec: Record<string, unknown>) => Record<string, unknown>;
   init: () => void;
+  destroyByID: (id: string) => void;
   recover: (id: string, workDir: string) => Record<string, unknown>;
   execArgs: (h: { native_id: string }, cmd: string[], wd: string, env: string[], o: { stdin: boolean; root: boolean }) => string[];
   setNetwork: (h: { native_id: string }, enabled: boolean) => void;
@@ -152,5 +153,12 @@ describe("kubernetes plugin", () => {
     const del = runs.find((r) => r.argv.includes("delete") && r.argv.includes("networkpolicy"));
     expect(del).toBeTruthy();
     expect(del!.argv).toContain("--ignore-not-found");
+  });
+
+  it("rejects a pod name that starts with '-' before deleting", () => {
+    const runs: RunCall[] = [];
+    captureHost(runs);
+    expect(() => plugin.destroyByID("--all")).toThrow(/invalid pod name/);
+    expect(runs).toHaveLength(0);
   });
 });

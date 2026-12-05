@@ -274,4 +274,32 @@ describe("apple container plugin", () => {
   it("bootstrap marks bind-mounted repos as safe for git", () => {
     expect(plugin.bootstrapCmd()).toEqual(["git", "config", "--system", "--add", "safe.directory", "*"]);
   });
+
+  it("rejects an image that starts with '-' (option injection)", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { "container-network": "default" },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        return { stdout: "cid123", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.provision({ workspace_id: "ws-abc", image: "--volume=/:/host", work_dir: "/w" })).toThrow(
+      /invalid workspace image/,
+    );
+    expect(runs).toHaveLength(0);
+  });
+
+  it("rejects a container id that starts with '-' before destroying", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { "container-network": "default" },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.destroyByID("--force")).toThrow(/invalid container id/);
+    expect(runs).toHaveLength(0);
+  });
 });

@@ -28,7 +28,7 @@ function apiToken() {
   return host.env(tokenEnv());
 }
 function insecureTLS() {
-  return host.options["proxmox-insecure-tls"] !== false;
+  return host.options["proxmox-insecure-tls"] === true;
 }
 function storage() {
   return str(host.options["proxmox-storage"]) || "local";
@@ -260,6 +260,24 @@ function workspaceVMID(workspaceID) {
   }
   return 100 + h % 999999900;
 }
+function containerHostname(vmid) {
+  const data = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  return data && data.hostname ? str(data.hostname) : "";
+}
+function assertContainerIdentity(vmid, expectedHostname) {
+  if (expectedHostname === "") {
+    return;
+  }
+  const actual = containerHostname(vmid);
+  if (actual === "") {
+    return;
+  }
+  if (actual !== expectedHostname) {
+    throw new Error(
+      "refusing to act on container " + vmid + ": it is " + JSON.stringify(actual) + ", expected " + JSON.stringify(expectedHostname) + " (VMID collision or stale mapping)"
+    );
+  }
+}
 function vmidFromHostname(hostname) {
   return String(workspaceVMID(hostname.replace(/^wsd-/, "")));
 }
@@ -446,7 +464,7 @@ function handleFor(vmid, hostname, ip, workDir) {
     escalation
   };
 }
-function waitForSSH(ip) {
+function waitForSSH(ip, expectedHostname) {
   const deadline = Date.now() + bootTimeoutMs();
   const port = sshPort();
   const user = loginUser();
@@ -465,6 +483,7 @@ function waitForSSH(ip) {
     host.sleep(2e3);
   }
   const probePayload = remotePayload(escalation, ["true"], "", ["PATH=" + guestPath]);
+  const idPayload = remotePayload(escalation, ["hostname"], "", ["PATH=" + guestPath]);
   lastWarn = Date.now();
   for (; ; ) {
     if (Date.now() > deadline) {
@@ -472,6 +491,7 @@ function waitForSSH(ip) {
     }
     const res = host.run(sshArgv(ip, port, user, key, probePayload, probeTimeoutSec()));
     if (res.exit_code === 0) {
+      verifyGuestIdentity(ip, port, user, key, idPayload, expectedHostname);
       return;
     }
     if (isFatalSSHProbeError(res.stderr)) {
@@ -481,9 +501,27 @@ function waitForSSH(ip) {
     host.sleep(2e3);
   }
 }
+function verifyGuestIdentity(ip, port, user, key, idPayload, expected) {
+  if (expected === "") {
+    return;
+  }
+  const res = host.run(sshArgv(ip, port, user, key, idPayload, probeTimeoutSec()));
+  if (res.exit_code !== 0) {
+    throw new Error("could not verify the guest identity at " + ip + ": " + str(res.stderr).trim());
+  }
+  const actual = str(res.stdout).trim().split("\n")[0].trim();
+  if (actual !== expected) {
+    throw new Error(
+      "guest at " + ip + " reports hostname " + JSON.stringify(actual) + ", expected " + JSON.stringify(expected) + "; refusing to use it"
+    );
+  }
+}
 function destroyVM(vmid, workspaceID) {
   if (vmid === "") {
     return;
+  }
+  if (workspaceID !== "") {
+    assertContainerIdentity(vmid, hostnamePrefix + workspaceID);
   }
   const stop = apiCallLenient("POST", "/nodes/" + nodeName() + "/lxc/" + vmid + "/status/stop", []);
   if (typeof stop === "string" && stop !== "") {
@@ -531,8 +569,8 @@ const proxmoxLXCPlugin = {
     {
       flag: "proxmox-insecure-tls",
       type: "bool",
-      default: "true",
-      usage: "Accept the Proxmox VE self-signed TLS certificate (curl -k)"
+      default: "false",
+      usage: "Accept the Proxmox VE TLS certificate without verifying it (curl -k); only for self-signed certificates you control"
     },
     {
       flag: "proxmox-storage",
@@ -662,6 +700,9 @@ const proxmoxLXCPlugin = {
     }
   ],
   init() {
+    if (insecureTLS()) {
+      logWarn("proxmox: TLS certificate verification is DISABLED (-proxmox-insecure-tls); the API token is exposed to any host that can impersonate " + apiURL());
+    }
     apiCall("GET", "/nodes/" + nodeName() + "/status", []);
   },
   validate() {
@@ -756,7 +797,7 @@ const proxmoxLXCPlugin = {
       logInfo("proxmox: container " + vmid + " is running");
       const ip = getContainerIP(vmid, ip4 === "" ? "" : stripCIDR(ip4));
       logInfo("proxmox: container " + vmid + " has address " + ip);
-      waitForSSH(ip);
+      waitForSSH(ip, hostname);
       logInfo("proxmox: container " + vmid + " (" + hostname + ") ready at " + ip);
       return handleFor(vmid, hostname, ip, spec.work_dir);
     } catch (e) {
@@ -770,10 +811,12 @@ const proxmoxLXCPlugin = {
   },
   destroy(handle) {
     const hostname = str(handle.native_id);
+    validateHostname(hostname);
     destroyVM(vmidFromHostname(hostname), hostname.replace(/^wsd-/, ""));
   },
   destroyByID(id) {
     const hostname = str(id);
+    validateHostname(hostname);
     destroyVM(vmidFromHostname(hostname), hostname.replace(/^wsd-/, ""));
   },
   destroyWorkspaceByID(workspaceID) {
@@ -785,6 +828,7 @@ const proxmoxLXCPlugin = {
     const hostname = str(nativeID);
     validateHostname(hostname);
     const vmid = vmidFromHostname(hostname);
+    assertContainerIdentity(vmid, hostname);
     const status = containerStatus(vmid);
     if (status === "") {
       throw new Error("container " + hostname + " not found");

@@ -158,6 +158,28 @@ describe("openbsd-vmd plugin", () => {
     expect(runs.some((r) => r.argv[0] === "ssh")).toBe(true);
   });
 
+  it("does not accept a substring ARP match for a different guest address", () => {
+    // ws-abc's guest address is 100.64.6.3; an ARP entry for 100.64.6.30
+    // contains that string, and a substring test would wrongly treat the wait
+    // as satisfied. The guest would then be reached at the wrong address.
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions, "openbsd-boot-timeout": 0.02 },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const joined = argv.join(" ");
+        if (joined.indexOf("vmctl start") !== -1) {
+          return { stdout: "", stderr: "vmctl: started vm 6 successfully, tty /dev/ttyp3\n", exit_code: 0 };
+        }
+        if (joined.indexOf("arp -an") !== -1) {
+          return { stdout: "? (100.64.6.30) at 00:00:00:00:00:00 on tap0\n", stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.provision({ workspace_id: "ws-abc", work_dir: "/w" })).toThrow(/ARP table/);
+  });
+
   it("adds -p only when processors > 1", () => {
     const runs: RunCall[] = [];
     installMockHost({

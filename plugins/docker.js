@@ -5,6 +5,29 @@ function str(v) {
 function networkName() {
   return str(host.options["docker-network"]) || "bridge";
 }
+const imageRefRE = /^[A-Za-z0-9][A-Za-z0-9._\/:@+-]*$/;
+function validateImage(image) {
+  if (image === "") {
+    throw new Error("workspace image is required");
+  }
+  if (image.length > 512) {
+    throw new Error("workspace image reference is too long (" + image.length + " characters)");
+  }
+  if (!imageRefRE.test(image)) {
+    throw new Error(
+      "invalid workspace image " + JSON.stringify(image) + " (expected a registry/repository:tag reference)"
+    );
+  }
+}
+const containerRefRE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+function validateContainerRef(id) {
+  if (id === "") {
+    throw new Error("container id is required");
+  }
+  if (!containerRefRE.test(id)) {
+    throw new Error("invalid container id " + JSON.stringify(id));
+  }
+}
 const dockerPlugin = {
   name: "docker",
   description: "Docker Engine runtime, driven through the docker CLI",
@@ -27,6 +50,7 @@ const dockerPlugin = {
     }
   },
   provision(spec) {
+    validateImage(spec.image);
     const name = "wsd-" + spec.workspace_id;
     const pull = host.run(["docker", "pull", spec.image]);
     if (pull.exit_code !== 0) {
@@ -58,12 +82,15 @@ const dockerPlugin = {
     return { native_id: id, work_dir: spec.work_dir, username: "root", privilege: "root" };
   },
   destroy(handle) {
+    validateContainerRef(str(handle.native_id));
     host.run(["docker", "rm", "-f", handle.native_id]);
   },
   destroyByID(id) {
+    validateContainerRef(str(id));
     host.run(["docker", "rm", "-f", id]);
   },
   recover(nativeID, workDir) {
+    validateContainerRef(str(nativeID));
     const res = host.run(["docker", "inspect", nativeID]);
     if (res.exit_code !== 0) {
       throw new Error("container " + nativeID + " not found: " + res.stderr);

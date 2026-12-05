@@ -34,6 +34,43 @@ function containerName(workspaceID: string): string {
   return "wsd-" + workspaceID;
 }
 
+// validateImage rejects anything that is not a plain image reference.
+//
+// spec.image is agent-influenced (a per-request env override, or a
+// devcontainer.json committed in the workspace repo, neither of which is
+// validated upstream). It is appended as a positional, but the container CLI
+// parses a leading "-" as an option, so "--volume=/:/host" is consumed as a flag
+// and the next positional shifts into the image slot. Requiring an alphanumeric
+// first character rules out that whole class. Mirrors docker/podman.
+const imageRefRE = /^[A-Za-z0-9][A-Za-z0-9._\/:@+-]*$/;
+
+function validateImage(image: string): void {
+  if (image === "") {
+    throw new Error("workspace image is required");
+  }
+  if (image.length > 512) {
+    throw new Error("workspace image reference is too long (" + image.length + " characters)");
+  }
+  if (!imageRefRE.test(image)) {
+    throw new Error(
+      "invalid workspace image " + JSON.stringify(image) + " (expected a registry/repository:tag reference)",
+    );
+  }
+}
+
+// validateContainerRef guards a container id/name before a destructive
+// `container delete`, where a leading "-" would be parsed as an option.
+const containerRefRE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+function validateContainerRef(id: string): void {
+  if (id === "") {
+    throw new Error("container id is required");
+  }
+  if (!containerRefRE.test(id)) {
+    throw new Error("invalid container id " + JSON.stringify(id));
+  }
+}
+
 const appleContainerPlugin: RuntimePlugin = {
   name: "apple-container",
   description: "Apple OCI containers on macOS, driven through the container CLI",
@@ -61,6 +98,7 @@ const appleContainerPlugin: RuntimePlugin = {
   },
 
   provision(spec: ProvisionSpec): Handle {
+    validateImage(spec.image);
     const name = containerName(spec.workspace_id);
 
     const pull = host.run(["container", "image", "pull", spec.image]);
@@ -107,14 +145,17 @@ const appleContainerPlugin: RuntimePlugin = {
   },
 
   destroy(handle: Handle): void {
+    validateContainerRef(str(handle.native_id));
     host.run(["container", "delete", "--force", handle.native_id]);
   },
 
   destroyByID(id: string): void {
+    validateContainerRef(str(id));
     host.run(["container", "delete", "--force", id]);
   },
 
   recover(nativeID: string, workDir: string): Handle {
+    validateContainerRef(str(nativeID));
     const res = host.run(["container", "inspect", nativeID]);
     if (res.exit_code !== 0) {
       throw new Error("container " + nativeID + " not found: " + res.stderr);

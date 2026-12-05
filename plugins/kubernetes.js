@@ -11,6 +11,15 @@ function kubeconfig() {
 function podName(workspaceID) {
   return "wsd-" + workspaceID;
 }
+const podNameRE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
+function validatePodName(name) {
+  if (name === "") {
+    throw new Error("pod name is required");
+  }
+  if (name.length > 253 || !podNameRE.test(name)) {
+    throw new Error("invalid pod name " + JSON.stringify(name));
+  }
+}
 function kubectlArgs(args) {
   const out = ["kubectl"];
   const kc = kubeconfig();
@@ -159,12 +168,15 @@ const kubernetesPlugin = {
     return { native_id: name, work_dir: spec.work_dir, username: "root", privilege: "root" };
   },
   destroy(handle) {
+    validatePodName(str(handle.native_id));
     host.run(kubectlArgs(["delete", "pod", handle.native_id, "--grace-period=5", "--ignore-not-found"]));
   },
   destroyByID(id) {
+    validatePodName(str(id));
     host.run(kubectlArgs(["delete", "pod", id, "--grace-period=5", "--ignore-not-found"]));
   },
   recover(nativeID, workDir) {
+    validatePodName(str(nativeID));
     const res = host.run(kubectlArgs(["get", "pod", nativeID, "-o", "name"]));
     if (res.exit_code !== 0) {
       throw new Error("pod " + nativeID + " not found: " + res.stderr);

@@ -35,6 +35,22 @@ function podName(workspaceID: string): string {
   return "wsd-" + workspaceID;
 }
 
+// validatePodName guards a pod name before it is passed to kubectl. Pod names
+// are state-fed today, but kubectl parses a leading "-" as a flag, so
+// `delete pod --all` or `exec -it ...` would change meaning. Kubernetes object
+// names are already restricted to this charset, so the check only rejects
+// values that were never a valid name to begin with.
+const podNameRE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
+
+function validatePodName(name: string): void {
+  if (name === "") {
+    throw new Error("pod name is required");
+  }
+  if (name.length > 253 || !podNameRE.test(name)) {
+    throw new Error("invalid pod name " + JSON.stringify(name));
+  }
+}
+
 // kubectlArgs prepends the shared kubeconfig/-n flags. The kubeconfig flag is
 // omitted when empty so kubectl falls back to its own KUBECONFIG resolution.
 function kubectlArgs(args: string[]): string[] {
@@ -211,14 +227,17 @@ const kubernetesPlugin: RuntimePlugin = {
   },
 
   destroy(handle: Handle): void {
+    validatePodName(str(handle.native_id));
     host.run(kubectlArgs(["delete", "pod", handle.native_id, "--grace-period=5", "--ignore-not-found"]));
   },
 
   destroyByID(id: string): void {
+    validatePodName(str(id));
     host.run(kubectlArgs(["delete", "pod", id, "--grace-period=5", "--ignore-not-found"]));
   },
 
   recover(nativeID: string, workDir: string): Handle {
+    validatePodName(str(nativeID));
     const res = host.run(kubectlArgs(["get", "pod", nativeID, "-o", "name"]));
     if (res.exit_code !== 0) {
       throw new Error("pod " + nativeID + " not found: " + res.stderr);

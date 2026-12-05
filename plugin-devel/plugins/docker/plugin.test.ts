@@ -11,6 +11,8 @@ const plugin = pluginModule as unknown as {
   binaries: string[];
   options: { flag: string }[];
   init: () => void;
+  provision: (spec: Record<string, unknown>) => { native_id: string };
+  destroyByID: (id: string) => void;
   recover: (id: string, workDir: string) => { native_id: string; work_dir: string };
   execArgs: (h: unknown, cmd: string[], wd: string, env: string[], o: { stdin: boolean; root: boolean }) => string[];
   setNetwork: (h: { native_id: string }, enabled: boolean) => void;
@@ -95,5 +97,46 @@ describe("docker plugin", () => {
       run: () => ({ stdout: "", stderr: "No such container", exit_code: 1 }),
     });
     expect(() => plugin.recover("gone", "/w")).toThrow(/not found/);
+  });
+
+  it("rejects an image that starts with '-' (option injection)", () => {
+    const runs: string[][] = [];
+    installMockHost({
+      run: (argv: string[]) => {
+        runs.push(argv);
+        return { stdout: "cid123", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.provision({ workspace_id: "ws-abc", image: "--volume=/:/host", work_dir: "/w" })).toThrow(
+      /invalid workspace image/,
+    );
+    // Rejected before any docker command runs, so nothing was pulled or created.
+    expect(runs).toHaveLength(0);
+  });
+
+  it("accepts a normal registry/repository:tag reference", () => {
+    const runs: string[][] = [];
+    installMockHost({
+      run: (argv: string[]) => {
+        runs.push(argv);
+        return { stdout: "cid123", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() =>
+      plugin.provision({ workspace_id: "ws-abc", image: "ghcr.io/acme/dev:24.04", work_dir: "/w" }),
+    ).not.toThrow();
+    expect(runs[0]).toEqual(["docker", "pull", "ghcr.io/acme/dev:24.04"]);
+  });
+
+  it("rejects a container id that starts with '-' before destroying", () => {
+    const runs: string[][] = [];
+    installMockHost({
+      run: (argv: string[]) => {
+        runs.push(argv);
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.destroyByID("--force")).toThrow(/invalid container id/);
+    expect(runs).toHaveLength(0);
   });
 });

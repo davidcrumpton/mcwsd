@@ -29,15 +29,30 @@ export interface CommandResult {
 }
 
 export interface HostIPAM {
+  /** Allocate a pooled address for workspaceID, returned as "addr/prefix".
+   *  THROWS when the pool is exhausted (the Go implementation returns a
+   *  trailing error, which goja surfaces as an exception). Callers must not
+   *  assume this returns "" on failure. */
   allocate(workspaceID: string): string;
+  /** Return an address to the pool. A no-op for a workspace that holds none,
+   *  so it is safe to call unconditionally on the destroy path. */
   release(workspaceID: string): void;
+  /** Record that workspaceID owns addr (used on recover, when the in-memory
+   *  map is empty after a daemon restart). THROWS on a conflicting or invalid
+   *  reservation, like allocate. */
   reserve(workspaceID: string, addr: string): void;
   gateway(): string;
   network(): string;
 }
 
 export interface HostFS {
+  /** Write a file under the per-call scratch root. THROWS on I/O failure.
+   *  The path is always interpreted relative to the scratch root: a leading
+   *  "/" is stripped, so "/etc/passwd" addresses "<scratch>/etc/passwd" and
+   *  never the host file. This is a containment guarantee, not an error. */
   write(path: string, content: string): void;
+  /** Read a file under the per-call scratch root (same path rules as write).
+   *  THROWS when the file is missing or unreadable. */
   read(path: string): string;
 }
 
@@ -47,7 +62,13 @@ export interface Host {
   run(argv: string[], opts?: { stdin?: string; input?: string }): CommandResult;
   /** Sleep for ms milliseconds, honoring request cancellation (throws on cancel). */
   sleep(ms: number): void;
+  /** Emit a log line. Level mapping is level <= 1 -> Warn, 2 -> Info,
+   *  level >= 3 -> Error. There is no debug level: 4 logs at Error, not debug. */
   log(level: number, msg: string): void;
+  /** Read a variable from the DAEMON's environment (os.Getenv). There is no
+   *  per-plugin allow-list, so this can read control-plane secrets; only use it
+   *  for names the operator configured. The same applies to `fetch`'s
+   *  password_env / header_env. */
   env(name: string): string;
   /** Register an undo step: argv is replayed (in reverse) if provision fails. */
   onFail(argv: string[]): void;
@@ -137,9 +158,19 @@ export interface RuntimePlugin {
 
   provision(spec: ProvisionSpec): Handle;
   destroy(handle: Handle): void;
+  /** Remove the resource named by a NATIVE id (a handle.native_id recorded in
+   *  the daemon's state file), e.g. a container id or pod name. */
   destroyByID(id: string): void;
+  /** Remove the resource for a WORKSPACE id. Unlike destroyByID, `id` here is
+   *  an agent-supplied value taken from the `DELETE /workspaces/{id}` path
+   *  segment, so it MUST be validated before it reaches any argv: reject
+   *  anything that is not a plain workspace id (in particular a leading "-",
+   *  which a CLI would parse as an option). */
   destroyWorkspaceByID?(id: string): void;
   recover?(nativeID: string, workDir: string): Handle;
+  /** Remove every resource this plugin owns whose native id is not in `keep`.
+   *  `keep` holds NATIVE ids of live workspaces (not workspace ids), so compare
+   *  it against native ids; anything else you own is an orphan. */
   cleanupOrphans?(keep: string[]): number;
 
   /** Map (handle, cmd, workDir, env) to the host argv that runs cmd. Pure.

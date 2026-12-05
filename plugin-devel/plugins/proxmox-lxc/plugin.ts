@@ -71,8 +71,13 @@ function tokenEnv(): string {
 function apiToken(): string {
   return host.env(tokenEnv());
 }
+// insecureTLS reports whether certificate validation is disabled. It is opt-in:
+// the default is a verified TLS connection, because every request carries a
+// node-administrator API token (H1 in SECURITY_FINDINGS). A daemon that silently
+// accepted any certificate would hand that token to an on-path attacker, so
+// turning this on must be a deliberate operator choice and is logged at startup.
 function insecureTLS(): boolean {
-  return host.options["proxmox-insecure-tls"] !== false;
+  return host.options["proxmox-insecure-tls"] === true;
 }
 function storage(): string {
   return str(host.options["proxmox-storage"]) || "local";
@@ -348,13 +353,21 @@ function apiCallLenient(method: string, path: string, form: Array<[string, strin
   }
 }
 
-// workspaceVMID derives a stable Proxmox VMID (100..999999999) from the
+// workspaceVMID derives a candidate Proxmox VMID (100..999999999) from the
 // workspace ID. It replaces GET /cluster/nextid, whose returned value is not
 // atomic across concurrent provisions: two simultaneous provisions read the
-// same "next free" ID and collide. A deterministic VMID is race-free and makes
-// destroy/recover able to compute the VMID without a list lookup. Collisions
-// are astronomically unlikely over the ~10^9-ID range for workspace counts the
-// daemon can run.
+// same "next free" ID and collide.
+//
+// The modulus does NOT add entropy: h is a 32-bit FNV-1a value, so there are
+// only 2^32 distinct inputs and the collision probability for N workspaces is
+// about N^2/2^33 — roughly 1.2e-4 at 1,000 workspaces and 1.2% at 10,000. That
+// is small but not "astronomically unlikely", and a collision would make
+// destroy/stop/exec address another workspace's container. The hash is
+// therefore treated as a *hint*, never as proof of identity:
+// assertContainerIdentity() compares the container's configured hostname
+// against the expected one before every destructive call and refuses on a
+// mismatch, so a collision degrades to a clean error instead of acting on the
+// wrong container.
 function workspaceVMID(workspaceID: string): number {
   let h = 0x811c9dc5;
   for (let i = 0; i < workspaceID.length; i++) {
@@ -362,6 +375,41 @@ function workspaceVMID(workspaceID: string): number {
     h = (h * 0x01000193) >>> 0;
   }
   return 100 + (h % 999999900);
+}
+
+// containerHostname returns the hostname configured on a container, or "" when
+// the container does not exist (or the API gives no answer). Used to confirm
+// that a VMID still names the container we think it does.
+function containerHostname(vmid: string): string {
+  const data = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  return data && data.hostname ? str(data.hostname) : "";
+}
+
+// assertContainerIdentity refuses to touch a container whose configured
+// hostname is not the expected "wsd-<workspace-id>". This is what makes the
+// 32-bit VMID safe to derive: a collision, a stale VMID, or an operator
+// renumbering can no longer redirect a destructive call to a stranger's
+// container. An absent container ("" hostname) is not an error, so destroy
+// stays idempotent for an already-removed container.
+function assertContainerIdentity(vmid: string, expectedHostname: string): void {
+  if (expectedHostname === "") {
+    return;
+  }
+  const actual = containerHostname(vmid);
+  if (actual === "") {
+    return;
+  }
+  if (actual !== expectedHostname) {
+    throw new Error(
+      "refusing to act on container " +
+        vmid +
+        ": it is " +
+        JSON.stringify(actual) +
+        ", expected " +
+        JSON.stringify(expectedHostname) +
+        " (VMID collision or stale mapping)",
+    );
+  }
 }
 
 // vmidFromHostname returns the VMID for a "wsd-<workspace-id>" hostname.
@@ -603,7 +651,7 @@ function handleFor(vmid: string, hostname: string, ip: string, workDir: string):
 // (which also proves the injected key and login user work). The ARP stage from
 // the vmd plugin is omitted because a remote daemon host is not on the same
 // L2 segment as the container's bridge.
-function waitForSSH(ip: string): void {
+function waitForSSH(ip: string, expectedHostname: string): void {
   const deadline = Date.now() + bootTimeoutMs();
   const port = sshPort();
   const user = loginUser();
@@ -624,8 +672,10 @@ function waitForSSH(ip: string): void {
     host.sleep(2000);
   }
 
-  // Stage 2: a real SSH command must succeed.
+  // Stage 2: a real SSH command must succeed, and the guest must prove it is
+  // the container we asked for before any secret is delivered to it.
   const probePayload = remotePayload(escalation, ["true"], "", ["PATH=" + guestPath]);
+  const idPayload = remotePayload(escalation, ["hostname"], "", ["PATH=" + guestPath]);
   lastWarn = Date.now();
   for (;;) {
     if (Date.now() > deadline) {
@@ -633,6 +683,7 @@ function waitForSSH(ip: string): void {
     }
     const res = host.run(sshArgv(ip, port, user, key, probePayload, probeTimeoutSec()));
     if (res.exit_code === 0) {
+      verifyGuestIdentity(ip, port, user, key, idPayload, expectedHostname);
       return;
     }
     if (isFatalSSHProbeError(res.stderr)) {
@@ -643,11 +694,43 @@ function waitForSSH(ip: string): void {
   }
 }
 
+// verifyGuestIdentity asks the guest for its hostname and compares it to the
+// container name we created. Host-key verification is off (no per-workspace
+// known_hosts exists yet), so this is the compensating control: if another
+// container has claimed this address, or the DHCP-discovered address belongs to
+// something else, the mismatch is caught here — before the handle is returned
+// and before core sends any secret environment variable through it.
+function verifyGuestIdentity(ip: string, port: number, user: string, key: string, idPayload: string, expected: string): void {
+  if (expected === "") {
+    return;
+  }
+  const res = host.run(sshArgv(ip, port, user, key, idPayload, probeTimeoutSec()));
+  if (res.exit_code !== 0) {
+    throw new Error("could not verify the guest identity at " + ip + ": " + str(res.stderr).trim());
+  }
+  const actual = str(res.stdout).trim().split("\n")[0].trim();
+  if (actual !== expected) {
+    throw new Error(
+      "guest at " +
+        ip +
+        " reports hostname " +
+        JSON.stringify(actual) +
+        ", expected " +
+        JSON.stringify(expected) +
+        "; refusing to use it",
+    );
+  }
+}
+
 // destroyVM stops and removes a container by VMID, releasing its pooled IP.
 // It is idempotent: a container that is already stopped or gone is not an error.
 function destroyVM(vmid: string, workspaceID: string): void {
   if (vmid === "") {
     return;
+  }
+  // Never act on a VMID that no longer names this workspace's container.
+  if (workspaceID !== "") {
+    assertContainerIdentity(vmid, hostnamePrefix + workspaceID);
   }
   // Stop first: a running container cannot be removed. Wait for the stop task
   // so the delete below does not race an in-progress stop (which leaves the
@@ -703,8 +786,8 @@ const proxmoxLXCPlugin: RuntimePlugin = {
     {
       flag: "proxmox-insecure-tls",
       type: "bool",
-      default: "true",
-      usage: "Accept the Proxmox VE self-signed TLS certificate (curl -k)",
+      default: "false",
+      usage: "Accept the Proxmox VE TLS certificate without verifying it (curl -k); only for self-signed certificates you control",
     },
     {
       flag: "proxmox-storage",
@@ -835,6 +918,9 @@ const proxmoxLXCPlugin: RuntimePlugin = {
   ],
 
   init(): void {
+    if (insecureTLS()) {
+      logWarn("proxmox: TLS certificate verification is DISABLED (-proxmox-insecure-tls); the API token is exposed to any host that can impersonate " + apiURL());
+    }
     // A harmless privileged query verifies the API endpoint, node, and token.
     apiCall("GET", "/nodes/" + nodeName() + "/status", []);
   },
@@ -958,7 +1044,7 @@ const proxmoxLXCPlugin: RuntimePlugin = {
       const ip = getContainerIP(vmid, ip4 === "" ? "" : stripCIDR(ip4));
       logInfo("proxmox: container " + vmid + " has address " + ip);
 
-      waitForSSH(ip);
+      waitForSSH(ip, hostname);
       logInfo("proxmox: container " + vmid + " (" + hostname + ") ready at " + ip);
 
       return handleFor(vmid, hostname, ip, spec.work_dir);
@@ -980,11 +1066,13 @@ const proxmoxLXCPlugin: RuntimePlugin = {
 
   destroy(handle: Handle): void {
     const hostname = str(handle.native_id);
+    validateHostname(hostname);
     destroyVM(vmidFromHostname(hostname), hostname.replace(/^wsd-/, ""));
   },
 
   destroyByID(id: string): void {
     const hostname = str(id);
+    validateHostname(hostname);
     destroyVM(vmidFromHostname(hostname), hostname.replace(/^wsd-/, ""));
   },
 
@@ -998,6 +1086,9 @@ const proxmoxLXCPlugin: RuntimePlugin = {
     const hostname = str(nativeID);
     validateHostname(hostname);
     const vmid = vmidFromHostname(hostname);
+    // Confirm the VMID still maps to this container before starting it or
+    // handing back a handle that exec will use.
+    assertContainerIdentity(vmid, hostname);
     const status = containerStatus(vmid);
     if (status === "") {
       throw new Error("container " + hostname + " not found");

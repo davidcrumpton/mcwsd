@@ -177,6 +177,16 @@ function handleFor(vmName, ip, workDir) {
     escalation
   };
 }
+function arpHasAddress(stdout, ip) {
+  const re = /\(([^)]+)\)/g;
+  let m;
+  while ((m = re.exec(stdout)) !== null) {
+    if (m[1] === ip) {
+      return true;
+    }
+  }
+  return false;
+}
 function waitForSSH(ip) {
   const deadline = Date.now() + bootTimeoutMs();
   const port = sshPort();
@@ -188,7 +198,7 @@ function waitForSSH(ip) {
       throw new Error("timed out waiting for " + ip + " to appear in the ARP table");
     }
     const res = host.run(["arp", "-an"]);
-    if (res.exit_code === 0 && str(res.stdout).indexOf(ip) !== -1) {
+    if (res.exit_code === 0 && arpHasAddress(str(res.stdout), ip)) {
       break;
     }
     host.sleep(2e3);
