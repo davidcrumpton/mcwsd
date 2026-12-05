@@ -212,6 +212,65 @@ describe("openbsd-vmd plugin", () => {
     expect(() => plugin.provision({ workspace_id: "ws-abc", instance_id: instanceID, work_dir: "/w" })).toThrow(/ARP table/);
   });
 
+  it("accepts the table shape arp -an prints on OpenBSD 7.6 and later", () => {
+    // Observed on OpenBSD 7.9 (openwsd, 2026-12-05): `arp -an` prints a table
+    // under a header, with no parentheses. Matching only the classic
+    // "? (ip) at mac ..." line made every provision wait out the boot timeout
+    // on a guest that was already reachable and already answering SSH.
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions, "openbsd-boot-timeout": 1 },
+      tcpProbe: probeOpen,
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const joined = argv.join(" ");
+        if (joined.indexOf("vmctl start") !== -1) {
+          return { stdout: "", stderr: "vmctl: started vm 6 successfully, tty /dev/ttyp3\n", exit_code: 0 };
+        }
+        if (joined.indexOf("arp -an") !== -1) {
+          return {
+            stdout:
+              "Host                                 Ethernet Address    Netif Expire    Flags\n" +
+              "100.64.6.3                           fe:e1:bb:d1:07:63    tap0 17m0s     \n",
+            stderr: "",
+            exit_code: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    const handle = plugin.provision({ workspace_id: "ws-abc", instance_id: instanceID, work_dir: "/w" });
+    expect(handle.ip).toBe("100.64.6.3");
+  });
+
+  it("does not accept a table-shape entry for a neighbouring address", () => {
+    // Same exactness rule as the classic shape: 100.64.6.30 must not satisfy a
+    // wait for 100.64.6.3 just because it starts with it.
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions, "openbsd-boot-timeout": 0.02 },
+      tcpProbe: probeOpen,
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const joined = argv.join(" ");
+        if (joined.indexOf("vmctl start") !== -1) {
+          return { stdout: "", stderr: "vmctl: started vm 6 successfully, tty /dev/ttyp3\n", exit_code: 0 };
+        }
+        if (joined.indexOf("arp -an") !== -1) {
+          return {
+            stdout:
+              "Host                                 Ethernet Address    Netif Expire    Flags\n" +
+              "100.64.6.30                          fe:e1:bb:d1:07:63    tap0 17m0s     \n",
+            stderr: "",
+            exit_code: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.provision({ workspace_id: "ws-abc", instance_id: instanceID, work_dir: "/w" })).toThrow(/ARP table/);
+  });
+
   it("adds -p only when processors > 1", () => {
     const runs: RunCall[] = [];
     installMockHost({

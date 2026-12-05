@@ -424,20 +424,37 @@ function handleFor(vmName: string, vmID: number, ip: string, workDir: string): H
 }
 
 // arpHasAddress reports whether the host's ARP table contains an entry for
-// exactly ip. OpenBSD's `arp -an` prints lines like
+// exactly ip. `arp -an` prints one of two shapes depending on the OpenBSD
+// version, and both must be understood or the readiness wait silently never
+// succeeds and every provision dies on the boot timeout:
 //
-//	? (100.64.1.3) at 00:11:22:33:44:55 on vio0 expires in 1155 seconds
+//	OpenBSD <= 7.5   ? (100.64.1.3) at 00:11:22:33:44:55 on vio0 expires in 1155 seconds
+//	OpenBSD >= 7.6   100.64.1.3       00:11:22:33:44:55  tap0  17m0s
 //
-// A substring test would also match the entry for 100.64.1.30, and the guest
-// address is 100.64.<vmID>.3, so .3 and .30 coexisting is routine — that would
-// let a wait succeed against the wrong guest. Compare the parenthesised field
-// exactly instead.
+// (the newer form is a table under a "Host  Ethernet Address  Netif  Expire
+// Flags" header, with no parentheses anywhere). A substring test would also
+// match the entry for 100.64.1.30, and the guest address is 100.64.<vmID>.3, so
+// .3 and .30 coexisting is routine — that would let a wait succeed against the
+// wrong guest. Compare the address field exactly in either shape.
 function arpHasAddress(stdout: string, ip: string): boolean {
-  const re = /\(([^)]+)\)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(stdout)) !== null) {
-    if (m[1] === ip) {
+  const lines = stdout.split("\n");
+  for (const line of lines) {
+    if (line.trim() === "") {
+      continue;
+    }
+    // Table shape: the address is the first column. The header row's first
+    // column is "Host", which is never an address we ask for.
+    const fields = line.trim().split(/\s+/);
+    if (fields[0] === ip) {
       return true;
+    }
+    // Classic shape: the address is the only parenthesised field.
+    const re = /\(([^)]+)\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line)) !== null) {
+      if (m[1] === ip) {
+        return true;
+      }
     }
   }
   return false;

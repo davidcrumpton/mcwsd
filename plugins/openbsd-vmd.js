@@ -274,11 +274,21 @@ function handleFor(vmName, vmID, ip, workDir) {
   };
 }
 function arpHasAddress(stdout, ip) {
-  const re = /\(([^)]+)\)/g;
-  let m;
-  while ((m = re.exec(stdout)) !== null) {
-    if (m[1] === ip) {
+  const lines = stdout.split("\n");
+  for (const line of lines) {
+    if (line.trim() === "") {
+      continue;
+    }
+    const fields = line.trim().split(/\s+/);
+    if (fields[0] === ip) {
       return true;
+    }
+    const re = /\(([^)]+)\)/g;
+    let m;
+    while ((m = re.exec(line)) !== null) {
+      if (m[1] === ip) {
+        return true;
+      }
     }
   }
   return false;
