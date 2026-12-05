@@ -44,6 +44,109 @@ func TestDetect_BlankWorkspace(t *testing.T) {
 	}
 }
 
+// TestDetect_EmptyRepositoryIsBlank is the blank-repository regression: a clone
+// of a remote with no commits contains only .git, which used to fall through to
+// the "unknown" detector and tell the agent to go find a build system in a
+// repository that has no files at all.
+func TestDetect_EmptyRepositoryIsBlank(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, ".git/HEAD", "ref: refs/heads/main\n")
+
+	p, err := newDetector().Detect(dir)
+	if err != nil {
+		t.Fatalf("Detect: %v", err)
+	}
+	if p == nil {
+		t.Fatal("Detect returned nil profile")
+	}
+	if p.Language != "blank" {
+		t.Errorf("Language: want %q, got %q", "blank", p.Language)
+	}
+	// The agent must be told the workspace is already a clone, or it will try
+	// to clone the repository it is standing in.
+	if !strings.Contains(p.Notes, "empty") || !strings.Contains(p.Notes, "clone") {
+		t.Errorf("Notes do not describe an empty repository: %q", p.Notes)
+	}
+}
+
+// TestDetect_BlankWorkspaceNotesDifferFromEmptyRepository keeps the two blank
+// cases distinguishable: one has no repository at all, the other is a clone with
+// nothing in it yet.
+func TestDetect_BlankWorkspaceNotesDifferFromEmptyRepository(t *testing.T) {
+	bare := t.TempDir()
+	repo := t.TempDir()
+	writeFile(t, repo, ".git/HEAD", "ref: refs/heads/main\n")
+
+	bareProfile, err := newDetector().Detect(bare)
+	if err != nil {
+		t.Fatalf("Detect(bare): %v", err)
+	}
+	repoProfile, err := newDetector().Detect(repo)
+	if err != nil {
+		t.Fatalf("Detect(repo): %v", err)
+	}
+	if bareProfile.Notes == repoProfile.Notes {
+		t.Fatalf("both blank cases share notes %q", bareProfile.Notes)
+	}
+	if strings.Contains(bareProfile.Notes, "already a clone") {
+		t.Errorf("a workspace with no repository claims to be a clone: %q", bareProfile.Notes)
+	}
+}
+
+func TestHasRepoFiles(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+		want  bool
+	}{
+		{
+			name:  "empty directory has no repo files",
+			setup: func(*testing.T, string) {},
+			want:  false,
+		},
+		{
+			name: "only .git means an empty clone",
+			setup: func(t *testing.T, dir string) {
+				writeFile(t, dir, ".git/HEAD", "ref: refs/heads/main\n")
+			},
+			want: false,
+		},
+		{
+			name: "any other entry counts",
+			setup: func(t *testing.T, dir string) {
+				writeFile(t, dir, ".git/HEAD", "ref: refs/heads/main\n")
+				writeFile(t, dir, ".gitignore", "*.o\n")
+			},
+			want: true,
+		},
+		{
+			name: "an untracked file counts",
+			setup: func(t *testing.T, dir string) {
+				writeFile(t, dir, "main.go", "package main\n")
+			},
+			want: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tt.setup(t, dir)
+			if got := HasRepoFiles(dir); got != tt.want {
+				t.Fatalf("HasRepoFiles = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestHasRepoFiles_UnreadableIsNotAnEmptyRepo makes sure a path we cannot read
+// is never mistaken for an empty repository: that would hand the agent a
+// "blank repository" workspace instead of surfacing the real error.
+func TestHasRepoFiles_UnreadableIsNotAnEmptyRepo(t *testing.T) {
+	if got := HasRepoFiles(filepath.Join(t.TempDir(), "does-not-exist")); !got {
+		t.Fatal("HasRepoFiles reported an unreadable path as having no repo files")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Go
 // ---------------------------------------------------------------------------

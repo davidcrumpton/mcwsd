@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash/fnv"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/davidcrumpton/mcwsd/internal"
 	"github.com/davidcrumpton/mcwsd/internal/capacity"
+	"github.com/davidcrumpton/mcwsd/internal/detect"
 	"github.com/davidcrumpton/mcwsd/internal/gitpush"
 	"github.com/davidcrumpton/mcwsd/internal/jobs"
 	"github.com/davidcrumpton/mcwsd/internal/runtime"
@@ -1273,10 +1275,53 @@ func slugify(s string) string {
 	return out
 }
 
-func cloneRepo(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config) error {
+// cloneRepo clones url into dir. The bool result reports that the remote has no
+// commits at all — an empty repository — in which case the clone still succeeds
+// and leaves a working copy with origin configured but no files in it.
+func cloneRepo(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config) (bool, error) {
 	if err := gitpush.ValidateRepoURL(url); err != nil {
-		return err
+		return false, err
 	}
+	return cloneInto(ctx, dir, url, ref, gitCfg)
+}
+
+// cloneInto is cloneRepo without the URL validation, so the retry behaviour below
+// can be tested against a repository served by a test HTTP server (gitpush's
+// GIT_ALLOW_PROTOCOL deliberately excludes file://, so a local path is not an
+// option even in tests).
+//
+// A requested ref that git cannot find on the remote is ambiguous: it means
+// either "wrong ref on a populated repository" (an error worth reporting) or
+// "any ref at all on an empty one" (a valid empty workspace). git reports both
+// as "Remote branch <ref> not found in upstream origin". The second case is
+// resolved by retrying without --branch: that clone succeeds on an empty remote
+// and yields a working copy with nothing in it, while on a populated remote it
+// brings down the default branch — which proves the ref really was missing, so
+// the original, ref-naming error is the one reported.
+func cloneInto(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config) (bool, error) {
+	empty, err := gitClone(ctx, dir, url, ref, gitCfg)
+	if err == nil || ref == "" || !missingRemoteRef(err) {
+		return empty, err
+	}
+
+	// The retry needs an empty target: the failed clone may have left a partial
+	// directory behind.
+	if resetErr := resetDir(dir); resetErr != nil {
+		return false, err
+	}
+	empty, retryErr := gitClone(ctx, dir, url, "", gitCfg)
+	if retryErr != nil {
+		return false, err
+	}
+	if !empty {
+		return false, err
+	}
+	return true, nil
+}
+
+// gitClone runs git clone once and reports whether the result is an empty
+// repository (no files beyond .git).
+func gitClone(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config) (bool, error) {
 	args := []string{"clone", "--depth", "1"}
 	if ref != "" {
 		args = append(args, "--branch", ref)
@@ -1299,11 +1344,31 @@ func cloneRepo(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config)
 	if err := cmd.Run(); err != nil {
 		output := strings.TrimSpace(out.String())
 		if output == "" {
-			return fmt.Errorf("git %s failed: %w", strings.Join(gitpush.RedactArgs(args), " "), err)
+			return false, fmt.Errorf("git %s failed: %w", strings.Join(gitpush.RedactArgs(args), " "), err)
 		}
-		return fmt.Errorf("git %s failed: %w: %s", strings.Join(gitpush.RedactArgs(args), " "), err, output)
+		return false, fmt.Errorf("git %s failed: %w: %s", strings.Join(gitpush.RedactArgs(args), " "), err, output)
 	}
-	return nil
+	// Cloning an empty remote is a success with a warning on stderr, not a
+	// failure, so the empty case is detected from the result rather than from
+	// the exit status.
+	return !detect.HasRepoFiles(dir), nil
+}
+
+// missingRemoteRef reports whether a clone failed because the requested ref is
+// not on the remote, which is also what git says when the remote has no commits
+// at all.
+func missingRemoteRef(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "not found in upstream origin") ||
+		strings.Contains(msg, "couldn't find remote ref")
+}
+
+// resetDir empties dir so a clone can be retried into it.
+func resetDir(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0o700)
 }
 
 // systemPackageCommands maps a runtime OS (and, for Linux, its base image)

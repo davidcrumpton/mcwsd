@@ -611,12 +611,24 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 
 	// Clone only when a repository was requested. An empty directory is a
 	// supported blank workspace and is detected as such below.
+	blankRepo := false
 	if strings.TrimSpace(spec.RepoURL) != "" {
 		emit("clone", "cloning %s (ref %q)", gitpush.RedactRepoURL(spec.RepoURL), spec.Ref)
-		if err := cloneRepo(ctx, tmpDir, spec.RepoURL, spec.Ref, b.gitPushConfig); err != nil {
+		empty, err := cloneRepo(ctx, tmpDir, spec.RepoURL, spec.Ref, b.gitPushConfig)
+		if err != nil {
 			return nil, fmt.Errorf("failed to clone repo: %w", err)
 		}
-		emit("clone_complete", "clone complete")
+		blankRepo = empty
+		if empty {
+			// A repository with no commits is not a provisioning failure: the
+			// clone succeeded and origin is configured, so the agent can create
+			// the first commit and push it. Report the emptiness instead of
+			// erroring, and let the caller tell the agent (see blank_repo in
+			// the prepare response).
+			emit("blank_repo", "repository %s is empty (no commits); provisioned an empty working copy", gitpush.RedactRepoURL(spec.RepoURL))
+		} else {
+			emit("clone_complete", "clone complete")
+		}
 	} else {
 		emit("blank_workspace", "blank workspace requested (no repository)")
 	}
@@ -826,6 +838,7 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 		Spec:      spec,
 		Profile:   profile,
 		CacheHit:  cacheHit,
+		BlankRepo: blankRepo,
 		OS:        string(handle.OS),
 		WorkDir:   handle.WorkDir,
 		CreatedAt: time.Now(),

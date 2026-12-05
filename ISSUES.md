@@ -33,6 +33,12 @@ When the Workspace Daemon attempts to process a repository with no commits or fi
 
 **Proposed fix:** Clone the empty repository to `/workspace/repo` as normal, and return a JSON response indicating that no files are present such as `blank_repo:1` in the JSON response.  Do not attempt to automatically populate the repository (e.g., by adding a `README.md`).
 
+**Chosen fix (implemented):** The clone is still performed, so `/workspace/repo` is a real clone with `origin` configured and the first commit can be pushed.  Three things were wrong and are now fixed:
+
+1. `cloneRepo` ran `git clone --depth 1 --branch <ref>`, and `mcwsd.py` defaults `ref` to `main`.  An empty remote has no branch at all, so git failed with `fatal: Remote branch main not found in upstream origin` — indistinguishable from a wrong ref on a populated repository.  `cloneInto` now retries without `--branch` on that specific failure; if the retry yields an empty tree the remote is empty (provisioned, `blank_repo`), and if it yields files the ref really is missing, so the original ref-naming error is still returned.
+2. Detection treated a directory containing only `.git` as "unknown", telling the agent to go find a build system in a repository with no files.  `detect.HasRepoFiles` now treats a `.git`-only tree as blank, with notes that say the workspace is already a clone (as opposed to a workspace provisioned without a repository, which keeps the old notes).
+3. The prepare response carries `"blank_repo": true` (also on `internal.Workspace`), and the provision job logs a `blank_repo` stage.  Nothing is auto-populated: no `README.md`, no initial commit.
+
 ### Virtual Machine Provisioning
 
 We should add support for provisioning virtual machines for the purpose of agentic work.  The OpenBSD VMD provisioner already does this so we have an idea of how to do it on OpenBSD.  Perhaps support for any cross platform FOSS hypervisor is a good idea, e.g. QEMU/KVM.  This would allow us to have a BYO provisioner where you make a VM that does what you want.  Virtual machines bring more complexity:  FreeBSD machine with Jails in it??  That is possible but complex to do hence the reason for FreeBSD support for jails.

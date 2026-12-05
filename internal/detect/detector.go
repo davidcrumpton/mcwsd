@@ -29,9 +29,31 @@ func NewDetector() *Detector {
 	return &Detector{}
 }
 
+// HasRepoFiles reports whether dir holds anything besides a .git directory,
+// i.e. whether there is a working copy to inspect. A clone of a repository
+// whose remote has no commits yet contains only .git and therefore has no repo
+// files: there is nothing to detect, even though the directory is a valid
+// working clone.
+//
+// A directory that cannot be read is reported as having files, so an
+// unreadable path is never mistaken for an empty repository.
+func HasRepoFiles(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return true
+	}
+	for _, entry := range entries {
+		if entry.Name() == ".git" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // Detect scans repoPath and returns an EnvironmentProfile based on priority order.
 func (d *Detector) Detect(repoPath string) (*internal.EnvironmentProfile, error) {
-	if entries, err := os.ReadDir(repoPath); err == nil && len(entries) == 0 {
+	if !HasRepoFiles(repoPath) {
 		return d.detectBlank(repoPath)
 	}
 
@@ -406,6 +428,22 @@ func (d *Detector) detectUnknown(repoPath string) (*internal.EnvironmentProfile,
 }
 
 func (d *Detector) detectBlank(repoPath string) (*internal.EnvironmentProfile, error) {
+	// An empty *repository* is blank for detection purposes — there are no
+	// files to inspect — but it is not the same as a workspace created without
+	// a repository: origin is configured, so whatever the agent creates here
+	// can be committed and pushed. Say so, or the agent will look for a way to
+	// clone the repository it is already in.
+	if _, err := os.Stat(filepath.Join(repoPath, ".git")); err == nil {
+		return &internal.EnvironmentProfile{
+			Language:       "blank",
+			Version:        "latest",
+			PackageManager: "none",
+			BaseImage:      genericToolchainImage,
+			Notes: "This repository is empty: it has no commits or files yet. " +
+				"The workspace is already a clone of it, so there is nothing to fetch — " +
+				"create the project files here, then commit and push them.",
+		}, nil
+	}
 	return &internal.EnvironmentProfile{
 		Language:       "blank",
 		Version:        "latest",

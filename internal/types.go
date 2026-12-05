@@ -70,6 +70,14 @@ type Workspace struct {
 	Profile  *EnvironmentProfile `json:"profile"`
 	CacheHit bool                `json:"cache_hit"`
 
+	// BlankRepo reports that a repository was requested and cloned, but the
+	// remote has no commits yet: the workspace is a working clone with origin
+	// configured and an empty working tree. It is not an error, and it is
+	// distinct from a workspace provisioned without any repository at all
+	// (Spec.RepoURL == ""). Agents need it because "no files" would otherwise
+	// look like a failed clone.
+	BlankRepo bool `json:"blank_repo,omitempty"`
+
 	// OS is the operating system of the provisioned runtime (e.g. "linux",
 	// "freebsd", "openbsd", "minix"). It tells the agent which package
 	// manager and binary formats to use when installing tools. It is a

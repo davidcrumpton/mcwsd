@@ -111,6 +111,12 @@ class Tools:
         If `repo_url` is empty, `profile.language` is "blank". Write or create the
         project files first, then inspect them and install only what the project needs.
 
+        If the response has `blank_repo: true`, the repository was cloned but is
+        empty (no commits yet). That is not an error: the workspace is already a
+        clone with `origin` set, so create the files, then commit and push them —
+        do NOT try to clone the repository yourself, and do not report the empty
+        clone as a failure to the user.
+
         :param repo_url: Optional Git URL to clone (https or ssh). Leave empty for a blank workspace.
         :param ref: Branch, tag, or commit to check out. Defaults to "main".
         :param env_overrides: Optional map pinning the environment, e.g.
@@ -125,7 +131,8 @@ class Tools:
             (default True). Set False to block on the initial request.
         :return: JSON string with workspace_id, workspace_token, os, work_dir,
             detected environment profile (including system_package_manager and
-            system_install_command), and cache_hit. The tool stores
+            system_install_command), cache_hit, and blank_repo (present only when
+            the repository is empty). The tool stores
             workspace_token internally and uses it for subsequent
             workspace-scoped calls. `work_dir` is the absolute
             path of the repo inside the workspace (currently "/workspace/repo");

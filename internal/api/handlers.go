@@ -383,8 +383,11 @@ type PrepareResponse struct {
 	WorkDir        string                       `json:"work_dir,omitempty"`
 	Profile        *internal.EnvironmentProfile `json:"profile,omitempty"`
 	CacheHit       bool                         `json:"cache_hit"`
-	JobID          string                       `json:"job_id,omitempty"`
-	Status         string                       `json:"status,omitempty"`
+	// BlankRepo reports that the requested repository is empty (no commits):
+	// the workspace is a valid clone of it with no files yet. Absent otherwise.
+	BlankRepo bool   `json:"blank_repo,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
+	Status    string `json:"status,omitempty"`
 }
 
 func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
@@ -436,6 +439,7 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		WorkDir:        ws.WorkDir,
 		Profile:        ws.Profile,
 		CacheHit:       ws.CacheHit,
+		BlankRepo:      ws.BlankRepo,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1006,6 +1010,7 @@ func (s *Server) prepareResponseFromWorkspace(ws *internal.Workspace) *PrepareRe
 		WorkDir:        ws.WorkDir,
 		Profile:        ws.Profile,
 		CacheHit:       ws.CacheHit,
+		BlankRepo:      ws.BlankRepo,
 	}
 }
 
