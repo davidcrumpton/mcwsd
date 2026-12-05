@@ -823,92 +823,101 @@ const zonesPlugin: RuntimePlugin = {
       }
     }
 
-    if (mode === "shared") {
-      if (ifaceName === "") {
-        throw new Error("zones shared networking requires a data link (-zones-interface)");
-      }
-      validateInterfaceName(ifaceName);
-      if (address === "") {
-        address = globalZonePrimaryIPv4();
-      }
-      validateAddress(address, false);
-      if (router !== "") {
-        validateRouter(router);
-      }
-    } else {
-      if (ifaceName === "") {
-        throw new Error("zones exclusive networking requires an uplink interface (-zones-interface)");
-      }
-      validateInterfaceName(ifaceName);
-      if (address !== "") {
-        validateAddress(address, true);
-        if (router === "") {
-          throw new Error("static exclusive-IP requires a default router (-zones-defrouter)");
-        }
-        validateRouter(router);
-        if (dnsServers().length === 0) {
-          throw new Error("static exclusive-IP requires explicit DNS servers (-zones-dns-servers)");
-        }
-      } else if (router !== "") {
-        throw new Error("zones default router provided without an IPv4 address; omit it for DHCP");
-      }
-    }
-    validateDNSServers();
-
-    if (!isDir(zonepath())) {
-      throw new Error("zones zonepath " + zonepath() + " is not a directory");
-    }
-
-    let workspaceHostDir = "";
-    if (str(spec.workspace_base_path) !== "") {
-      const base = str(spec.workspace_base_path);
-      if (base.indexOf("/") !== 0) {
-        throw new Error("workspace base path " + JSON.stringify(base) + " must be absolute for zones");
-      }
-      workspaceHostDir = base + "/" + str(spec.workspace_id);
-      const mkdir = host.run(["mkdir", "-p", workspaceHostDir]);
-      if (mkdir.exit_code !== 0) {
-        throw new Error("failed to create workspace host directory " + workspaceHostDir + ": " + mkdir.stderr);
-      }
-    }
-    if (str(spec.cache_mount_path) !== "" && str(spec.cache_mount_path).indexOf("/") !== 0) {
-      throw new Error("cache mount path " + JSON.stringify(str(spec.cache_mount_path)) + " must be absolute for zones");
-    }
-
+    // Declared before the try so the handle can still name the VNIC after a
+    // successful provision.
     let vnic = "";
-    if (mode === "exclusive") {
-      vnic = vnicNameForZone(zoneName);
-      ensureVNIC(ifaceName, vnic);
-    }
-    const physical = mode === "exclusive" ? vnic : ifaceName;
-
-    // A previous failed run may have left a partial configuration behind.
-    deleteZoneConfig(zoneName);
-
-    let removeNet = false;
-    let removeFS = false;
-    if (baseZone() !== "") {
-      removeNet = zoneHasResource(baseZone(), "net");
-      removeFS = zoneHasResource(baseZone(), "fs");
-    }
-
-    const config = buildZoneConfig({
-      name: zoneName,
-      zonePath: zonePath,
-      brand: brand(),
-      baseZone: baseZone(),
-      networkMode: mode,
-      physical: physical,
-      address: address,
-      defRouter: router,
-      workDir: str(spec.work_dir),
-      workspaceHostDir: workspaceHostDir,
-      cacheMountPath: str(spec.cache_mount_path),
-      removeNet: removeNet,
-      removeFS: removeFS,
-    });
-
+    // Everything past the allocation can fail, and a failed provision must hand
+    // the pooled address back. The pool lives in core, not in this process, so a
+    // leaked slot is never reclaimed: a caller that sends `pool-size` requests
+    // that fail validation would exhaust the pool permanently and take
+    // provisioning down for every workspace on this daemon. The catch therefore
+    // starts here, not at the zonecfg step, and covers the address/interface
+    // validation and VNIC setup below as well as the install and boot.
     try {
+      if (mode === "shared") {
+        if (ifaceName === "") {
+          throw new Error("zones shared networking requires a data link (-zones-interface)");
+        }
+        validateInterfaceName(ifaceName);
+        if (address === "") {
+          address = globalZonePrimaryIPv4();
+        }
+        validateAddress(address, false);
+        if (router !== "") {
+          validateRouter(router);
+        }
+      } else {
+        if (ifaceName === "") {
+          throw new Error("zones exclusive networking requires an uplink interface (-zones-interface)");
+        }
+        validateInterfaceName(ifaceName);
+        if (address !== "") {
+          validateAddress(address, true);
+          if (router === "") {
+            throw new Error("static exclusive-IP requires a default router (-zones-defrouter)");
+          }
+          validateRouter(router);
+          if (dnsServers().length === 0) {
+            throw new Error("static exclusive-IP requires explicit DNS servers (-zones-dns-servers)");
+          }
+        } else if (router !== "") {
+          throw new Error("zones default router provided without an IPv4 address; omit it for DHCP");
+        }
+      }
+      validateDNSServers();
+
+      if (!isDir(zonepath())) {
+        throw new Error("zones zonepath " + zonepath() + " is not a directory");
+      }
+
+      let workspaceHostDir = "";
+      if (str(spec.workspace_base_path) !== "") {
+        const base = str(spec.workspace_base_path);
+        if (base.indexOf("/") !== 0) {
+          throw new Error("workspace base path " + JSON.stringify(base) + " must be absolute for zones");
+        }
+        workspaceHostDir = base + "/" + str(spec.workspace_id);
+        const mkdir = host.run(["mkdir", "-p", workspaceHostDir]);
+        if (mkdir.exit_code !== 0) {
+          throw new Error("failed to create workspace host directory " + workspaceHostDir + ": " + mkdir.stderr);
+        }
+      }
+      if (str(spec.cache_mount_path) !== "" && str(spec.cache_mount_path).indexOf("/") !== 0) {
+        throw new Error("cache mount path " + JSON.stringify(str(spec.cache_mount_path)) + " must be absolute for zones");
+      }
+
+      if (mode === "exclusive") {
+        vnic = vnicNameForZone(zoneName);
+        ensureVNIC(ifaceName, vnic);
+      }
+      const physical = mode === "exclusive" ? vnic : ifaceName;
+
+      // A previous failed run may have left a partial configuration behind.
+      deleteZoneConfig(zoneName);
+
+      let removeNet = false;
+      let removeFS = false;
+      if (baseZone() !== "") {
+        removeNet = zoneHasResource(baseZone(), "net");
+        removeFS = zoneHasResource(baseZone(), "fs");
+      }
+
+      const config = buildZoneConfig({
+        name: zoneName,
+        zonePath: zonePath,
+        brand: brand(),
+        baseZone: baseZone(),
+        networkMode: mode,
+        physical: physical,
+        address: address,
+        defRouter: router,
+        workDir: str(spec.work_dir),
+        workspaceHostDir: workspaceHostDir,
+        cacheMountPath: str(spec.cache_mount_path),
+        removeNet: removeNet,
+        removeFS: removeFS,
+      });
+
       applyZoneConfig(zoneName, config);
       if (baseZone() !== "") {
         const clone = host.run(escalate(["zoneadm", "-z", zoneName, "clone", "-X", baseZone()]));

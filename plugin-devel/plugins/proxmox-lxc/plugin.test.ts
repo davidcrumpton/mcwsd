@@ -403,6 +403,75 @@ describe("proxmox-lxc plugin", () => {
     expect(probes).toContainEqual({ host: "192.168.1.200", port: 22 });
   });
 
+  it("refuses an agent-supplied address outside the operator's network", () => {
+    // The address becomes the destination of the daemon's ssh call, so an
+    // address the operator never declared is refused before anything is created
+    // or probed.
+    const { calls, probes } = setup({
+      overrides: { "ip-base-network": "192.168.1.200/24", "ip-pool-size": 50 },
+    });
+
+    expect(() =>
+      plugin.provision({ workspace_id: "ws-abc", work_dir: "/w", ip4_address: "10.20.30.40/24" }),
+    ).toThrow(/outside every declared network/);
+    expect(calls).toHaveLength(0);
+    expect(probes).toHaveLength(0);
+  });
+
+  it("refuses an agent-supplied address when no network is declared to check it against", () => {
+    const { calls } = setup();
+
+    expect(() =>
+      plugin.provision({ workspace_id: "ws-abc", work_dir: "/w", ip4_address: "192.168.1.5/24" }),
+    ).toThrow(/no --ip-base-network or --proxmox-ip-address/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("accepts an agent-supplied address inside the declared pool", () => {
+    const { calls } = setup({
+      overrides: { "ip-base-network": "192.168.1.200/24", "ip-pool-size": 50 },
+      http: (o) => {
+        if (pathOf(o.url).indexOf("/lxc/" + vmid + "/config") !== -1) {
+          return {
+            status: 200,
+            headers: {},
+            body: '{"data":{"hostname":"wsd-ws-abc","net0":"name=eth0,bridge=vmbr0,ip=192.168.1.202/24"}}',
+          };
+        }
+        return apiResponse(o);
+      },
+    });
+
+    const handle = plugin.provision({ workspace_id: "ws-abc", work_dir: "/w", ip4_address: "192.168.1.202/24" });
+    expect(handle.ip).toBe("192.168.1.202");
+    const create = findCall(calls, "POST", "/api2/json/nodes/pve1/lxc")!;
+    expect(formOf(create).net0).toBe("name=eth0,bridge=vmbr0,ip=192.168.1.202/24");
+  });
+
+  it("refuses to use a container whose configured address is not the one it would SSH to", () => {
+    // A VMID collision or a stale mapping: Proxmox says this VMID owns a
+    // different address than the one the daemon was about to authenticate to.
+    const { runs } = setup({
+      overrides: { "ip-base-network": "192.168.1.200/24", "ip-pool-size": 50 },
+      http: (o) => {
+        if (pathOf(o.url).indexOf("/lxc/" + vmid + "/config") !== -1) {
+          return {
+            status: 200,
+            headers: {},
+            body: '{"data":{"hostname":"wsd-ws-abc","net0":"name=eth0,bridge=vmbr0,ip=192.168.1.240/24"}}',
+          };
+        }
+        return apiResponse(o);
+      },
+    });
+
+    expect(() =>
+      plugin.provision({ workspace_id: "ws-abc", work_dir: "/w", ip4_address: "192.168.1.202/24" }),
+    ).toThrow(/net0 address/);
+    // The mismatch is caught before ssh(1) is ever pointed at the address.
+    expect(runs.some((r) => r.argv[0] === "ssh")).toBe(false);
+  });
+
   it("destroys a container: stop, delete, and release the pooled IP", () => {
     const { calls } = setup();
     const released: string[] = [];

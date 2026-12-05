@@ -19,6 +19,13 @@ import type { RuntimePlugin, ProvisionSpec, Handle, ExecArgsOptions } from "../.
  * (CIDR) or an address allocated from the shared `ip-base-network`/`ip-pool-size`
  * pool yields a static `net0`; omitting both yields `net0=...,ip=dhcp`.
  *
+ * A per-workspace `ip4_address` in the provision spec is honoured only when it
+ * falls inside one of those operator-declared networks, because that address
+ * becomes the destination of the daemon's ssh(1) call and therefore the place
+ * the workspace's secrets are delivered. With neither option set there is no
+ * network to authorise it against and the request is rejected; the workspace
+ * uses DHCP instead.
+ *
  * Options (the `--proxmox-*` flags):
  *   --proxmox-api-url / --proxmox-node / --proxmox-token-env  API endpoint + auth
  *   --proxmox-insecure-tls                                   accept the self-signed PVE cert
@@ -178,6 +185,84 @@ function isCIDR(addr: string): boolean {
 function stripCIDR(addr: string): string {
   const i = addr.indexOf("/");
   return i >= 0 ? addr.slice(0, i) : addr;
+}
+
+// ipv4ToInt renders a dotted-quad as an unsigned 32-bit integer. Both inputs to
+// ipv4InCIDR are already validated, so this does no checking of its own.
+function ipv4ToInt(addr: string): number {
+  const p = addr.split(".");
+  return (((parseInt(p[0], 10) << 24) | (parseInt(p[1], 10) << 16) | (parseInt(p[2], 10) << 8) | parseInt(p[3], 10)) >>> 0);
+}
+
+// ipv4InCIDR reports whether addr falls inside cidr. Parenthesised because
+// "a & b === c & d" would otherwise parse as "a & (b === c) & d".
+function ipv4InCIDR(addr: string, cidr: string): boolean {
+  const slash = cidr.indexOf("/");
+  if (slash < 0) {
+    return false;
+  }
+  const bits = parseInt(cidr.slice(slash + 1), 10);
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  const net = ipv4ToInt(cidr.slice(0, slash));
+  return ((ipv4ToInt(addr) & mask) >>> 0) === ((net & mask) >>> 0);
+}
+
+// declaredGuestNetworks returns the networks the operator has vouched for: the
+// shared IP pool and the static --proxmox-ip-address. Both come from options,
+// so neither can be chosen by a workspace.
+function declaredGuestNetworks(): string[] {
+  const nets: string[] = [];
+  if (hasIPPool()) {
+    nets.push(ipBaseNetwork());
+  }
+  if (ipAddress() !== "") {
+    nets.push(ipAddress());
+  }
+  return nets;
+}
+
+// validateGuestAddress refuses an agent-supplied spec.ip4_address that does not
+// fall inside a network the operator declared.
+//
+// The address in a provision request is caller-controlled, and it is not inert:
+// it becomes the container's net0 ip, the address host.net.tcpProbe dials, and
+// the address ssh(1) authenticates to with the workspace's injected key and
+// host-key verification off (see assertContainerAddress for the corroborating
+// check). Unconstrained, a workspace could name any host on the container
+// bridge and have the daemon hand it the workspace's credentials. The set of
+// legitimate addresses *is* knowable up front — it is the pool, or the static
+// address — so anything outside it is a bug or an attack, and both are refused.
+//
+// An empty option set means the operator never declared an address space, so
+// there is nothing to authorise against and the request is rejected rather than
+// allowed through on trust.
+function validateGuestAddress(addr: string): void {
+  const ip = stripCIDR(addr);
+  if (!isIPv4(ip)) {
+    throw new Error("invalid container IPv4 address " + JSON.stringify(addr) + " (want address/prefix)");
+  }
+  const nets = declaredGuestNetworks();
+  if (nets.length === 0) {
+    throw new Error(
+      "refusing the requested IPv4 address " +
+        JSON.stringify(addr) +
+        ": this plugin has no --ip-base-network or --proxmox-ip-address to authorise it against, " +
+        "so a per-workspace address cannot be verified (omit ip4_address to use DHCP, " +
+        "or configure the pool)",
+    );
+  }
+  for (const net of nets) {
+    if (ipv4InCIDR(ip, net)) {
+      return;
+    }
+  }
+  throw new Error(
+    "refusing the requested IPv4 address " +
+      JSON.stringify(addr) +
+      ": it is outside every declared network (" +
+      nets.join(", ") +
+      "); a workspace may only name an address from the operator's pool",
+  );
 }
 
 function validateWorkspaceID(id: string): void {
@@ -381,6 +466,72 @@ function assertContainerIdentity(vmid: string, expectedHostname: string): void {
         JSON.stringify(actual) +
         ", expected " +
         JSON.stringify(expectedHostname) +
+        " (VMID collision or stale mapping)",
+    );
+  }
+}
+
+// containerNet0IP returns the static IPv4 address configured in a container's
+// net0 property string ("name=eth0,bridge=vmbr0,ip=10.0.0.5/24,gw=..."), or ""
+// when net0 is DHCP/manual or cannot be read. The value comes from Proxmox over
+// the authenticated API, never from the guest.
+function containerNet0IP(cfg: any): string {
+  if (!cfg || typeof cfg.net0 !== "string") {
+    return "";
+  }
+  const fields = str(cfg.net0).split(",");
+  for (const field of fields) {
+    const eq = field.indexOf("=");
+    if (eq < 0) {
+      continue;
+    }
+    if (field.slice(0, eq).trim() !== "ip") {
+      continue;
+    }
+    const value = field.slice(eq + 1).trim();
+    if (value === "" || value === "dhcp" || value === "manual") {
+      return "";
+    }
+    return stripCIDR(value);
+  }
+  return "";
+}
+
+// assertContainerAddress refuses to hand back a handle whose SSH destination is
+// not the address Proxmox has configured for this VMID.
+//
+// verifyGuestIdentity() cannot carry this weight on its own: it asks the guest
+// to report its own hostname, and the expected value is "wsd-<workspace-id>",
+// which any sshd can echo — an sshd on the wrong host accepts any key, so
+// authentication proves nothing about *which* host answered either. The
+// authoritative statement is Proxmox's own net0 for this VMID, which the
+// workspace cannot write.
+//
+// What this catches: a VMID collision or a stale mapping where the container at
+// this VMID is not the one this provision configured, so the address the daemon
+// is about to connect to belongs to a stranger. It does not catch an attacker
+// that answers ARP for a legitimately-configured address on the same L2 segment;
+// that needs bridge-level port isolation or pinned host keys, neither of which a
+// plugin can arrange. DHCP containers report no static net0 address, so there is
+// nothing to compare — their address came from Proxmox's own /interfaces reply,
+// not from the caller.
+function assertContainerAddress(vmid: string, ip: string): void {
+  if (ip === "") {
+    return;
+  }
+  const cfg = apiCallLenient("GET", "/nodes/" + nodeName() + "/lxc/" + vmid + "/config", []);
+  const declared = containerNet0IP(cfg);
+  if (declared === "") {
+    return;
+  }
+  if (declared !== ip) {
+    throw new Error(
+      "refusing to use container " +
+        vmid +
+        " at " +
+        ip +
+        ": Proxmox has its net0 address as " +
+        JSON.stringify(declared) +
         " (VMID collision or stale mapping)",
     );
   }
@@ -670,11 +821,18 @@ function waitForSSH(ip: string, expectedHostname: string): void {
 }
 
 // verifyGuestIdentity asks the guest for its hostname and compares it to the
-// container name we created. Host-key verification is off (no per-workspace
-// known_hosts exists yet), so this is the compensating control: if another
-// container has claimed this address, or the DHCP-discovered address belongs to
-// something else, the mismatch is caught here — before the handle is returned
-// and before core sends any secret environment variable through it.
+// container name we created.
+//
+// This is a consistency check, not an authenticity proof, and it is deliberately
+// not relied on as one. The expected value is "wsd-<workspace-id>", which is
+// public and which any sshd can echo; and because host-key verification is off
+// (no per-workspace known_hosts exists yet) a rogue sshd accepts the injected
+// key regardless of whether it holds the matching private half, so a successful
+// login says nothing about which host answered either. The check that actually
+// binds the address to this VMID is assertContainerAddress(), which reads net0
+// from Proxmox over the authenticated API — a value the workspace cannot write.
+// What is left here is the cheap in-band sanity check: a container that booted
+// from the wrong template, or a DHCP lease that moved, shows up as a mismatch.
 function verifyGuestIdentity(ip: string, port: number, user: string, key: string, idPayload: string, expected: string): void {
   if (expected === "") {
     return;
@@ -940,10 +1098,18 @@ const proxmoxLXCPlugin: RuntimePlugin = {
 
     // Resolve the address: per-workspace, then explicit option, then the
     // shared pool, then DHCP (mirrors the FreeBSD jail plugin precedence).
-    let ip4 = str(spec.ip4_address) !== "" ? str(spec.ip4_address) : ipAddress();
+    const specIP4 = str(spec.ip4_address);
+    let ip4 = specIP4 !== "" ? specIP4 : ipAddress();
     let gw = gateway();
     if (ip4 !== "" && !isCIDR(ip4)) {
       throw new Error("invalid container IPv4 address " + JSON.stringify(ip4) + " (want address/prefix)");
+    }
+    // A per-workspace address is caller-controlled and becomes the address the
+    // daemon probes and then authenticates to, so it must be one the operator
+    // declared. This runs before the pool is touched, so a rejected request
+    // never consumes a slot.
+    if (specIP4 !== "") {
+      validateGuestAddress(specIP4);
     }
     if (gw !== "" && !isIPv4(gw)) {
       throw new Error("invalid container gateway " + JSON.stringify(gw));
@@ -1027,6 +1193,10 @@ const proxmoxLXCPlugin: RuntimePlugin = {
 
       const ip = getContainerIP(vmid, ip4 === "" ? "" : stripCIDR(ip4));
       logInfo("proxmox: container " + vmid + " has address " + ip);
+
+      // Confirm Proxmox agrees this VMID owns that address before the daemon
+      // authenticates to it and hands the handle back to core.
+      assertContainerAddress(vmid, ip);
 
       waitForSSH(ip, hostname);
       logInfo("proxmox: container " + vmid + " (" + hostname + ") ready at " + ip);

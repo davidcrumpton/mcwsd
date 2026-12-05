@@ -299,6 +299,89 @@ describe("zones plugin", () => {
     expect(ipam.release).toHaveBeenCalledWith("zfail");
   });
 
+  // The test above fails at `zoneadm boot`, which is inside the try. The two
+  // below fail *before* it — in the address/interface validation that sits
+  // between ipam.allocate() and the zonecfg step — which is the region where a
+  // throw used to leak the pooled address permanently.
+  it("returns the pooled address when an agent-supplied interface fails validation", () => {
+    const ipam = {
+      allocate: vi.fn(() => "192.168.1.202/24"),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    installMockHost({
+      options: {
+        ...defaultOptions,
+        "zones-ip-address": "",
+        "ip-base-network": "192.168.1.200/24",
+        "ip-pool-size": 50,
+      },
+      run: () => ({ stdout: "", stderr: "", exit_code: 0 }),
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+
+    expect(() =>
+      plugin.provision({ workspace_id: "ziface", work_dir: "/workspace/repo", interface: "net 0" }),
+    ).toThrow(/invalid zones network interface/);
+    expect(ipam.allocate).toHaveBeenCalledWith("ziface");
+    expect(ipam.release).toHaveBeenCalledWith("ziface");
+  });
+
+  it("returns the pooled address when the workspace host directory is rejected after allocation", () => {
+    const ipam = {
+      allocate: vi.fn(() => "192.168.1.202/24"),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    installMockHost({
+      options: {
+        ...defaultOptions,
+        "zones-ip-address": "",
+        "ip-base-network": "192.168.1.200/24",
+        "ip-pool-size": 50,
+      },
+      run: () => ({ stdout: "", stderr: "", exit_code: 0 }),
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+
+    expect(() =>
+      plugin.provision({ workspace_id: "zbase", work_dir: "/workspace/repo", workspace_base_path: "relative/path" }),
+    ).toThrow(/must be absolute for zones/);
+    expect(ipam.allocate).toHaveBeenCalledWith("zbase");
+    expect(ipam.release).toHaveBeenCalledWith("zbase");
+  });
+
+  it("does not release an address it never allocated", () => {
+    const ipam = {
+      allocate: vi.fn(() => "192.168.1.202/24"),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    installMockHost({
+      options: {
+        ...defaultOptions,
+        "zones-ip-address": "",
+        "ip-base-network": "192.168.1.200/24",
+        "ip-pool-size": 50,
+      },
+      run: () => ({ stdout: "", stderr: "", exit_code: 0 }),
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+
+    // A failure before the allocation must not touch the pool at all.
+    expect(() => plugin.provision({ workspace_id: "ws bad", work_dir: "/workspace/repo" })).toThrow(
+      /invalid workspace id/,
+    );
+    expect(ipam.allocate).not.toHaveBeenCalled();
+    expect(ipam.release).not.toHaveBeenCalled();
+  });
+
   it("surfaces an exhausted pool instead of silently reusing an address", () => {
     // allocate() throwing is the only signal that the pool is full. A plugin
     // that swallowed it would hand two workspaces the same address.
