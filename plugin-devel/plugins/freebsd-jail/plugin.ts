@@ -324,23 +324,52 @@ function validateTemplate(): void {
 
 // --- jib / VNET helpers ---
 
-// fnv1a32 is a stable 32-bit hash; goja has no crypto, and jib names only need
-// stability + uniqueness on one daemon, not cryptographic strength (matching
-// the kubernetes plugin's workspaceKey substitution for the native sha256).
+// --- stable host-visible identifiers ---------------------------------------
+//
+// fnv1a32 is FNV-1a performed exactly. The original port wrote
+// `h = (h * 0x01000193) >>> 0`, which is not FNV-1a at all: the product of a
+// 32-bit h and the 24-bit prime reaches 2^56, past float64's 53-bit mantissa,
+// so the low bits were rounded away (for h = 0xffffffff the exact product ends
+// in ...677, the float64 version in ...680 — every input differed).
+// Math.imul does the 32-bit multiply exactly.
 function fnv1a32(s: string, seed: number): number {
   let h = seed >>> 0;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
-    h = (h * 0x01000193) >>> 0;
+    h = Math.imul(h, 0x01000193) >>> 0;
   }
-  return h;
+  return h >>> 0;
 }
 
+// fmix32 is the murmur3 finaliser. Raw FNV state has weak low bits, so taking a
+// prefix of it keeps a biased subset; avalanching first makes every prefix
+// usable, which is what lets the digest be truncated safely.
+function fmix32(h: number): number {
+  h = h >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+function hex8(n: number): string {
+  return ("00000000" + n.toString(16)).slice(-8);
+}
+
+// stableDigest40 returns 10 hex characters (40 bits). The width is fixed by its
+// main consumer, not chosen: jib(8) prefixes "e0b_" to this suffix and
+// IFNAMSIZ-1 caps a FreeBSD interface name at 15 characters, so the suffix can
+// be at most 11 — one letter plus 10 hex. At 10,000 workspaces a 40-bit suffix
+// collides with probability ~4.6e-5 (N^2/2^41). It cannot be widened without a
+// different interface naming scheme, so the mixing is made exact and avalanched
+// instead of truncating raw FNV state.
 function stableDigest40(s: string): string {
-  const a = fnv1a32(s, 0x811c9dc5);
-  const b = fnv1a32(s, 0xdeadbeef);
-  const hex = ("00000000" + a.toString(16)).slice(-8) + ("00000000" + b.toString(16)).slice(-8);
-  return hex.slice(0, 10);
+  const a = fmix32(fnv1a32(s, 0x811c9dc5));
+  const b = fmix32(fnv1a32(s, 0x9e3779b9) ^ a);
+  // 8 hex from a plus 2 from b: 40 bits of avalanched state.
+  return (hex8(a) + hex8(b)).slice(0, 10);
 }
 
 // jibNameForJail derives a stable interface suffix. jib prefixes it with
@@ -418,6 +447,9 @@ function copyHostResolvConf(jailRoot: string): void {
 
 // unmountJailRoot best-effort force-unmounts filesystems a partially started
 // jail may have mounted beneath jailRoot. It never throws: cleanup proceeds.
+// unmountJailRoot force-unmounts the jail's nullfs mounts before the jail
+// directory is removed. The list is fixed and each path is existence-checked,
+// so this only ever unmounts mount points this plugin created.
 function unmountJailRoot(jailRoot: string): void {
   const mounts = [
     jailRoot + "/workspace/repo",
@@ -425,7 +457,6 @@ function unmountJailRoot(jailRoot: string): void {
     jailRoot + "/tmp",
     jailRoot + "/dev",
   ];
-  host.run(["mount"]);
   for (const mp of mounts) {
     if (!pathExists(mp)) continue;
     host.run(escalate(["umount", "-f", mp]));
@@ -714,7 +745,7 @@ const freebsdJailPlugin: RuntimePlugin = {
   os: "freebsd",
   isolation: "jail",
   binaries: [
-    "jail", "jexec", "jls", "tar", "chroot", "umount", "mount", "rm", "mkdir",
+    "jail", "jexec", "jls", "tar", "chroot", "umount", "rm", "mkdir",
     "chmod", "chown", "cat", "test", "ls", "tee", "cp", "fetch",
     "mdo", "sudo", "doas",
   ],

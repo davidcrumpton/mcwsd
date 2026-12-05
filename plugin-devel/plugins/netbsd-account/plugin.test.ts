@@ -102,6 +102,41 @@ describe("netbsd-account plugin", () => {
     expect(payload).not.toContain("/workspace/repo/foo.txt");
   });
 
+  it("does not widen a path that escapes the workspace root (L4)", () => {
+    // remapPath used to splice the remainder onto the home directory verbatim,
+    // so "/workspace/../../etc/passwd" became "<home>/../../etc/passwd" — i.e.
+    // /etc/passwd relative to the account's home. The remap must never produce
+    // a path wider than the one it was given.
+    installMockHost({ options: hostOptions });
+    const escaping = "/workspace/../../etc/passwd";
+    const argv = plugin.execArgs(
+      { username: account, home },
+      ["cat", escaping],
+      "",
+      [],
+      { stdin: false, root: true },
+    );
+    const payload = argv[5];
+    expect(payload).not.toContain(home + "/../");
+    expect(payload).not.toContain(home + "/../../etc/passwd");
+    // Left untranslated rather than rewritten into something outside home.
+    expect(payload).toContain(escaping);
+  });
+
+  it("normalises a '..' that stays inside the workspace root (L4)", () => {
+    installMockHost({ options: hostOptions });
+    const argv = plugin.execArgs(
+      { username: account, home },
+      ["cat", "/workspace/repo/sub/../foo.txt"],
+      "",
+      [],
+      { stdin: false, root: true },
+    );
+    const payload = argv[5];
+    expect(payload).toContain(home + "/repo/foo.txt");
+    expect(payload).not.toContain("..");
+  });
+
   it("ignores opts.root and never escalates the workspace to root", () => {
     installMockHost({ options: hostOptions });
     const asUser = plugin.execArgs({ username: account, home }, ["id"], "/workspace/repo", [], { stdin: false, root: false });
@@ -260,6 +295,41 @@ describe("netbsd-account plugin", () => {
     // orphan are destroyed, and the unrelated "someone" account is untouched.
     expect(runs[1]).toEqual(["sudo", "userdel", "-r", "ws-fffffffff"]);
     expect(runs[4]).toEqual(["sudo", "userdel", "-r", "ac-ffffffffffff"]);
+  });
+
+  it("with an empty keep set removes every workspace account and nothing else", () => {
+    // The dangerous case: an empty keep set must not degrade into "keep
+    // nothing" for real accounts. accountNameRE is the only thing standing
+    // between this walk of /etc/passwd and a real user's home directory.
+    const passwd = [
+      "root:x:0:0:Charlie &:/root:/bin/sh",
+      "daemon:x:1:1::/:/sbin/nologin",
+      "someone:x:1003:1003::/home/someone:/bin/sh",
+      "ws-0123456789ab:x:1001:1001::/home/ws-0123456789ab:/sbin/nologin",
+      "ac-ffffffffffff:x:1002:1002::/home/ac-ffffffffffff:/sbin/nologin",
+      // Shapes that look close to ours but must not match.
+      "ac-XYZ:x:1004:1004::/home/ac-XYZ:/bin/sh",
+      "ws-short:x:1005:1005::/home/ws-short:/bin/sh",
+      "ac-0123456789abc:x:1006:1006::/home/ac-0123456789abc:/bin/sh",
+    ].join("\n");
+
+    const runs: string[][] = [];
+    installMockHost({
+      options: hostOptions,
+      run: (argv: string[]) => {
+        runs.push(argv);
+        if (argv[0] === "cat") return { stdout: passwd, stderr: "", exit_code: 0 };
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+
+    expect(plugin.cleanupOrphans([])).toBe(2);
+
+    const deleted = runs.filter((r) => r[1] === "userdel").map((r) => r[3]);
+    expect(deleted).toEqual(["ws-0123456789ab", "ac-ffffffffffff"]);
+    for (const safe of ["root", "daemon", "someone", "ac-XYZ", "ws-short", "ac-0123456789abc"]) {
+      expect(deleted).not.toContain(safe);
+    }
   });
 
   it("no longer exports destroyWorkspaceByID", () => {

@@ -251,15 +251,26 @@ function fnv1a32(s, seed) {
   let h = seed >>> 0;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
-    h = h * 16777619 >>> 0;
+    h = Math.imul(h, 16777619) >>> 0;
   }
-  return h;
+  return h >>> 0;
+}
+function fmix32(h) {
+  h = h >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 2246822507) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 3266489909) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+function hex8(n) {
+  return ("00000000" + n.toString(16)).slice(-8);
 }
 function stableDigest40(s) {
-  const a = fnv1a32(s, 2166136261);
-  const b = fnv1a32(s, 3735928559);
-  const hex = ("00000000" + a.toString(16)).slice(-8) + ("00000000" + b.toString(16)).slice(-8);
-  return hex.slice(0, 10);
+  const a = fmix32(fnv1a32(s, 2166136261));
+  const b = fmix32(fnv1a32(s, 2654435769) ^ a);
+  return (hex8(a) + hex8(b)).slice(0, 10);
 }
 function jibNameForJail(jailName) {
   let name = jailName;
@@ -331,7 +342,6 @@ function unmountJailRoot(jailRoot) {
     jailRoot + "/tmp",
     jailRoot + "/dev"
   ];
-  host.run(["mount"]);
   for (const mp of mounts) {
     if (!pathExists(mp)) continue;
     host.run(escalate(["umount", "-f", mp]));
@@ -577,7 +587,6 @@ const freebsdJailPlugin = {
     "tar",
     "chroot",
     "umount",
-    "mount",
     "rm",
     "mkdir",
     "chmod",

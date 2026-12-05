@@ -27,13 +27,30 @@ function kubectlArgs(args) {
   out.push("-n", namespace());
   return out.concat(args);
 }
-function workspaceKey(name) {
-  let h = 2166136261;
-  for (let i = 0; i < name.length; i++) {
-    h ^= name.charCodeAt(i);
-    h = h * 16777619 >>> 0;
+function fnv1a32(s, seed) {
+  let h = seed >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
   }
-  return ("00000000" + h.toString(16)).slice(-8);
+  return h >>> 0;
+}
+function fmix32(h) {
+  h = h >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 2246822507) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 3266489909) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+function hex8(n) {
+  return ("00000000" + n.toString(16)).slice(-8);
+}
+function workspaceKey(name) {
+  const a = fmix32(fnv1a32(name, 2166136261));
+  const b = fmix32(fnv1a32(name, 2654435769) ^ a);
+  return hex8(a) + hex8(b);
 }
 function quoteArg(arg) {
   if (arg === "") {

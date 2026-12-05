@@ -109,7 +109,9 @@ describe("kubernetes plugin", () => {
     expect(manifest.kind).toBe("Pod");
     expect(manifest.apiVersion).toBe("v1");
     expect(manifest.metadata.name).toBe("wsd-ws-123");
-    expect(manifest.metadata.labels["wsd.io/workspace-key"]).toMatch(/^[0-9a-f]{8}$/);
+    // 64 bits (16 hex), not the old 32: a collision in this label applies one
+    // workspace's NetworkPolicy to another workspace's pod. See L3.
+    expect(manifest.metadata.labels["wsd.io/workspace-key"]).toMatch(/^[0-9a-f]{16}$/);
     expect(manifest.spec.restartPolicy).toBe("Never");
     expect(manifest.spec.containers[0].image).toBe("alpine:latest");
     expect(manifest.spec.containers[0].command).toEqual(["sleep", "infinity"]);
@@ -153,6 +155,56 @@ describe("kubernetes plugin", () => {
     const del = runs.find((r) => r.argv.includes("delete") && r.argv.includes("networkpolicy"));
     expect(del).toBeTruthy();
     expect(del!.argv).toContain("--ignore-not-found");
+  });
+
+  it("gives two workspaces distinct workspace-key labels (L3)", () => {
+    // The workspace-key label is what binds a pod to its NetworkPolicy. A
+    // collision applies one workspace's ingress/egress rules to another's pod,
+    // so the two keys must differ — and each must be stable across calls, or
+    // recover/destroy would target a policy that no longer matches.
+    const keysFor = (id: string): { key: string; policyName: string } => {
+      const runs: RunCall[] = [];
+      captureHost(runs);
+      plugin.setNetwork({ native_id: id }, false);
+      const apply = runs.find((r) => r.argv.includes("apply"));
+      expect(apply).toBeTruthy();
+      const policy = JSON.parse(apply!.stdin!);
+      return {
+        key: policy.spec.podSelector.matchLabels["wsd.io/workspace-key"],
+        policyName: policy.metadata.name,
+      };
+    };
+
+    const a = keysFor("wsd-ws-aaaa11112222");
+    const b = keysFor("wsd-ws-aaaa11112223");
+    expect(a.key).toMatch(/^[0-9a-f]{16}$/);
+    expect(a.key).not.toBe(b.key);
+    expect(a.policyName).not.toBe(b.policyName);
+
+    // Stable: same id, same key.
+    const again = keysFor("wsd-ws-aaaa11112222");
+    expect(again.key).toBe(a.key);
+  });
+
+  it("declares every binary its own paths invoke", () => {
+    // Run a provision with the allow-list enforced: the double throws on any
+    // argv[0] the plugin did not declare, so this fails if a path reaches for
+    // an undeclared tool.
+    installMockHost({
+      binaries: plugin.binaries,
+      options: { "kubernetes-namespace": "default", "kubernetes-kubeconfig": "" },
+      run: (argv: string[]) => {
+        if (argv.includes("jsonpath={.status.phase}")) {
+          return { stdout: "Running\n", stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() =>
+      plugin.provision({ workspace_id: "ws-123", image: "alpine", work_dir: "/w" }),
+    ).not.toThrow();
+    expect(() => plugin.setNetwork({ native_id: "wsd-ws-123" }, false)).not.toThrow();
+    expect(() => plugin.destroyByID("wsd-ws-123")).not.toThrow();
   });
 
   it("rejects a pod name that starts with '-' before deleting", () => {

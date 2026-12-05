@@ -590,6 +590,15 @@ const openbsdVMDPlugin: RuntimePlugin = {
       if (name.indexOf(vmNamePrefix) !== 0 || keepSet[name]) {
         continue;
       }
+      // `name` is `ls` output, not a value we generated. Validate it with the
+      // same rules destroy() uses before it becomes an rm -rf path and a vmctl
+      // argument, so this path cannot be weaker than its sibling.
+      try {
+        validateVMName(name);
+      } catch (e) {
+        host.log(1, "openbsd-vmd: skipping unparseable directory name " + JSON.stringify(name) + " in " + root);
+        continue;
+      }
       // Not one of ours (no per-workspace disk); leave it alone.
       if (host.run(["test", "-f", root + "/" + name + "/" + diskFileName]).exit_code !== 0) {
         continue;

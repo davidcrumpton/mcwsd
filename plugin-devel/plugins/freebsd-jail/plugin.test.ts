@@ -227,6 +227,26 @@ describe("freebsd-jail plugin", () => {
     expect(released).toContain("ws-abc");
   });
 
+  it("never runs bare 'mount' during destroy (L2)", () => {
+    // unmountJailRoot used to call host.run(["mount"]) and discard the output.
+    // Nothing read it, so it was a privileged no-op on every destroy; "mount"
+    // was in the binaries allow-list only for that line.
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.destroyByID("wsd-ws-abc");
+    expect(runs.some((r) => r.argv[0] === "mount")).toBe(false);
+    expect(plugin.binaries).not.toContain("mount");
+    // umount is still there — that is the call that does the work.
+    expect(plugin.binaries).toContain("umount");
+    expect(runs.some((r) => r.argv.includes("umount"))).toBe(true);
+  });
+
   it("recovers a jail and reserves its recorded IP", () => {
     const reserved: Array<[string, string]> = [];
     installMockHost({

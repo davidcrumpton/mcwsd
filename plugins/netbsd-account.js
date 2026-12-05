@@ -54,14 +54,36 @@ function isBenignGroupError(stderr) {
   const s = str(stderr).toLowerCase();
   return s.indexOf("no such group") !== -1 || s.indexOf("does not exist") !== -1;
 }
+function cleanRelative(rel) {
+  const out = [];
+  const parts = rel.split("/");
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (out.length === 0) return null;
+      out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  return out.join("/");
+}
 function remapPath(p, home) {
   if (p === workspacePrefix) {
     return home;
   }
-  if (p.indexOf(workspacePrefix + "/") === 0) {
-    return home + p.slice(workspacePrefix.length);
+  if (p.indexOf(workspacePrefix + "/") !== 0) {
+    return p;
   }
-  return p;
+  const rel = cleanRelative(p.slice(workspacePrefix.length));
+  if (rel === null) {
+    return p;
+  }
+  if (rel === "") {
+    return home;
+  }
+  return home + "/" + rel;
 }
 function quoteArg(arg) {
   if (arg === "") {

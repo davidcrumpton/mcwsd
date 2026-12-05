@@ -287,4 +287,34 @@ describe("openbsd-vmd plugin", () => {
     const removed = plugin.cleanupOrphans(["wsd-live"]);
     expect(removed).toBe(1);
   });
+
+  it("refuses to rm -rf an ls field that is not a valid VM name (L1)", () => {
+    // `ls -1` output is host state, not a value this plugin generated. destroy()
+    // validates the name before it becomes an rm -rf path and a vmctl argument;
+    // cleanupOrphans must apply the same rule rather than trusting the listing.
+    // Each of these starts with "wsd-" (so the prefix filter passes) but fails
+    // validateVMName, and must therefore be skipped untouched.
+    const hostile = ["wsd-..", "wsd-a b", "wsd-x;rm", "wsd-$HOME"];
+    const runs: string[][] = [];
+    installMockHost({
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push(argv);
+        const joined = argv.join(" ");
+        if (joined === "ls -1 /var/wsd/vms/openbsd") {
+          // A newline-separated listing, as `ls -1` produces.
+          return { stdout: hostile.join("\n") + "\n", stderr: "", exit_code: 0 };
+        }
+        // Claim every candidate looks like one of ours, so only the name
+        // validation can stop the removal.
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+
+    expect(plugin.cleanupOrphans([])).toBe(0);
+
+    const joined = runs.map((r) => r.join(" "));
+    expect(joined.some((c) => c.indexOf("rm -rf") !== -1)).toBe(false);
+    expect(joined.some((c) => c.indexOf("vmctl stop") !== -1)).toBe(false);
+  });
 });

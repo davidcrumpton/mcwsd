@@ -298,4 +298,76 @@ describe("zones plugin", () => {
     expect(() => plugin.provision({ workspace_id: "zfail", work_dir: "/workspace/repo" })).toThrow();
     expect(ipam.release).toHaveBeenCalledWith("zfail");
   });
+
+  it("surfaces an exhausted pool instead of silently reusing an address", () => {
+    // allocate() throwing is the only signal that the pool is full. A plugin
+    // that swallowed it would hand two workspaces the same address.
+    const ipam = {
+      allocate: vi.fn(() => {
+        throw new Error("ip pool exhausted");
+      }),
+      release: vi.fn(),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+    const runs: RunCall[] = [];
+    installMockHost({
+      options: { ...defaultOptions, "zones-ip-address": "", "ip-base-network": "192.168.1.200/24", "ip-pool-size": 1 },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+
+    expect(() => plugin.provision({ workspace_id: "ws-full", work_dir: "/workspace/repo" })).toThrow(/exhausted/);
+    // Nothing was created, so nothing needs releasing, and no zonecfg ran.
+    expect(ipam.release).not.toHaveBeenCalled();
+    const joined = runs.map((r) => r.argv.join(" "));
+    expect(joined.some((c) => c.indexOf("zonecfg") !== -1)).toBe(false);
+  });
+
+  it("completes a full provision/destroy cycle poolSize+1 times", () => {
+    // Every destroy must release, or the pool drains and the (poolSize+1)th
+    // provision fails. This is the end-to-end shape of the H2 defect.
+    const poolSize = 3;
+    const free: string[] = [];
+    for (let i = 0; i < poolSize; i++) {
+      free.push("192.168.1." + (200 + i) + "/24");
+    }
+    const ipam = {
+      allocate: vi.fn(() => {
+        const addr = free.shift();
+        if (!addr) throw new Error("ip pool exhausted");
+        return addr;
+      }),
+      release: vi.fn((_id: string) => {
+        free.push("192.168.1." + (200 + free.length) + "/24");
+      }),
+      reserve: vi.fn(),
+      gateway: vi.fn(() => "192.168.1.1"),
+      network: vi.fn(() => "192.168.1.0/24"),
+    };
+
+    for (let i = 0; i < poolSize + 1; i++) {
+      const id = "ws-cycle" + i;
+      const zoneName = "wsd-" + id;
+      installMockHost({
+        options: { ...defaultOptions, "zones-ip-address": "", "ip-base-network": "192.168.1.200/24", "ip-pool-size": poolSize },
+        run: (argv: string[]) => {
+          const eff = argv[0] === "pfexec" ? argv.slice(1) : argv;
+          if (eff[0] === "zoneadm" && eff[1] === "list") {
+            return { stdout: "0:global:running:/::ipkg:shared\n1:" + zoneName + ":running:/x:u:ipkg:shared\n", stderr: "", exit_code: 0 };
+          }
+          return { stdout: "", stderr: "", exit_code: 0 };
+        },
+      });
+      (globalThis as unknown as { host: { ipam: unknown } }).host.ipam = ipam;
+      expect(() => plugin.provision({ workspace_id: id, work_dir: "/workspace/repo" })).not.toThrow();
+      plugin.destroyByID(zoneName);
+    }
+    expect(ipam.allocate).toHaveBeenCalledTimes(poolSize + 1);
+    expect(ipam.release).toHaveBeenCalledTimes(poolSize + 1);
+  });
 });

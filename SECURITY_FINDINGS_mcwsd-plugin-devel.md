@@ -25,10 +25,11 @@ and opaque.
 
 ## Fix status (updated 2026-12-05)
 
-The three High findings and all five Mediums are fixed and shipped in `plugin-devel/dist/*.js`
-and the deployed `plugins/*.js` (rebuilt with `npm run deploy`). `tsc --noEmit` is clean and the
-suite is 133/133 (was 113 before any fix). Each new test was run against the pre-fix sources
-first and failed with the expected message before the fix went in.
+The three High findings, all five Mediums and all five Lows are fixed and shipped in
+`plugin-devel/dist/*.js` and the deployed `plugins/*.js` (rebuilt with `npm run deploy`).
+`tsc --noEmit` is clean and the suite is 150/150 (was 113 before any fix). Each new test was
+run against the pre-fix sources first and failed with the expected message before the fix went
+in.
 
 | # | Status | Change |
 |---|---|---|
@@ -40,6 +41,11 @@ first and failed with the expected message before the fix went in.
 | M3 | Fixed | proxmox: `proxmox-insecure-tls` defaults to `false` and `insecureTLS()` tests `=== true`, so an absent option means verified TLS; a WARN is logged at startup when it is on |
 | M4 | Fixed (exploit path) | proxmox: `assertContainerIdentity` compares the container's configured hostname against the expected one before every destroy/stop/recover and refuses on a mismatch, so a VMID collision or stale mapping is a clean error instead of acting on a stranger's container. The VMID is still hash-derived — see below |
 | M5 | Fixed | all six contract/implementation disagreements documented in `types/mcwsd-runtime.d.ts` |
+| L1 | Fixed | vmd: `cleanupOrphans` calls `validateVMName` on each `ls` field and skips what it rejects, so this path is no longer weaker than `destroy` |
+| L2 | Fixed | freebsd-jail: the discarded `host.run(["mount"])` in `unmountJailRoot` deleted, and `mount` removed from `binaries` |
+| L3 | Fixed | kubernetes `workspaceKey` widened 32 → 64 bits; the FNV-1a multiply in all three plugins replaced with `Math.imul` (the old `h * 0x01000193 >>> 0` was not FNV-1a at all) and avalanched with `fmix32` before truncation |
+| L4 | Fixed | netbsd-account: `remapPath` cleans `.`/`..` lexically and leaves an escaping remainder untranslated instead of splicing it onto the home directory |
+| L5 | Fixed | `mock-host` now enforces `binaries`, allocates a distinct address per workspace id, returns a real path from `fetch`, and reads `env` from a map; 17 new tests close the named gaps |
 
 Three items are deliberately left undone, each because the fix belongs in core, not a plugin:
 
@@ -57,7 +63,27 @@ Three items are deliberately left undone, each because the fix belongs in core, 
    and make them unreachable to destroy/recover. That needs a state migration, so this round
    closes the harm (acting on the wrong container) and leaves the naming convention alone.
 
-Not yet addressed: L1–L5.
+### One-time identifier change (read before deploying L3)
+
+Fixing the FNV-1a multiply changes the value of every digest derived from it, and those digests
+are host-visible names. After this upgrade:
+
+- **kubernetes** — a pod created before the upgrade carries the old 8-hex
+  `wsd.io/workspace-key` label, so the deny-all `NetworkPolicy` applied after the upgrade
+  selects on the new 16-hex key and will not match it. A workspace that spans the upgrade
+  keeps its old network access until it is recreated. Workspaces created after the upgrade are
+  unaffected.
+- **zones** — `dladm delete-vnic` is computed from the new digest, so a zone created before the
+  upgrade leaves its VNIC behind. `deleteVNIC` tolerates the resulting "not found" error, so
+  destroy still succeeds; the stale link needs a one-off `dladm delete-vnic` (or `dladm
+  show-vnic` to list them).
+- **freebsd-jail** — *not* affected: the jib interface name is recorded in the jail's
+  `exec.poststop` hook at provision time, so the recorded name is the one used to tear the
+  interface down.
+
+There is no way to widen or correct these digests without changing their output, so the choice
+is between a one-time cleanup and leaving the defect in place. Both are documented here rather
+than silently absorbed.
 
 ## Summary
 
@@ -71,12 +97,13 @@ Not yet addressed: L1–L5.
 | M3 | Medium | `proxmox-lxc/plugin.ts:insecureTLS` | TLS verification off **by default** while sending a node-admin API token |
 | M4 | Medium | `proxmox-lxc/plugin.ts:workspaceVMID` | VMID for destructive ops is a 32-bit hash of the *public* workspace id; collision ⇒ destroy/exec the wrong container; the justification comment's reasoning is wrong |
 | M5 | Medium | `types/mcwsd-runtime.d.ts` | Six contract/implementation disagreements (throw behaviour, `keep` semantics, the two destroy ids, log levels, `env` scope) |
-| L1–L5 | Low | see below | unvalidated `ls` output in vmd orphan cleanup; stray `mount` per destroy; non-crypto identifiers; `remapPath` doesn't normalise `..`; the test double hides every defect above |
+| L1–L5 | Low | see below | unvalidated `ls` output in vmd orphan cleanup; stray `mount` per destroy; non-crypto identifiers (and a multiply that was not FNV-1a); `remapPath` doesn't normalise `..`; the test double hid every defect above |
 
-Definitely wrong: **H1, H2, H3, M1, M3, M4, M5** — and **M2** for the ARP substring match.
+Definitely wrong: **H1, H2, H3, M1, M3, M4, M5, L1, L2, L4, L5** — and **M2** for the ARP
+substring match, plus **L3**, where the FNV multiply turned out not to be FNV-1a at all.
 Still wrong by design after this round: **M2**'s missing host-key verification (needs core
 support) and **M4**'s hash-derived VMID (needs a state migration); both are now backstopped
-by an explicit identity check. Open: **L1–L5**.
+by an explicit identity check. Nothing in this report is left open.
 
 ---
 
@@ -495,6 +522,14 @@ single `ls` field, so this is not currently exploitable — but it is the one pl
 plugins where command output is used as a privileged path without the validation its sibling
 path applies. Fix: call `validateVMName(name)` and skip on failure.
 
+**Fixed.** `cleanupOrphans` now wraps each `ls` field in the same `validateVMName` that
+`destroy` uses and skips what it rejects, logging at verbosity 1. The prefix check stays as a
+cheap first filter. Test: `openbsd-vmd plugin > refuses to rm -rf an ls field that is not a
+valid VM name (L1)` feeds `wsd-..`, `wsd-a b`, `wsd-x;rm` and `wsd-$HOME` through the listing
+with the double answering "yes, it has a disk" to everything, so only the name validation can
+stop the removal; it asserts no `rm -rf` and no `vmctl stop` is emitted. Fails against the
+pre-fix source.
+
 ## L2 — `freebsd-jail/plugin.ts:unmountJailRoot` — a stray `mount` per destroy, result discarded
 
 ```ts
@@ -504,6 +539,12 @@ host.run(["mount"]);                       // line 415 — output never read
 `mount` is in the plugin's `binaries` allow-list solely for this. It is a no-op cost on every
 destroy and an unexplained privileged call. Fix: delete the line (and `mount` from `binaries`
 unless something else needs it).
+
+**Fixed.** The line is gone and `mount` is out of `binaries`; nothing else referenced it (the
+nullfs entries in `jail.conf` are config text, not `mount` invocations — `jail(8)` applies
+them). `umount` is still listed and still called. Test: `freebsd-jail plugin > never runs bare
+'mount' during destroy (L2)` asserts no `mount` argv during `destroyByID`, that `mount` is
+absent from `binaries`, and that `umount` is still both declared and invoked.
 
 ## L3 — non-cryptographic identifiers where a collision changes isolation
 
@@ -520,6 +561,31 @@ Low because every input is a core-generated random id, so an agent cannot *choos
 collision; it can only wait for one. Fix (cheap): widen to a 128-bit FNV/xxhash-style
 construction over two seeds, or use `spec.instance_id` directly where the name allows.
 
+**Fixed, and the finding understated the defect.** The multiply in all three plugins was
+`h = (h * 0x01000193) >>> 0`, which is not FNV-1a: the product of a 32-bit `h` and the 24-bit
+prime reaches 2^56, past float64's 53-bit mantissa, so the low bits were rounded away. For
+`h = 0xffffffff` the exact product ends in `...677` and the float64 version in `...680`; over
+200,000 sampled inputs **every** value differed from correct FNV-1a. So the nominal widths
+below were not being delivered. The multiply is now `Math.imul` (verified to exist and be
+correct under the vendored goja: it returns the signed int32, `>>> 0` normalises) and the state
+is passed through the murmur3 `fmix32` finaliser before truncation, so a hex prefix is a fair
+sample rather than a biased one.
+
+Widths, measured rather than assumed (`N` = workspaces, theory `N²/2^(b+1)`):
+
+| Identifier | Before | After | Why |
+|---|---|---|---|
+| kubernetes `workspaceKey` | 32 bits — **~1% collision at N=10,000** (measured 0.9–1.2% over random ids) | 64 bits — ~3e-12 | This was the one genuinely too small: the consequence is one workspace's NetworkPolicy applied to another's pod. 64 bits is below the 48-bit entropy of the workspace id it is derived from, so the id is now the floor and further widening buys nothing. Label values allow 63 chars, so 16 hex fits. |
+| zones `stableDigest16` | 64 bits | 64 bits, correctly mixed | Already above the input entropy, so the width was never the binding constraint; only the multiply was wrong. |
+| freebsd-jail `stableDigest40` | 40 bits | 40 bits, correctly mixed | **The width cannot be widened.** `jib(8)` prefixes `e0b_` and `IFNAMSIZ-1` caps a FreeBSD interface name at 15 characters, so the suffix gets at most 11 — one letter plus 10 hex. ~4.6e-5 at N=10,000. What the fix buys is that those 40 bits are now actually 40 bits. |
+
+Tests: `kubernetes plugin > gives two workspaces distinct workspace-key labels (L3)` (distinct
+for adjacent ids, stable for a repeat id, 16 hex) and the widened assertion in the existing
+manifest test. Both fail against the pre-fix source.
+
+Changing a digest changes the host-visible name, so see **One-time identifier change** above
+before deploying.
+
 ## L4 — `netbsd-account/plugin.ts:remapPath` does not normalise `..`
 
 ```ts
@@ -531,6 +597,18 @@ to the account's home. Because the payload runs as the unprivileged workspace ac
 buys nothing beyond what the account could already reach, and core's `resolveWorkspacePath`
 already rejects such a path before it reaches the transport. It is still a lexical rewrite
 that leaves `..` intact; fix with a `Clean`-equivalent so the remap cannot widen a path.
+
+**Fixed.** A `cleanRelative` helper resolves `.`/`..` lexically before the join, so
+`/workspace/repo/sub/../foo.txt` → `<home>/repo/foo.txt` and `..` no longer survives into the
+result. A remainder that climbs above the home directory is left **untranslated** rather than
+clamped or rejected, and the reasoning is worth stating because both alternatives are worse:
+clamping would silently redirect the operation to a different file inside the home, and
+throwing would break the legitimate case where an agent passes such a string as an ordinary
+argv element — `remapPath` is applied to every argument, not just to paths
+(`netbsd-account/plugin.ts:376`). Leaving it alone is the conservative option: the remap never
+produces a path wider than the one it was given, and an untranslated `/workspace/...` simply
+does not exist from the account's point of view. Tests: `does not widen a path that escapes
+the workspace root (L4)` and `normalises a '..' that stays inside the workspace root (L4)`.
 
 ## L5 — the test suite cannot catch any of the above
 
@@ -554,6 +632,37 @@ Judged as "would this catch the defect", not as evidence of correctness:
   id; `cleanupOrphans` with a `keep` set that is empty or workspace-id-shaped; a plugin whose
   `provision` throws *after* an `ipam.allocate`; a pool that is exhausted; `recover` after a
   restart with a pool configured.
+
+**Fixed.** `mock-host.ts` was rewritten:
+
+- `binaries` is a new option and is **enforced** — `host.run` throws
+  `mock-host: plugin ran undeclared binary "<x>"` for any `argv[0]` not in the list (including
+  an empty argv), and the message names the full argv and the declared list. Enforcement is
+  opt-in so the tests that are not about the allow-list keep working, but `mock-host.test.ts`
+  proves the double can fail and `kubernetes plugin > declares every binary its own paths
+  invoke` runs a real provision/`setNetwork`/`destroy` cycle with `binaries: plugin.binaries`.
+- `ipam.allocate` hands out a **distinct** address per workspace id and the same address for a
+  repeat call with the same id, so a cross-workspace collision is visible instead of masked by
+  one constant; `allocate` can also be supplied per test, including one that collides
+  deliberately.
+- `fetch` returns a plausible host path (`/var/wsd/cache/base-template.tar.xz`) instead of `""`.
+- `env` reads from a supplied map, so credential paths can actually be exercised.
+
+New tests, by gap:
+
+| Gap named above | Test |
+|---|---|
+| a plugin that runs an undeclared binary | `mock-host.test.ts` (4 cases) + `kubernetes … declares every binary its own paths invoke` |
+| cross-workspace address collision | `mock-host.test.ts > allocates a distinct address per workspace id` |
+| a pool that is exhausted | `zones … surfaces an exhausted pool instead of silently reusing an address` |
+| a `provision` that throws after `ipam.allocate` | already covered by `zones … returns the pooled address when a zone provision fails` and `freebsd-jail … releases on failed provision` |
+| `recover` with a pool configured | already covered by `zones … re-reserves the pooled address when a zone is recovered` |
+| a full provision/destroy cycle `poolSize+1` times | `zones … completes a full provision/destroy cycle poolSize+1 times` — the end-to-end shape of H2 |
+| `cleanupOrphans` with an empty `keep` set | `netbsd-account … with an empty keep set removes every workspace account and nothing else` (also feeds `ac-XYZ`, `ws-short` and a 13-hex `ac-` name, which must not match `accountNameRegex`) |
+| an `image` beginning with `-` | covered by the M1 tests added with that fix |
+| `destroyByID` with a hostile id | covered by the M1 tests added with that fix |
+
+Suite: **150/150** (was 133 after the High/Medium round, 113 before any fix).
 
 ---
 
@@ -632,7 +741,9 @@ Judged as "would this catch the defect", not as evidence of correctness:
 6. **M5** — fix the six contract statements (documentation only, but it is what plugin
    authors write against).
 7. **L1–L5** — validation symmetry in vmd orphan cleanup, the stray `mount`, wider
-   identifiers, `remapPath` cleaning, and the test double.
+   identifiers, `remapPath` cleaning, and the test double. **Done** (see the L-section
+   write-ups). The one thing to sequence around a deploy is the identifier change in L3 —
+   read **One-time identifier change** first.
 
 # Regression tests that would catch the high-severity findings
 
@@ -656,4 +767,4 @@ Judged as "would this catch the defect", not as evidence of correctness:
 - `openbsd-vmd`: `waitForSSH` with an ARP table containing `100.64.1.30` must not accept it as
   `100.64.1.3`; and `sshArgv` must not contain `StrictHostKeyChecking=no` once fixed.
 - `mock-host`: make the double enforce `binaries` and let `ipam.allocate` be supplied per
-  call, so the tests above can fail for the right reason.
+  call, so the tests above can fail for the right reason. **Done** — see L5.

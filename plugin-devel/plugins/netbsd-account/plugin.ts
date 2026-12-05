@@ -122,18 +122,60 @@ function isBenignGroupError(stderr: string): boolean {
 
 // --- path mapping ---
 
+// cleanRelative resolves "." and ".." in a relative path lexically, without
+// touching the filesystem. It returns null if the path climbs above its own
+// root, which is the case that must not be rewritten into something wider.
+function cleanRelative(rel: string): string | null {
+  const out: string[] = [];
+  const parts = rel.split("/");
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (out.length === 0) return null;
+      out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  return out.join("/");
+}
+
 // remapPath translates core's fixed in-runtime "/workspace" onto the account's
 // home directory, so "/workspace/repo" resolves to "<home>/repo". It is applied
 // to both the working directory and to path arguments inside the command argv
 // (CopyDirIn's mkdir/tar, ReadFile/WriteFile's cat/chmod, ...).
+//
+// The remainder is lexically cleaned before it is joined: without that,
+// "/workspace/../../etc/passwd" became "<home>/../../etc/passwd" — i.e.
+// /etc/passwd relative to the account's home. That bought an agent nothing
+// (it runs as the unprivileged account, and core's resolveWorkspacePath
+// rejects such a path before the transport sees it), but a lexical rewrite that
+// leaves ".." intact is still a rewrite that widens a path instead of confining
+// it.
+//
+// A remainder that climbs above the home directory is left *untranslated*
+// rather than clamped or rejected: clamping would silently redirect the
+// operation to a different file inside the home, and throwing would break the
+// legitimate case where an agent passes such a string as an ordinary argv
+// element (remapPath is applied to every argument, not just to paths). Leaving
+// it alone is the conservative option — the remap never produces a path wider
+// than the one it was given.
 function remapPath(p: string, home: string): string {
   if (p === workspacePrefix) {
     return home;
   }
-  if (p.indexOf(workspacePrefix + "/") === 0) {
-    return home + p.slice(workspacePrefix.length);
+  if (p.indexOf(workspacePrefix + "/") !== 0) {
+    return p;
   }
-  return p;
+  const rel = cleanRelative(p.slice(workspacePrefix.length));
+  if (rel === null) {
+    return p;
+  }
+  if (rel === "") {
+    return home;
+  }
+  return home + "/" + rel;
 }
 
 // --- transport (shell quoting, ported from the openbsd-vmd plugin) ---

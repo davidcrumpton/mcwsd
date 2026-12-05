@@ -61,18 +61,55 @@ function kubectlArgs(args: string[]): string[] {
   return out.concat(args);
 }
 
-// workspaceKey maps a pod name to a fixed-width hex string valid as a
-// Kubernetes label value. The native backend used a SHA-256 hex prefix; goja
-// has no crypto, so this port uses a FNV-1a 32-bit hash. It only needs
-// stability and uniqueness for the pod <-> NetworkPolicy label selector, not
-// cryptographic strength, and pod names on one daemon are unique.
-function workspaceKey(name: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < name.length; i++) {
-    h ^= name.charCodeAt(i);
-    h = (h * 0x01000193) >>> 0;
+// --- stable host-visible identifiers ---------------------------------------
+//
+// fnv1a32 is FNV-1a performed exactly. The original port wrote
+// `h = (h * 0x01000193) >>> 0`, which is not FNV-1a at all: the product of a
+// 32-bit h and the 24-bit prime reaches 2^56, past float64's 53-bit mantissa,
+// so the low bits were rounded away (for h = 0xffffffff the exact product ends
+// in ...677, the float64 version in ...680 — every input differed).
+// Math.imul does the 32-bit multiply exactly.
+function fnv1a32(s: string, seed: number): number {
+  let h = seed >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
   }
-  return ("00000000" + h.toString(16)).slice(-8);
+  return h >>> 0;
+}
+
+// fmix32 is the murmur3 finaliser. Raw FNV state has weak low bits, so taking a
+// prefix of it keeps a biased subset; avalanching first makes every prefix
+// usable, which is what lets the digest be truncated safely.
+function fmix32(h: number): number {
+  h = h >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+function hex8(n: number): string {
+  return ("00000000" + n.toString(16)).slice(-8);
+}
+
+// workspaceKey maps a pod name to a fixed-width hex string valid as a
+// Kubernetes label value. It is the wsd.io/workspace-key selector that binds a
+// pod to its per-workspace NetworkPolicy, so a collision means one workspace's
+// ingress/egress rules apply to another's pod — either granting network the
+// agent should not have or cutting it off.
+//
+// This used 32 bits, which is the one place the width really was too small:
+// collisions go as N^2/2^33, i.e. ~1% at 10,000 workspaces (measured 0.9-1.2%
+// over random workspace ids). 64 bits puts it at ~3e-12, below the 48-bit
+// entropy of the workspace id itself, so the id is now the floor and further
+// widening would buy nothing. Label values allow 63 characters, so it fits.
+function workspaceKey(name: string): string {
+  const a = fmix32(fnv1a32(name, 0x811c9dc5));
+  const b = fmix32(fnv1a32(name, 0x9e3779b9) ^ a);
+  return hex8(a) + hex8(b);
 }
 
 function quoteArg(arg: string): string {

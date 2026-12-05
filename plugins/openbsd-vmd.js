@@ -425,6 +425,12 @@ const openbsdVMDPlugin = {
       if (name.indexOf(vmNamePrefix) !== 0 || keepSet[name]) {
         continue;
       }
+      try {
+        validateVMName(name);
+      } catch (e) {
+        host.log(1, "openbsd-vmd: skipping unparseable directory name " + JSON.stringify(name) + " in " + root);
+        continue;
+      }
       if (host.run(["test", "-f", root + "/" + name + "/" + diskFileName]).exit_code !== 0) {
         continue;
       }

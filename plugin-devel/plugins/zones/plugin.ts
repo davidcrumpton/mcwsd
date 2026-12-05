@@ -296,19 +296,48 @@ function buildZoneConfig(c: zoneConfig): string {
 
 // --- VNIC naming ---
 
+// fnv1a32 is FNV-1a performed exactly. The original port wrote
+// `h = (h * 0x01000193) >>> 0`, which is not FNV-1a at all: the product of a
+// 32-bit h and the 24-bit prime reaches 2^56, past float64's 53-bit mantissa,
+// so the low bits were rounded away (for h = 0xffffffff the exact product ends
+// in ...677, the float64 version in ...680 — every input differed).
+// Math.imul does the 32-bit multiply exactly.
 function fnv1a32(s: string, seed: number): number {
   let h = seed >>> 0;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
-    h = (h * 0x01000193) >>> 0;
+    h = Math.imul(h, 0x01000193) >>> 0;
   }
-  return h;
+  return h >>> 0;
 }
 
+// fmix32 is the murmur3 finaliser. Raw FNV state has weak low bits, so taking a
+// prefix of it keeps a biased subset; avalanching first makes every prefix
+// usable, which is what lets the digest be truncated safely.
+function fmix32(h: number): number {
+  h = h >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+function hex8(n: number): string {
+  return ("00000000" + n.toString(16)).slice(-8);
+}
+
+// stableDigest16 returns 16 hex characters (64 bits) used as the VNIC name
+// suffix, where a collision would make `dladm create-vnic`/`delete-vnic`
+// operate on another zone's link. 64 bits is already above the 48-bit entropy
+// of the workspace id it is derived from (collisions ~2.7e-12 at 10,000
+// workspaces), so the width is adequate; only the mixing needed fixing. The
+// result fits dladm's 32-character link-name limit (one letter plus 16 hex).
 function stableDigest16(s: string): string {
-  const a = fnv1a32(s, 0x811c9dc5);
-  const b = fnv1a32(s, 0xdeadbeef);
-  return ("00000000" + a.toString(16)).slice(-8) + ("00000000" + b.toString(16)).slice(-8);
+  const a = fmix32(fnv1a32(s, 0x811c9dc5));
+  const b = fmix32(fnv1a32(s, 0x9e3779b9) ^ a);
+  return hex8(a) + hex8(b);
 }
 
 function validDladmLinkName(name: string): boolean {
