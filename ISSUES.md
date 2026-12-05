@@ -174,6 +174,8 @@ Doesn't use internal logging escpeciallu DEBUG for events.
 
 **Proposed fix:** Add internal logging for OpenPGP signing operations, including DEBUG level events
 
+**Chosen fix (implemented):** `internal/script/template.go` now logs through `internal.Log`.  DEBUG: `template_keyring_load_start`, `template_keyring_loaded` (key id, fingerprint, armored/binary, entry count), `template_signature_verify_start`, `template_signature_verified` (signer id and signature issuer id).  WARN, visible without `--debug`: `template_keyring_load_failed`, `template_keyring_parse_failed`, `template_keyring_empty`, `template_keyring_is_private`, `template_signature_read_failed`, `template_archive_open_failed`, `template_signature_verify_failed` (with the library's reason: unknown issuer, bad signature, ...).  Field names deliberately avoid the word "key" (`pubring`, `signer`, `issuer`, `fingerprint`): the log sanitizer redacts any field whose name contains it, which would hide the public identifiers that make a verification failure diagnosable.  Note this covers template-archive verification only; commit signing is the separate entry below.
+
 ### OpenPGP Signing
 
 It doesn't use the OpenPGP keyring for signing commits.  This is a problem for users who want to sign their commits with their OpenPGP keys.  The daemon should be able to use the OpenPGP keyring to sign commits when configured to do so.

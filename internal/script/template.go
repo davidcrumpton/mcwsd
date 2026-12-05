@@ -3,6 +3,7 @@ package script
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	openpgp "github.com/ProtonMail/go-crypto/openpgp/v2"
+
+	"github.com/davidcrumpton/mcwsd/internal"
 )
 
 // fetchOpts carries the optional authentication and signature settings for a
@@ -124,32 +127,56 @@ func download(ctx context.Context, source, dest string, opts fetchOpts, limit in
 
 // readTemplateKey loads and validates an OpenPGP public key, refusing private
 // keys.
+//
+// Log field names here deliberately avoid the word "key": the logger redacts any
+// field whose name contains it (see sanitizeLogValue), which would hide the very
+// identifiers that make a verification failure diagnosable. Key ids and
+// fingerprints are public values, so they are logged as signer/issuer/
+// fingerprint instead.
 func readTemplateKey(path string) (openpgp.EntityList, error) {
+	internal.Log.Debug("template_keyring_load_start", "pubring", path)
 	data, err := os.ReadFile(path)
 	if err != nil {
+		internal.Log.Warn("template_keyring_load_failed", "pubring", path, "error", err)
 		return nil, fmt.Errorf("read template public key: %w", err)
 	}
+	armored := bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN PGP PUBLIC KEY BLOCK-----"))
 	var keys openpgp.EntityList
-	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN PGP PUBLIC KEY BLOCK-----")) {
+	if armored {
 		keys, err = openpgp.ReadArmoredKeyRing(bytes.NewReader(bytes.TrimSpace(data)))
 	} else {
 		keys, err = openpgp.ReadKeyRing(bytes.NewReader(data))
 	}
 	if err != nil {
+		internal.Log.Warn("template_keyring_parse_failed", "pubring", path, "armored", armored, "error", err)
 		return nil, fmt.Errorf("parse template public key: %w", err)
 	}
 	if len(keys) == 0 {
+		internal.Log.Warn("template_keyring_empty", "pubring", path)
 		return nil, errors.New("template public key file contains no keys")
 	}
 	for _, key := range keys {
 		if key.PrivateKey != nil {
+			internal.Log.Warn("template_keyring_is_private", "pubring", path, "signer", key.PrimaryKey.KeyIdString())
 			return nil, errors.New("template verification requires public keys, not private keys")
 		}
 		for _, subkey := range key.Subkeys {
 			if subkey.PrivateKey != nil {
+				internal.Log.Warn("template_keyring_is_private",
+					"pubring", path,
+					"signer", key.PrimaryKey.KeyIdString(),
+					"sub_fingerprint", hex.EncodeToString(subkey.PublicKey.Fingerprint))
 				return nil, errors.New("template verification requires public keys, not private subkeys")
 			}
 		}
+	}
+	for _, key := range keys {
+		internal.Log.Debug("template_keyring_loaded",
+			"pubring", path,
+			"signer", key.PrimaryKey.KeyIdString(),
+			"fingerprint", hex.EncodeToString(key.PrimaryKey.Fingerprint),
+			"armored", armored,
+			"entries", len(keys))
 	}
 	return keys, nil
 }
@@ -157,27 +184,54 @@ func readTemplateKey(path string) (openpgp.EntityList, error) {
 // verifyTemplate verifies an armored or binary detached OpenPGP signature over
 // archive using the public key at publicKey.
 func verifyTemplate(archive, signature, publicKey string) error {
+	internal.Log.Debug("template_signature_verify_start",
+		"archive", archive, "signature", signature, "pubring", publicKey)
 	keys, err := readTemplateKey(publicKey)
 	if err != nil {
 		return err
 	}
 	data, err := os.ReadFile(signature)
 	if err != nil {
+		internal.Log.Warn("template_signature_read_failed", "signature", signature, "error", err)
 		return fmt.Errorf("read template signature: %w", err)
 	}
 	f, err := os.Open(archive)
 	if err != nil {
+		internal.Log.Warn("template_archive_open_failed", "archive", archive, "error", err)
 		return fmt.Errorf("open template archive: %w", err)
 	}
 	defer f.Close()
+	armored := bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN PGP SIGNATURE-----"))
 	config := &packet.Config{}
-	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN PGP SIGNATURE-----")) {
-		_, _, err = openpgp.VerifyArmoredDetachedSignature(keys, f, bytes.NewReader(bytes.TrimSpace(data)), config)
+	var sig *packet.Signature
+	var signer *openpgp.Entity
+	if armored {
+		sig, signer, err = openpgp.VerifyArmoredDetachedSignature(keys, f, bytes.NewReader(bytes.TrimSpace(data)), config)
 	} else {
-		_, _, err = openpgp.VerifyDetachedSignature(keys, f, bytes.NewReader(data), config)
+		sig, signer, err = openpgp.VerifyDetachedSignature(keys, f, bytes.NewReader(data), config)
 	}
 	if err != nil {
+		// A failed verification is security-relevant: the reason (unknown
+		// issuer, bad signature, expired signing key) is what tells an operator
+		// whether the keyring or the artifact is at fault.
+		internal.Log.Warn("template_signature_verify_failed",
+			"archive", archive, "signature", signature, "pubring", publicKey,
+			"armored", armored, "entries", len(keys), "error", err)
 		return fmt.Errorf("template OpenPGP signature verification failed: %w", err)
 	}
+	attrs := []interface{}{
+		"archive", archive,
+		"signature", signature,
+		"pubring", publicKey,
+		"armored", armored,
+		"entries", len(keys),
+	}
+	if signer != nil {
+		attrs = append(attrs, "signer", signer.PrimaryKey.KeyIdString())
+	}
+	if sig != nil && sig.IssuerKeyId != nil {
+		attrs = append(attrs, "issuer", fmt.Sprintf("%016X", *sig.IssuerKeyId))
+	}
+	internal.Log.Debug("template_signature_verified", attrs...)
 	return nil
 }
