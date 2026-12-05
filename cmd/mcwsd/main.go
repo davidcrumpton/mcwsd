@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -647,6 +648,17 @@ func runDaemon(
 	}
 	if err := capacityCfg.Validate(); err != nil {
 		return fmt.Errorf("invalid capacity config: %w", err)
+	}
+	// A configured check the platform cannot evaluate would fail every
+	// provision at request time (the first AI call would get an error about
+	// /proc or a missing Mach API). Disable those checks at startup instead and
+	// say which ones, so the operator learns it from the log rather than from a
+	// broken workspace request.
+	if disabled := capacityCfg.DisableUnsupported(); len(disabled) > 0 {
+		internal.Log.Warn("capacity_checks_disabled",
+			"platform", goruntime.GOOS,
+			"checks", strings.Join(disabled, ", "),
+			"detail", "this platform's host probe cannot read these resources; the thresholds are ignored rather than failing every provision")
 	}
 	internal.Log.Info("capacity_configured",
 		"memory_percent", capacityCfg.MemoryPercent,

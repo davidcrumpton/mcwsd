@@ -2,6 +2,7 @@ package capacity
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -109,11 +110,19 @@ func TestCheckThresholds(t *testing.T) {
 			wantSubstr: "memory usage",
 		},
 		{
-			name:       "probe error is propagated",
+			name: "unsupported stats skip the check instead of failing it",
+			cfg:  Config{MemoryPercent: 50, SwapPercent: 50, CPUPercent: 50},
+			// A platform that cannot report host usage must not fail every
+			// provision: the daemon disables these checks at startup and logs
+			// it (see TestDisableUnsupported).
+			probe: fakeProbe{statsErr: ErrUnsupported},
+		},
+		{
+			name:       "a real probe error is still propagated",
 			cfg:        Config{MemoryPercent: 50},
-			probe:      fakeProbe{statsErr: ErrUnsupported},
+			probe:      fakeProbe{statsErr: errors.New("read /proc/meminfo: permission denied")},
 			wantErr:    true,
-			wantSubstr: "not supported",
+			wantSubstr: "permission denied",
 		},
 	}
 
@@ -339,5 +348,89 @@ func TestHumanBytes(t *testing.T) {
 		if got := humanBytes(tt.in); got != tt.want {
 			t.Errorf("humanBytes(%d) = %q, want %q", tt.in, got, tt.want)
 		}
+	}
+}
+
+// TestDisableUnsupported is the unsupported-platform regression: the daemon used
+// to start fine and then fail the first AI call, because the configured memory
+// threshold hit a probe that cannot read host memory. Those thresholds must be
+// dropped at startup instead, and the ones that still work kept.
+func TestDisableUnsupported(t *testing.T) {
+	tests := []struct {
+		name     string
+		cfg      Config
+		caps     []Capability
+		want     Config
+		disabled []string
+	}{
+		{
+			name: "no unsupported capabilities leaves the config alone",
+			cfg:  Config{MemoryPercent: 80, CPUPercent: 90, Filesystems: []FilesystemRule{{Path: "/", MaxPercent: 85}}},
+			want: Config{MemoryPercent: 80, CPUPercent: 90, Filesystems: []FilesystemRule{{Path: "/", MaxPercent: 85}}},
+		},
+		{
+			name:     "stats-only platform keeps filesystem rules",
+			cfg:      Config{MemoryPercent: 80, SwapPercent: 50, CPUPercent: 90, Filesystems: []FilesystemRule{{Path: "/", MaxPercent: 85}}},
+			caps:     []Capability{CapabilityStats},
+			want:     Config{Filesystems: []FilesystemRule{{Path: "/", MaxPercent: 85}}},
+			disabled: []string{"cpu", "memory", "swap"},
+		},
+		{
+			name:     "fully unsupported platform drops everything",
+			cfg:      Config{MemoryPercent: 80, Filesystems: []FilesystemRule{{Path: "/var", MaxPercent: 85}}},
+			caps:     []Capability{CapabilityStats, CapabilityFilesystem},
+			want:     Config{},
+			disabled: []string{"memory", "filesystem /var"},
+		},
+		{
+			name: "unconfigured thresholds are not reported as disabled",
+			cfg:  Config{MemoryPercent: 0},
+			caps: []Capability{CapabilityStats},
+			want: Config{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.cfg
+			got := cfg.disable(tt.caps)
+			if !reflect.DeepEqual(cfg, tt.want) {
+				t.Fatalf("config after disable = %+v, want %+v", cfg, tt.want)
+			}
+			if !reflect.DeepEqual(got, tt.disabled) {
+				t.Fatalf("disabled = %v, want %v", got, tt.disabled)
+			}
+		})
+	}
+}
+
+// TestUnsupportedMatchesTheProbes guards the wiring: the capability a probe
+// reports must be the one its calls actually refuse, or the daemon will disable
+// a working check or keep a broken one.
+func TestUnsupportedMatchesTheProbes(t *testing.T) {
+	caps := Unsupported()
+	has := func(c Capability) bool {
+		for _, got := range caps {
+			if got == c {
+				return true
+			}
+		}
+		return false
+	}
+
+	_, statsErr := defaultProbe().Stats()
+	if errors.Is(statsErr, ErrUnsupported) && !has(CapabilityStats) {
+		t.Fatal("probe refuses Stats but does not declare CapabilityStats unsupported")
+	}
+	if !errors.Is(statsErr, ErrUnsupported) && has(CapabilityStats) {
+		t.Fatal("probe reports CapabilityStats unsupported but reads stats")
+	}
+
+	_, fsErr := defaultProbe().Filesystem(".")
+	if errors.Is(fsErr, ErrUnsupported) && !has(CapabilityFilesystem) {
+		t.Fatal("probe refuses Filesystem but does not declare CapabilityFilesystem unsupported")
+	}
+	if !errors.Is(fsErr, ErrUnsupported) && has(CapabilityFilesystem) {
+		t.Fatal("probe reports CapabilityFilesystem unsupported but reads filesystems")
 	}
 }

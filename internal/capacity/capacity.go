@@ -12,7 +12,9 @@
 package capacity
 
 import (
+	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -114,6 +116,87 @@ type Probe interface {
 // current platform.
 var ErrUnsupported = fmt.Errorf("resource usage not supported on this platform")
 
+// Capability names a group of checks that a Probe can enforce as a unit.
+type Capability string
+
+const (
+	// CapabilityStats covers the memory, swap and CPU thresholds, which all
+	// come from a single Probe.Stats call.
+	CapabilityStats Capability = "memory/swap/cpu"
+
+	// CapabilityFilesystem covers the per-filesystem rules.
+	CapabilityFilesystem Capability = "filesystem"
+)
+
+// capableProbe is implemented by probes that know, without doing any I/O, which
+// check groups they cannot enforce. A probe that does not implement it is
+// assumed to support every check (and to report ErrUnsupported per call).
+type capableProbe interface {
+	Unsupported() []Capability
+}
+
+// Unsupported reports the check groups the host probe cannot enforce on this
+// platform (e.g. host memory and CPU on macOS). The daemon asks once at
+// startup: a configured check that can never run would otherwise fail every
+// provision at request time, which is a far worse outcome than starting with
+// that check disabled and logging why.
+func Unsupported() []Capability {
+	if probe, ok := defaultProbe().(capableProbe); ok {
+		return probe.Unsupported()
+	}
+	return nil
+}
+
+// DisableUnsupported zeroes every threshold this platform cannot enforce and
+// returns a human-readable list of what was disabled (empty when nothing that
+// was configured is affected). The receiver is left usable: what remains is
+// exactly the set of checks that will actually run.
+func (c *Config) DisableUnsupported() []string {
+	return c.disable(Unsupported())
+}
+
+// disable is DisableUnsupported with the platform capabilities supplied, so the
+// policy can be tested on any host.
+func (c *Config) disable(caps []Capability) []string {
+	if len(caps) == 0 {
+		return nil
+	}
+	dropStats, dropFilesystems := false, false
+	for _, cap := range caps {
+		switch cap {
+		case CapabilityStats:
+			dropStats = true
+		case CapabilityFilesystem:
+			dropFilesystems = true
+		}
+	}
+
+	var disabled []string
+	if dropStats {
+		for name, pct := range map[string]float64{
+			"memory": c.MemoryPercent,
+			"swap":   c.SwapPercent,
+			"cpu":    c.CPUPercent,
+		} {
+			if pct > 0 {
+				disabled = append(disabled, name)
+			}
+		}
+		// Sorted so the log line is stable: map iteration is not.
+		sort.Strings(disabled)
+		c.MemoryPercent, c.SwapPercent, c.CPUPercent = 0, 0, 0
+	}
+	if dropFilesystems {
+		for _, rule := range c.Filesystems {
+			if rule.MaxPercent > 0 {
+				disabled = append(disabled, "filesystem "+rule.Path)
+			}
+		}
+		c.Filesystems = nil
+	}
+	return disabled
+}
+
 // Checker evaluates a Config against a Probe.
 type Checker struct {
 	cfg   Config
@@ -137,9 +220,11 @@ func NewCheckerWithProbe(cfg Config, probe Probe) *Checker {
 // all violations if any is met or exceeded. It returns nil when no
 // thresholds are configured or all are within limits.
 //
-// A configured memory/swap/CPU threshold on a platform whose probe cannot
-// read those resources is treated as an error rather than silently skipped:
-// an operator who asked for enforcement should know it is not happening.
+// A resource the platform probe cannot read (ErrUnsupported) is skipped rather
+// than treated as a violation: failing every provision because the host cannot
+// report its own memory would make the daemon unusable. The daemon disables such
+// checks at startup and logs which ones (see Unsupported), so an operator who
+// asked for enforcement still learns it is not happening.
 func (c *Checker) Check() error {
 	if c == nil || !c.cfg.Enabled() {
 		return nil
@@ -149,29 +234,33 @@ func (c *Checker) Check() error {
 
 	if c.cfg.MemoryPercent > 0 || c.cfg.SwapPercent > 0 || c.cfg.CPUPercent > 0 {
 		stats, err := c.probe.Stats()
-		if err != nil {
+		switch {
+		case errors.Is(err, ErrUnsupported):
+			// Skip: nothing to compare against on this platform.
+		case err != nil:
 			return fmt.Errorf("capacity check: %w", err)
-		}
-		if c.cfg.MemoryPercent > 0 {
-			pct := percent(stats.MemoryUsedBytes, stats.MemoryTotalBytes)
-			if pct >= c.cfg.MemoryPercent {
-				violations = append(violations, fmt.Sprintf(
-					"memory usage %.1f%% >= %.1f%% limit (%s used of %s)",
-					pct, c.cfg.MemoryPercent, humanBytes(stats.MemoryUsedBytes), humanBytes(stats.MemoryTotalBytes)))
+		default:
+			if c.cfg.MemoryPercent > 0 {
+				pct := percent(stats.MemoryUsedBytes, stats.MemoryTotalBytes)
+				if pct >= c.cfg.MemoryPercent {
+					violations = append(violations, fmt.Sprintf(
+						"memory usage %.1f%% >= %.1f%% limit (%s used of %s)",
+						pct, c.cfg.MemoryPercent, humanBytes(stats.MemoryUsedBytes), humanBytes(stats.MemoryTotalBytes)))
+				}
 			}
-		}
-		if c.cfg.SwapPercent > 0 && stats.SwapTotalBytes > 0 {
-			pct := percent(stats.SwapUsedBytes, stats.SwapTotalBytes)
-			if pct >= c.cfg.SwapPercent {
-				violations = append(violations, fmt.Sprintf(
-					"swap usage %.1f%% >= %.1f%% limit (%s used of %s)",
-					pct, c.cfg.SwapPercent, humanBytes(stats.SwapUsedBytes), humanBytes(stats.SwapTotalBytes)))
+			if c.cfg.SwapPercent > 0 && stats.SwapTotalBytes > 0 {
+				pct := percent(stats.SwapUsedBytes, stats.SwapTotalBytes)
+				if pct >= c.cfg.SwapPercent {
+					violations = append(violations, fmt.Sprintf(
+						"swap usage %.1f%% >= %.1f%% limit (%s used of %s)",
+						pct, c.cfg.SwapPercent, humanBytes(stats.SwapUsedBytes), humanBytes(stats.SwapTotalBytes)))
+				}
 			}
-		}
-		if c.cfg.CPUPercent > 0 {
-			if stats.CPUPercent >= c.cfg.CPUPercent {
-				violations = append(violations, fmt.Sprintf(
-					"cpu usage %.1f%% >= %.1f%% limit", stats.CPUPercent, c.cfg.CPUPercent))
+			if c.cfg.CPUPercent > 0 {
+				if stats.CPUPercent >= c.cfg.CPUPercent {
+					violations = append(violations, fmt.Sprintf(
+						"cpu usage %.1f%% >= %.1f%% limit", stats.CPUPercent, c.cfg.CPUPercent))
+				}
 			}
 		}
 	}
@@ -181,6 +270,9 @@ func (c *Checker) Check() error {
 			continue
 		}
 		fs, err := c.probe.Filesystem(rule.Path)
+		if errors.Is(err, ErrUnsupported) {
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("capacity check: filesystem %s: %w", rule.Path, err)
 		}

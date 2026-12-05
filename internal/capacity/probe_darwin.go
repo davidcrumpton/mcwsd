@@ -12,11 +12,17 @@ func defaultProbe() Probe { return darwinProbe{} }
 
 // Stats is not implemented on Darwin: it is a development host for mcwsd, not
 // a supported provisioning target, and there is no portable way to sample
-// CPU usage here without pulling in Mach APIs. A configured memory, swap, or
-// CPU threshold therefore fails the check loudly rather than being silently
-// ignored.
+// CPU usage here without pulling in Mach APIs. The daemon disables the
+// memory/swap/CPU thresholds at startup (see Unsupported) instead of failing
+// every provision, and filesystem rules still work.
 func (darwinProbe) Stats() (Stats, error) {
 	return Stats{}, ErrUnsupported
+}
+
+// Unsupported reports the check groups this probe cannot enforce. Filesystem
+// usage is readable here, so only the stats group is disabled.
+func (darwinProbe) Unsupported() []Capability {
+	return []Capability{CapabilityStats}
 }
 
 // Filesystem reports usage for the filesystem containing path via statfs(2).

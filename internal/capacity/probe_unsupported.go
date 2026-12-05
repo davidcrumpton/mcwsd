@@ -15,3 +15,10 @@ func (unsupportedProbe) Stats() (Stats, error) {
 func (unsupportedProbe) Filesystem(string) (FSStats, error) {
 	return FSStats{}, ErrUnsupported
 }
+
+// Unsupported reports that no check can be enforced on this platform, so the
+// daemon disables every configured threshold at startup rather than failing
+// each provision.
+func (unsupportedProbe) Unsupported() []Capability {
+	return []Capability{CapabilityStats, CapabilityFilesystem}
+}

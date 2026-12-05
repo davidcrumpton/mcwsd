@@ -147,6 +147,8 @@ The daemon starts up and fails the AI call if the platform isn't supported. Woul
 
 **Proposed fix:** Make the daemon start with a warning and disable capacity checks when the platform is unsupported, while clearly reporting the unsupported state in logs.
 
+**Chosen fix (implemented):** Support is declared per check group rather than per platform, because a platform can support some checks and not others — macOS reads filesystem usage but cannot report memory/swap/CPU.  `capacity.Capability` (`CapabilityStats`, `CapabilityFilesystem`) plus an optional `Probe.Unsupported()` method lets each probe declare what it cannot enforce without doing any I/O; `Config.DisableUnsupported` then zeroes exactly those thresholds at startup and the daemon logs a `capacity_checks_disabled` warning naming them.  As a backstop, `Checker.Check` now skips a check whose probe returns `ErrUnsupported` instead of failing the provision, so no code path can turn "this host cannot report its own memory" into a failed workspace request.  A genuine probe error (permission denied, unreadable file) is still propagated.
+
 ### Short Repo Path instead of URL
 
 The model assumed the short path could be used since it already used the forgeo MCP tool to interact with the code.  The `mcwsd` replied with a blank repo detected.  Need to either make it pull based on knowing it is connected in Forge mode or error out.  The model figured it out anyway with a second provisioning call anyway.
