@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -1278,11 +1279,65 @@ func slugify(s string) string {
 // cloneRepo clones url into dir. The bool result reports that the remote has no
 // commits at all — an empty repository — in which case the clone still succeeds
 // and leaves a working copy with origin configured but no files in it.
+//
+// ref must name what to check out. An empty ref is rejected rather than passed
+// to git, because `git clone` without --branch takes whatever the remote's
+// default branch is called: the workspace would be based on a branch the
+// request never named, and nothing in the result would say which one it was.
 func cloneRepo(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config) (bool, error) {
 	if err := gitpush.ValidateRepoURL(url); err != nil {
 		return false, err
 	}
+	if err := gitpush.ValidateRef(ref); err != nil {
+		return false, withDefaultBranchHint(ctx, url, gitCfg, err)
+	}
 	return cloneInto(ctx, dir, url, ref, gitCfg)
+}
+
+// withDefaultBranchHint names the remote's default branch in a rejected-ref
+// error so a caller that sent no ref can retry with the right one instead of
+// guessing between main, master and trunk. The lookup is best-effort: an
+// unreachable or unauthenticated remote leaves the original error untouched.
+func withDefaultBranchHint(ctx context.Context, url string, gitCfg gitpush.Config, err error) error {
+	if !errors.Is(err, gitpush.ErrRefRequired) {
+		return err
+	}
+	branch := remoteDefaultBranch(ctx, url, gitCfg)
+	if branch == "" {
+		return err
+	}
+	return fmt.Errorf("%w; %s has default branch %q", err, gitpush.RedactRepoURL(url), branch)
+}
+
+// remoteDefaultBranch asks the remote which branch its HEAD points at. It
+// returns "" when the remote cannot be reached or advertises no symref (an
+// empty repository has none).
+func remoteDefaultBranch(ctx context.Context, url string, gitCfg gitpush.Config) string {
+	// "--" terminates option parsing, as in gitClone: the URL is never read as
+	// a flag however it was validated upstream.
+	cmd := execCommandContext(ctx, "git", "ls-remote", "--symref", "--", url, "HEAD")
+	cmd.Env = gitpush.GitAuthEnv(gitCfg, url, gitpush.GitEnv(gitCfg))
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		// "ref: refs/heads/master\tHEAD"
+		rest, ok := strings.CutPrefix(line, "ref: ")
+		if !ok {
+			continue
+		}
+		name, _, ok := strings.Cut(rest, "\t")
+		if !ok {
+			continue
+		}
+		if branch, ok := strings.CutPrefix(name, "refs/heads/"); ok && branch != "" {
+			return branch
+		}
+	}
+	return ""
 }
 
 // cloneInto is cloneRepo without the URL validation, so the retry behaviour below
@@ -1300,6 +1355,11 @@ func cloneRepo(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config)
 // the original, ref-naming error is the one reported.
 func cloneInto(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config) (bool, error) {
 	empty, err := gitClone(ctx, dir, url, ref, gitCfg)
+	// ref is never empty here (cloneRepo rejects that), and the guard keeps the
+	// retry from turning a rejected request into a silent default-branch clone
+	// if that ever changes: the retry below passes "" deliberately, but only as
+	// a probe whose result is discarded when the remote turns out to have
+	// content.
 	if err == nil || ref == "" || !missingRemoteRef(err) {
 		return empty, err
 	}

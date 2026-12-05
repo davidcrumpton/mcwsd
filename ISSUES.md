@@ -39,6 +39,28 @@ When the Workspace Daemon attempts to process a repository with no commits or fi
 2. Detection treated a directory containing only `.git` as "unknown", telling the agent to go find a build system in a repository with no files.  `detect.HasRepoFiles` now treats a `.git`-only tree as blank, with notes that say the workspace is already a clone (as opposed to a workspace provisioned without a repository, which keeps the old notes).
 3. The prepare response carries `"blank_repo": true` (also on `internal.Workspace`), and the provision job logs a `blank_repo` stage.  Nothing is auto-populated: no `README.md`, no initial commit.
 
+---
+
+### Empty `ref` Silently Clones the Remote's Default Branch
+
+A `prepare` request that named a repository but no ref was passed to `git clone --depth 1 -- <url> <dir>` with no `--branch`, so git checked out the remote's **default branch, whatever it is called** — `main`, `master`, `trunk`, anything.  The request never named that branch, the response never said which one it got, and the agent then committed and pushed from a base branch it had not chosen.  It also made the two "empty ref" meanings collide: "the caller did not care" and "the caller assumed `main`" looked identical to the daemon.
+
+**Impact:** Medium — a workspace can be provisioned from an unexpected base branch with nothing in the response to reveal it, which is worse than a failed request because the mistake only surfaces later, in a commit or a merge request against the wrong base.
+
+**Proposed fix:** Stop treating an empty ref as an instruction to clone the default branch.  Require the caller to name what to check out, and tell it the remote's default branch so it can retry explicitly.
+
+**Chosen fix (implemented):** `gitpush.ValidateRef` rejects an empty (or whitespace-only) ref with `ErrRefRequired`, and `cloneRepo` now calls it before any clone — nothing is written to the workspace directory.  Because a caller that sent no ref most likely wanted the default branch, `cloneRepo` enriches the error with `git ls-remote --symref <url> HEAD` when that lookup succeeds (best-effort, on the error path only):
+
+```text
+ref is required when a repository is requested: pass the branch, tag, or commit to check out
+(an empty ref is not treated as the remote's default branch); https://forge.example/o/r.git
+has default branch "trunk"
+```
+
+`POST /workspaces` maps `ErrRefRequired` to **400 Bad Request** rather than 500, since the request is wrong and not the daemon.  `ValidateRef` also refuses a ref that begins with `-`, carries control characters, or has surrounding whitespace — it reaches argv as the value of `--branch`.  The internal retry in `cloneInto` still clones without `--branch`, but only as a probe whose result is discarded when the remote turns out to have content, so the default branch is never used silently.
+
+Note: `mcwsd.py` still defaults `ref` to `main`, so on a repository whose default branch is `master` the daemon now fails with git's own `Remote branch main not found in upstream origin` (and the retry proves the repository is not empty) instead of quietly checking out `master`.  Making the tool resolve the forge's `default_branch` would remove that last round trip.
+
 ### Virtual Machine Provisioning
 
 We should add support for provisioning virtual machines for the purpose of agentic work.  The OpenBSD VMD provisioner already does this so we have an idea of how to do it on OpenBSD.  Perhaps support for any cross platform FOSS hypervisor is a good idea, e.g. QEMU/KVM.  This would allow us to have a BYO provisioner where you make a VM that does what you want.  Virtual machines bring more complexity:  FreeBSD machine with Jails in it??  That is possible but complex to do hence the reason for FreeBSD support for jails.

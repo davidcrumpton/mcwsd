@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/davidcrumpton/mcwsd/internal"
+	"github.com/davidcrumpton/mcwsd/internal/gitpush"
 	"github.com/davidcrumpton/mcwsd/internal/state"
 )
 
@@ -352,7 +354,11 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) err
 
 // PrepareRequest is the body for POST /workspaces.
 type PrepareRequest struct {
-	RepoURL      string            `json:"repo_url"`
+	RepoURL string `json:"repo_url"`
+	// Ref names what to check out: a branch, tag, or commit. It is required
+	// whenever RepoURL is set. An empty ref is rejected rather than read as
+	// "the remote's default branch", because that branch can be called anything
+	// and the workspace would then be based on a branch nobody named.
 	Ref          string            `json:"ref,omitempty"`
 	EnvOverrides map[string]string `json:"env_overrides,omitempty"`
 
@@ -413,6 +419,13 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		internal.Log.Error("provision_failed", "error", err)
+		// Naming a repository but no ref is the caller's mistake, not a daemon
+		// failure: say so, so an agent corrects the request instead of retrying
+		// it against a daemon it believes is broken.
+		if errors.Is(err, gitpush.ErrRefRequired) {
+			http.Error(w, redactURLCredentials(err.Error()), http.StatusBadRequest)
+			return
+		}
 		s.writeBackendError(w, r, err)
 		return
 	}

@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net/http/cgi"
 	"net/http/httptest"
 	"os"
@@ -130,19 +131,50 @@ func TestCloneInto_EmptyRepositoryWithRefIsBlankRepo(t *testing.T) {
 	}
 }
 
-// TestCloneInto_EmptyRepositoryWithoutRef covers the client that sends no ref:
-// git clones the empty remote successfully with a warning, and the result must
-// still be reported as a blank repo.
-func TestCloneInto_EmptyRepositoryWithoutRef(t *testing.T) {
+// TestCloneRepo_EmptyRefIsRejected covers the silent default-branch clone: with
+// no ref, `git clone` checks out whatever the remote's default branch is called
+// (here "trunk", elsewhere "main" or "master"), so the workspace would be based
+// on a branch the request never named and could not report. The request is
+// refused instead, and the error names the branch the caller can retry with.
+func TestCloneRepo_EmptyRefIsRejected(t *testing.T) {
 	requireGit(t)
-	url := serveBareRepo(t, "main", nil)
+	url := serveBareRepo(t, "trunk", map[string]string{"README.md": "hello\n"})
 
-	_, empty, err := cloneIntoURL(t, url, "")
-	if err != nil {
-		t.Fatalf("cloneInto: %v", err)
+	dir := t.TempDir()
+	empty, err := cloneRepo(context.Background(), dir, url, "", gitpush.Config{})
+	if err == nil {
+		t.Fatal("cloneRepo accepted a repository URL with no ref")
 	}
-	if !empty {
-		t.Fatal("cloneInto did not report the empty repository")
+	if !errors.Is(err, gitpush.ErrRefRequired) {
+		t.Fatalf("error is not ErrRefRequired: %v", err)
+	}
+	if empty {
+		t.Fatal("cloneRepo reported the repository as empty")
+	}
+	if !strings.Contains(err.Error(), `"trunk"`) {
+		t.Fatalf("error does not name the remote's default branch: %v", err)
+	}
+	// Nothing was cloned: refusing must not leave a default-branch working copy
+	// behind for the caller to find.
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil {
+		t.Fatalf("ReadDir: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("want an untouched directory, got %d entries", len(entries))
+	}
+}
+
+// TestCloneRepo_RejectsUnsafeRefs guards the ref that reaches argv as the value
+// of --branch.
+func TestCloneRepo_RejectsUnsafeRefs(t *testing.T) {
+	requireGit(t)
+	url := serveBareRepo(t, "main", map[string]string{"README.md": "hello\n"})
+
+	for _, ref := range []string{"   ", " main", "main ", "-upload-pack=/bin/sh", "ma\tin"} {
+		if _, err := cloneRepo(context.Background(), t.TempDir(), url, ref, gitpush.Config{}); err == nil {
+			t.Errorf("cloneRepo accepted ref %q", ref)
+		}
 	}
 }
 

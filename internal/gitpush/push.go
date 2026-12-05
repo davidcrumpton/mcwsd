@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -463,6 +464,39 @@ func ValidateRepoURL(raw string) error {
 	}
 
 	return fmt.Errorf("unsupported repository URL %q: only https://, http:// and git@host:path are allowed", raw)
+}
+
+// ErrRefRequired is the error a caller gets when it names a repository but no
+// ref to check out.
+//
+// git would happily clone the remote's default branch, whatever that branch
+// happens to be called (main, master, trunk, ...), so an empty ref would
+// silently pick the branch the agent works on and later pushes from — a base
+// branch the request never named and the daemon cannot report. The daemon
+// refuses the request instead, and names the remote's default branch so the
+// caller can retry with it explicitly (see backend.cloneRepo).
+var ErrRefRequired = errors.New(
+	"ref is required when a repository is requested: pass the branch, tag, or commit to check out " +
+		"(an empty ref is not treated as the remote's default branch)")
+
+// ValidateRef rejects a ref the daemon must not hand to git. The empty case is
+// ErrRefRequired; the rest mirror ValidateRepoURL: a ref reaches argv as the
+// value of --branch, so it must not look like an option or carry control
+// characters.
+func ValidateRef(ref string) error {
+	if strings.TrimSpace(ref) == "" {
+		return ErrRefRequired
+	}
+	if ref != strings.TrimSpace(ref) {
+		return fmt.Errorf("ref %q has leading or trailing whitespace", ref)
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("ref %q must not begin with '-'", ref)
+	}
+	if strings.ContainsAny(ref, "\x00\n\r\t") {
+		return fmt.Errorf("ref %q contains control characters", ref)
+	}
+	return nil
 }
 
 // ResolvePushRepoURL returns the repository URL git should use for the
