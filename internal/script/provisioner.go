@@ -326,12 +326,13 @@ func handleFromJS(r *Runtime, val goja.Value) (*runtime.RuntimeHandle, map[strin
 	}
 
 	handle := &runtime.RuntimeHandle{
-		OS:        runtime.OS(r.OS),
-		Isolation: runtime.IsolationType(r.Isolation),
-		Username:  strFromMap(m, "username"),
-		WorkDir:   strFromMap(m, "work_dir"),
-		NativeID:  strFromMap(m, "native_id"),
-		Privilege: runtime.PrivilegeRoot,
+		OS:                    runtime.OS(r.OS),
+		Isolation:             runtime.IsolationType(r.Isolation),
+		Username:              strFromMap(m, "username"),
+		WorkDir:               strFromMap(m, "work_dir"),
+		NativeID:              strFromMap(m, "native_id"),
+		Privilege:             runtime.PrivilegeRoot,
+		TransportNeedsNetwork: r.TransportNeedsNetwork,
 	}
 	if handle.NativeID == "" {
 		return nil, nil, fmt.Errorf("plugin %s: handle must set native_id", r.Name)

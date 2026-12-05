@@ -198,6 +198,74 @@ func (s *workspaceState) releaseNetwork(ctx context.Context, transport runtime.E
 	}
 }
 
+// networkedTransport keeps the workspace network attached for the duration of
+// every transport operation, for a runtime whose transport reaches the
+// workspace over the network (openbsd-vmd drives its VMs over ssh(1)).
+//
+// Such a runtime cannot be isolated and still be administered: detaching the
+// network also detaches the daemon's own control channel, so the first ReadFile
+// after a workspace went idle would fail. Core therefore treats "network off"
+// as "no traffic except ours": every operation attaches, runs, and detaches
+// again, so the workspace is unreachable between calls — the resting state that
+// matters — while the daemon keeps its access. The reference count is shared
+// with callers that hold the network open deliberately (an exec with
+// AllowNetwork, a background job), so an operation here can never cut a
+// connection another caller is still using.
+type networkedTransport struct {
+	inner runtime.ExecTransport
+	ws    *workspaceState
+	wsID  string
+}
+
+// wrapTransportForNetwork installs the wrapper when the runtime needs it and
+// returns the transport to store on the handle. Bootstrap is deliberately not
+// wrapped: it runs during provisioning, before the workspace state exists, and
+// while the network is still attached.
+func wrapTransportForNetwork(ws *workspaceState, wsID string) runtime.ExecTransport {
+	if ws.handle == nil || !ws.handle.TransportNeedsNetwork {
+		return ws.handle.Transport
+	}
+	return &networkedTransport{inner: ws.handle.Transport, ws: ws, wsID: wsID}
+}
+
+func (t *networkedTransport) Exec(ctx context.Context, cmd []string, workDir string, env []string) (*internal.ExecResult, error) {
+	if err := t.ws.acquireNetwork(ctx, t.inner, t.wsID); err != nil {
+		return nil, err
+	}
+	defer t.ws.releaseNetwork(ctx, t.inner, t.wsID)
+	return t.inner.Exec(ctx, cmd, workDir, env)
+}
+
+func (t *networkedTransport) CopyDirIn(ctx context.Context, hostSrcDir string, destPath string) error {
+	if err := t.ws.acquireNetwork(ctx, t.inner, t.wsID); err != nil {
+		return err
+	}
+	defer t.ws.releaseNetwork(ctx, t.inner, t.wsID)
+	return t.inner.CopyDirIn(ctx, hostSrcDir, destPath)
+}
+
+func (t *networkedTransport) ReadFile(ctx context.Context, path string) ([]byte, error) {
+	if err := t.ws.acquireNetwork(ctx, t.inner, t.wsID); err != nil {
+		return nil, err
+	}
+	defer t.ws.releaseNetwork(ctx, t.inner, t.wsID)
+	return t.inner.ReadFile(ctx, path)
+}
+
+func (t *networkedTransport) WriteFile(ctx context.Context, path string, content []byte, mode int64) error {
+	if err := t.ws.acquireNetwork(ctx, t.inner, t.wsID); err != nil {
+		return err
+	}
+	defer t.ws.releaseNetwork(ctx, t.inner, t.wsID)
+	return t.inner.WriteFile(ctx, path, content, mode)
+}
+
+// SetNetwork passes through untouched: acquireNetwork and releaseNetwork call
+// it, so acquiring a reference here would recurse.
+func (t *networkedTransport) SetNetwork(ctx context.Context, enabled bool) error {
+	return t.inner.SetNetwork(ctx, enabled)
+}
+
 // recordSecret remembers that a secret is currently granted to this workspace,
 // so Destroy can revoke it if the workspace goes away while the exec is still
 // running. Guarded because concurrent Execs can grant at the same time, and
@@ -621,6 +689,9 @@ func (b *Backend) RecoverWorkspaces(ctx context.Context) {
 			handle:    handle,
 			secrets:   make(map[string]int),
 		}
+		// The recovered handle's transport reaches the VM over the network, so
+		// it needs the same per-operation reattach as a freshly provisioned one.
+		handle.Transport = wrapTransportForNetwork(wsState, e.WorkspaceID)
 
 		b.mu.Lock()
 		b.workspaces[e.WorkspaceID] = wsState

@@ -142,6 +142,52 @@ function parseVMIDByName(output, vmName) {
 function localGuestIP(vmID) {
   return localNetworkPrefix + "." + vmID + "." + localGuestLast;
 }
+function vmIDFor(handle) {
+  const recorded = handle.vm_id;
+  if (typeof recorded === "number" && isFinite(recorded) && recorded > 0) {
+    return recorded;
+  }
+  const vmName = str(handle.native_id);
+  const status = host.run(escalate(["vmctl", "status"]));
+  if (!vmctlStatusOk(status)) {
+    throw new Error("failed to query vmctl status for VM " + vmName + ": " + status.stderr);
+  }
+  return parseVMIDByName(str(status.stdout), vmName);
+}
+function hostTapsFor(vmID, vmName) {
+  const res = host.run(["ifconfig", "-a"]);
+  if (res.exit_code !== 0) {
+    throw new Error("failed to list host interfaces: " + res.stderr);
+  }
+  const prefix = "vm" + vmID + "-if";
+  const suffix = "-" + vmName;
+  const taps = [];
+  let current = "";
+  for (const line of str(res.stdout).split("\n")) {
+    const head = /^([A-Za-z0-9._-]+):\s/.exec(line);
+    if (head !== null) {
+      current = head[1];
+      continue;
+    }
+    const desc = /^\s+description:\s*(.*)$/.exec(line);
+    if (desc === null || current === "") {
+      continue;
+    }
+    const label = desc[1].trim();
+    if (label.indexOf(prefix) !== 0) {
+      continue;
+    }
+    const rest = label.slice(prefix.length);
+    const dash = rest.indexOf("-");
+    if (dash <= 0 || !/^[0-9]+$/.test(rest.slice(0, dash)) || rest.slice(dash) !== suffix) {
+      continue;
+    }
+    if (taps.indexOf(current) === -1) {
+      taps.push(current);
+    }
+  }
+  return taps;
+}
 function vmctlStatusReachable(res) {
   const out = str(res.stdout);
   if (out.trim() === "") {
@@ -210,7 +256,7 @@ function isFatalSSHProbeError(stderr) {
   const s = str(stderr).toLowerCase();
   return s.indexOf("permission denied (publickey") !== -1 || s.indexOf("permission denied (keyboard-interactive") !== -1 || s.indexOf("doas:") !== -1 || s.indexOf("sudo:") !== -1 || s.indexOf("operation not permitted") !== -1;
 }
-function handleFor(vmName, ip, workDir) {
+function handleFor(vmName, vmID, ip, workDir) {
   const user = loginUser();
   const privilege = user === "root" ? "root" : "user";
   const escalation = user === "root" ? "" : guestEscalation();
@@ -220,6 +266,7 @@ function handleFor(vmName, ip, workDir) {
     username: user,
     privilege,
     os: guestOS(),
+    vm_id: vmID,
     ip,
     port: sshPort(),
     key_path: sshKey(),
@@ -326,10 +373,15 @@ function destroyVM(vmName) {
 const openbsdVMDPlugin = {
   name: "openbsd-vmd",
   description: "OpenBSD vmd(8) virtual machines, driven through vmctl(8) and ssh(1)",
-  version: "1.0.0",
+  version: "1.1.0",
   os: "openbsd",
   isolation: "vm",
-  binaries: ["vmctl", "ssh", "arp", "mkdir", "rm", "ls", "test", "doas", "sudo"],
+  binaries: ["vmctl", "ssh", "arp", "ifconfig", "mkdir", "rm", "ls", "test", "doas", "sudo"],
+  // The daemon reaches this runtime over ssh(1), so detaching the workspace
+  // network also detaches the daemon's own control channel. Core therefore
+  // reattaches the network around every transport operation; see
+  // setNetwork below for what "attached" means on the host.
+  transport_needs_network: true,
   // The only address a VM is probed at is its vmd(8) local interface,
   // 100.64.<id>.3 (see localNetworkPrefix). 100.64.0.0/10 is the whole CGNAT
   // block vmd allocates from, so this covers every VM id without naming one.
@@ -488,7 +540,7 @@ const openbsdVMDPlugin = {
     const vmID = parseVMID(str(started.stdout) + "\n" + str(started.stderr));
     const ip = localGuestIP(vmID);
     waitForSSH(ip);
-    return handleFor(vmName, ip, spec.work_dir);
+    return handleFor(vmName, vmID, ip, spec.work_dir);
   },
   destroy(handle) {
     destroyVM(str(handle.native_id));
@@ -512,7 +564,7 @@ const openbsdVMDPlugin = {
     }
     const vmID = parseVMIDByName(str(status.stdout), nativeID);
     const ip = localGuestIP(vmID);
-    return handleFor(nativeID, ip, workDir);
+    return handleFor(nativeID, vmID, ip, workDir);
   },
   cleanupOrphans(keep) {
     const root = vmRoot();
@@ -553,6 +605,32 @@ const openbsdVMDPlugin = {
     const fullEnv = ["PATH=" + guestPath].concat(env || []);
     const payload = remotePayload(str(handle.escalation), cmd, workDir, fullEnv);
     return sshArgv(str(handle.ip), num(handle.port, sshPort()), str(handle.username), str(handle.key_path), payload, 55);
+  },
+  // setNetwork takes the VM's network away by taking its host-side tap(4)
+  // interface down. That is the host side of the link, so it needs nothing from
+  // the guest and is reversible in the other direction — bringing the guest's
+  // own interface down would be a one-way trip, because re-enabling it would
+  // have to travel over the network that was just cut. vmctl(8) sanctions this
+  // explicitly: "Any valid host-side interface configuration may be performed
+  // on these tap interfaces". A link that is down drops the connections that are
+  // already open, which is what "the task is finished" has to mean.
+  setNetwork(handle, enabled) {
+    const vmName = str(handle.native_id);
+    validateVMName(vmName);
+    const vmID = vmIDFor(handle);
+    const taps = hostTapsFor(vmID, vmName);
+    if (taps.length === 0) {
+      throw new Error(
+        "no host tap interface labelled " + JSON.stringify("vm" + vmID + "-if*-" + vmName) + " for VM " + vmName + ": was it started without a local interface (-L)?"
+      );
+    }
+    const state = enabled ? "up" : "down";
+    for (const tap of taps) {
+      const res = host.run(escalate(["ifconfig", tap, state]));
+      if (res.exit_code !== 0) {
+        throw new Error("failed to set " + tap + " " + state + " for VM " + vmName + ": " + res.stderr);
+      }
+    }
   }
 };
 module.exports = openbsdVMDPlugin;

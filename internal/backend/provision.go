@@ -845,11 +845,16 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	}
 
 	b.mu.Lock()
-	b.workspaces[wsID] = &workspaceState{
+	wsState := &workspaceState{
 		workspace: ws,
 		handle:    handle,
 		secrets:   make(map[string]int),
 	}
+	// A runtime reached over the network (openbsd-vmd) cannot stay isolated and
+	// still be administered; from here on every transport operation reattaches
+	// the network for its own duration.
+	handle.Transport = wrapTransportForNetwork(wsState, wsID)
+	b.workspaces[wsID] = wsState
 	b.mu.Unlock()
 
 	logger.Info("provision_complete", "workspace_id", wsID, "cache_hit", cacheHit)

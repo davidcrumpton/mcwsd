@@ -59,6 +59,18 @@ function networkMode() {
 function vnetGateway() {
   return str(host.options["freebsd-vnet-gateway"]);
 }
+function requireNoJailIPv4(jailName) {
+  const res = host.run(escalate(["jls", "-j", jailName, "-n", "ip4.addr"]));
+  if (res.exit_code !== 0) {
+    return;
+  }
+  const m = /[0-9]{1,3}(\.[0-9]{1,3}){3}/.exec(str(res.stdout));
+  if (m !== null) {
+    throw new Error(
+      "jail " + jailName + " still has IPv4 address " + m[0] + " after ip4=disable; its network is still reachable"
+    );
+  }
+}
 function ipPoolSize() {
   return num(host.options["ip-pool-size"], 0);
 }
@@ -766,6 +778,12 @@ const freebsdJailPlugin = {
     if (templateBaseURL() === "") {
       validateArch();
     }
+    if (networkMode() === "shared") {
+      host.log(
+        1,
+        "freebsd-jail: network-mode=shared cannot drop established connections; a finished workspace is cut with `jail -m ip4=disable`, which removes its IPv4 address but leaves connections that are already open. Use --freebsd-network-mode=vnet for a link that can be taken down."
+      );
+    }
     if (escalator() !== "") {
       const res = host.run(escalate(["jls"]));
       if (res.exit_code !== 0) {
@@ -942,6 +960,9 @@ const freebsdJailPlugin = {
     const res = host.run(escalate(["jail", "-m", "name=" + str(handle.native_id), "ip4=" + mode]));
     if (res.exit_code !== 0) {
       throw new Error("failed to set jail network " + mode + ": " + res.stderr);
+    }
+    if (!enabled) {
+      requireNoJailIPv4(str(handle.native_id));
     }
   },
   bootstrapCmd() {

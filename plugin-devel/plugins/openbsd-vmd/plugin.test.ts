@@ -22,6 +22,7 @@ const plugin = pluginModule as unknown as {
   recover: (id: string, workDir: string) => Record<string, unknown>;
   cleanupOrphans: (keep: string[]) => number;
   execArgs: (h: Record<string, unknown>, cmd: string[], wd: string, env: string[], o: { stdin: boolean; root: boolean }) => string[];
+  setNetwork: (h: Record<string, unknown>, enabled: boolean) => void;
 };
 
 interface RunCall {
@@ -554,5 +555,114 @@ describe("openbsd-vmd plugin", () => {
     expect(runs.some((r) => r.argv[0] === "mkdir" && r.argv.join(" ").indexOf(root) !== -1)).toBe(false);
     // The nearest existing ancestor was checked for writability instead.
     expect(runs.some((r) => r.argv.join(" ") === "test -w /var/wsd/vms")).toBe(true);
+  });
+
+  // --- network teardown -----------------------------------------------------
+  //
+  // The daemon's own channel to a VM is ssh(1) over the very network it is
+  // isolating, so teardown has to happen on the host side of the link: the
+  // tap(4) interface vmd(8) created for the VM. Bringing the guest's interface
+  // down instead would be a one-way trip (re-enabling it would need the network
+  // that was just cut).
+
+  it("declares that its transport needs the network, and ifconfig", () => {
+    expect((plugin as unknown as { transport_needs_network?: boolean }).transport_needs_network).toBe(true);
+    expect(plugin.binaries).toContain("ifconfig");
+  });
+
+  /** ifconfig-a output for the given interface descriptions. */
+  function ifconfigOutput(descriptions: Record<string, string>): string {
+    const blocks: string[] = [];
+    for (const iface of Object.keys(descriptions)) {
+      blocks.push(
+        iface + ": flags=8842<BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500",
+        "\tlladdr fe:e1:ba:d8:50:d1",
+        "\tdescription: " + descriptions[iface],
+        "\tindex 15 priority 0 llprio 3",
+        "\tgroups: tap",
+        "\tstatus: active",
+      );
+    }
+    return blocks.join("\n") + "\n";
+  }
+
+  function installNetworkHost(descriptions: Record<string, string>, runs: RunCall[]) {
+    return installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "doas" ? argv.slice(1) : argv;
+        if (eff[0] === "ifconfig" && eff[1] === "-a") {
+          return { stdout: ifconfigOutput(descriptions), stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+  }
+
+  it("takes the VM's host tap down and back up", () => {
+    const runs: RunCall[] = [];
+    installNetworkHost({ tap3: "vm6-if0-" + vmName }, runs);
+
+    plugin.setNetwork({ native_id: vmName, vm_id: 6 }, false);
+    plugin.setNetwork({ native_id: vmName, vm_id: 6 }, true);
+
+    const ifconfigCalls = runs.filter((r) => r.argv.join(" ").indexOf("ifconfig tap3") !== -1);
+    expect(ifconfigCalls.map((r) => r.argv)).toEqual([
+      ["doas", "ifconfig", "tap3", "down"],
+      ["doas", "ifconfig", "tap3", "up"],
+    ]);
+  });
+
+  it("brings down every NIC the VM has", () => {
+    const runs: RunCall[] = [];
+    installNetworkHost({ tap3: "vm6-if0-" + vmName, tap4: "vm6-if1-" + vmName }, runs);
+
+    plugin.setNetwork({ native_id: vmName, vm_id: 6 }, false);
+
+    const touched = runs
+      .map((r) => r.argv.join(" "))
+      .filter((a) => a.indexOf("ifconfig tap") !== -1 && a.indexOf("-a") === -1);
+    expect(touched).toEqual(["doas ifconfig tap3 down", "doas ifconfig tap4 down"]);
+  });
+
+  // vm1 vs vm10, and this VM's name vs another VM's, are exactly the collisions
+  // a prefix test would get wrong — and getting it wrong cuts a live guest's
+  // network.
+  it("ignores taps whose description belongs to another VM", () => {
+    const runs: RunCall[] = [];
+    installNetworkHost({ tap1: "vm60-if0-" + vmName, tap2: "vm6-if0-other-vm" }, runs);
+
+    expect(() => plugin.setNetwork({ native_id: vmName, vm_id: 6 }, false)).toThrow(/no host tap interface/);
+    expect(runs.some((r) => r.argv.join(" ").indexOf("ifconfig tap") !== -1 && r.argv.indexOf("-a") === -1)).toBe(false);
+  });
+
+  it("asks vmctl status for the id when the handle does not carry one", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        const eff = argv[0] === "doas" ? argv.slice(1) : argv;
+        if (eff[0] === "vmctl" && eff[1] === "status") {
+          return {
+            stdout: "   ID   PID VCPUS MAXMEM CURMEM TTY OWNER NAME\n    6 12345     1   1.0G    64M ttyp3  root " + vmName + "\n",
+            stderr: "",
+            exit_code: 0,
+          };
+        }
+        if (eff[0] === "ifconfig" && eff[1] === "-a") {
+          return { stdout: ifconfigOutput({ tap3: "vm6-if0-" + vmName }), stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+
+    plugin.setNetwork({ native_id: vmName }, false);
+
+    expect(runs.some((r) => r.argv.join(" ") === "doas vmctl status")).toBe(true);
+    expect(runs.some((r) => r.argv.join(" ") === "doas ifconfig tap3 down")).toBe(true);
   });
 });

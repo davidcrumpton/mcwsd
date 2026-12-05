@@ -79,6 +79,16 @@ func TestDeployedOpenBSDVMDPlugin(t *testing.T) {
 	if r.Name != "openbsd-vmd" || r.OS != "openbsd" || r.Isolation != "vm" {
 		t.Fatalf("metadata = %q/%q/%q", r.Name, r.OS, r.Isolation)
 	}
+	// The daemon reaches these VMs over ssh(1), so the declaration that decides
+	// whether core reattaches the network around every transport operation has
+	// to be present — without it, the first file read after a workspace went
+	// idle would find the control channel cut.
+	if !r.TransportNeedsNetwork {
+		t.Fatal("openbsd-vmd does not declare transport_needs_network")
+	}
+	if !r.binaries["ifconfig"] {
+		t.Fatalf("ifconfig binary not allowed: %v", r.binaries)
+	}
 	for _, b := range []string{"vmctl", "ssh", "doas"} {
 		if !r.binaries[b] {
 			t.Fatalf("%s binary not allowed: %v", b, r.binaries)

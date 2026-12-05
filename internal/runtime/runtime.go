@@ -81,6 +81,15 @@ type RuntimeHandle struct {
 	// once the runtime is gone. Empty when no base path is configured.
 	WorkspaceHostDir string
 
+	// TransportNeedsNetwork reports that Transport reaches the runtime over the
+	// network (openbsd-vmd drives its VMs over ssh(1)). SetNetwork(false) then
+	// cuts the daemon's own control channel as well as the workspace's traffic,
+	// so core reattaches the network around every transport operation instead
+	// of assuming a detached network only affects the workspace. False for
+	// transports that reach the runtime locally (docker exec, jexec, ...),
+	// where detaching costs nothing.
+	TransportNeedsNetwork bool
+
 	// Transport is how callers execute commands and move files in/out of
 	// this runtime. Never nil on a successfully provisioned handle.
 	Transport ExecTransport

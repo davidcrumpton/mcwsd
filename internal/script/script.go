@@ -51,6 +51,12 @@ type Runtime struct {
 	// is shaped differently from http_domains.
 	NetAllow []string
 
+	// TransportNeedsNetwork reports that this plugin's transport reaches the
+	// workspace over the network (openbsd-vmd's ssh(1)), so detaching the
+	// workspace network also detaches the daemon's control channel. See
+	// runtime.RuntimeHandle.TransportNeedsNetwork.
+	TransportNeedsNetwork bool
+
 	src string
 
 	// transport holds the pure argv-mapping functions. It is a separate VM
@@ -131,6 +137,7 @@ func Load(path string) (*Runtime, error) {
 	if err := r.validateNetManifest(); err != nil {
 		return nil, err
 	}
+	r.TransportNeedsNetwork = boolOrFalse(obj, "transport_needs_network")
 
 	// Extract the transport callables into a long-lived VM whose host object
 	// is fixed (no per-call context), so they cannot observe per-call state.

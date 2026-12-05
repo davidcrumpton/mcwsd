@@ -343,6 +343,13 @@ export interface RuntimePlugin {
    *  link-local, multicast and unspecified, which are refused regardless. A
    *  declared list whose option is unset permits nothing. */
   net_allow?: string[];
+  /** Declare that this plugin's transport reaches the workspace over the
+   *  network (ssh(1) to a VM), so `setNetwork(handle, false)` also cuts the
+   *  daemon's own control channel. Core then reattaches the network around
+   *  every transport operation (exec, file reads and writes, copy-in) instead
+   *  of assuming a detached network only affects the workspace. Omit it for
+   *  transports that reach the runtime locally (docker exec, jexec). */
+  transport_needs_network?: boolean;
 
   init?(): void;
   validate?(): void;

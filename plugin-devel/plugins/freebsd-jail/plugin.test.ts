@@ -179,6 +179,69 @@ describe("freebsd-jail plugin", () => {
     expect(runs[0].argv).toEqual(["mdo", "jexec", "wsd-ws-abc", "ifconfig", "e0b_wswsabc", "up"]);
   });
 
+  // Shared-IP teardown is a policy change on the host's stack, so the only
+  // evidence that it worked is the jail's address list. Verify it rather than
+  // reporting a clean disconnect for a jail that is still reachable.
+  it("verifies that ip4=disable removed the jail's address", () => {
+    const runs: RunCall[] = [];
+    installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        runs.push({ argv });
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    plugin.setNetwork({ native_id: "wsd-ws-abc", vnet_interface: "" }, false);
+    expect(runs[1].argv).toEqual(["mdo", "jls", "-j", "wsd-ws-abc", "-n", "ip4.addr"]);
+  });
+
+  it("fails the teardown when the jail still has an IPv4 address", () => {
+    installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        const eff = argv[0] === "mdo" ? argv.slice(1) : argv;
+        if (eff[0] === "jls") {
+          return { stdout: "ip4.addr=192.168.122.100\n", stderr: "", exit_code: 0 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.setNetwork({ native_id: "wsd-ws-abc", vnet_interface: "" }, false)).toThrow(
+      /still has IPv4 address 192\.168\.122\.100/,
+    );
+  });
+
+  it("does not invent a teardown failure from a jls that cannot report", () => {
+    installMockHost({
+      binaries: plugin.binaries,
+      options: { ...defaultOptions },
+      run: (argv: string[]) => {
+        const eff = argv[0] === "mdo" ? argv.slice(1) : argv;
+        if (eff[0] === "jls") {
+          return { stdout: "", stderr: "jls: unknown jail: wsd-ws-abc", exit_code: 1 };
+        }
+        return { stdout: "", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(() => plugin.setNetwork({ native_id: "wsd-ws-abc", vnet_interface: "" }, false)).not.toThrow();
+  });
+
+  it("warns at startup that shared-mode jails keep established connections", () => {
+    const h = captureHost([]);
+    plugin.init();
+    const logged = (h.log as unknown as { mock: { calls: [number, string][] } }).mock.calls.map(([, msg]) => msg);
+    expect(logged.some((msg) => msg.includes("cannot drop established connections"))).toBe(true);
+  });
+
+  it("stays quiet about established connections in VNET mode", () => {
+    const h = captureHost([], { "freebsd-network-mode": "vnet", "freebsd-dns-servers": "192.168.122.1" });
+    plugin.init();
+    const logged = (h.log as unknown as { mock: { calls: [number, string][] } }).mock.calls.map(([, msg]) => msg);
+    expect(logged.some((msg) => msg.includes("cannot drop established connections"))).toBe(false);
+  });
+
   it("generates a shared-stack jail.conf with the expected mounts", () => {
     const runs: RunCall[] = [];
     captureHost(runs);

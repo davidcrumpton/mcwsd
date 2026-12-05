@@ -141,6 +141,15 @@ The daemon disconnects networks when a task is done so a process can't communica
 
 **Proposed fix:** Review and implement platform-specific network teardown using firewall or host-side interface controls, then validate with a per-platform test matrix.
 
+**Chosen fix (implemented, partly verified):** teardown is now driven from the host side on both BSD runtimes, and what cannot be enforced is declared instead of assumed.
+
+- **OpenBSD vmd(8)** — `plugins/openbsd-vmd.js` had no `setNetwork` at all, so every teardown failed with "not a function" and the VM stayed online. It now takes the VM's **host-side `tap(4)` interface down**: vmd(8) labels each tap it allocates `description: vm<id>-if<index>-<name>` (vmctl(8), LOCAL INTERFACES), and vmctl(8) explicitly allows host-side interface configuration on it. The guest's own interface cannot be used — re-enabling it would have to travel over the network that was just cut. The whole label is matched, so `vm1` cannot take `vm10`'s link down, and every NIC the VM has is toggled. A link that is down drops established connections, not just new ones.
+- **The SSH problem that blocked it** — this runtime's transport *is* the network: `ReadFile`/`WriteFile`/`Exec` all go over ssh(1) to `100.64.<id>.3`, so a workspace left detached could not be read, written or executed in. Plugins now declare `transport_needs_network`, and core wraps such a transport so every operation attaches the network, runs, and detaches again (sharing the existing reference count with `allow_network` execs and background jobs, so an operation can never cut a connection another caller is holding). The workspace is unreachable between calls, which is the state that matters, and the daemon keeps its access.
+- **FreeBSD jails, VNET mode** — unchanged and correct: `jexec <jail> ifconfig <vif> down` is inside the jail's own stack, so it is reversible from the host and drops live connections.
+- **FreeBSD jails, shared mode (the default)** — `jail -m ip4=disable` removes the jail's IPv4 address, which stops new IPv4 sockets, but a shared-IP jail shares the host's stack: **a connection that is already established keeps working**. No jail parameter can drop it, and the only real fix is a host firewall rule (`ipfw`/`pf`) keyed on the jail's address, which needs operator-provisioned anchors the daemon must not edit itself. So the daemon now (a) verifies the address is really gone after `ip4=disable` and reports a teardown failure if it is not, and (b) warns once at startup that shared mode cannot drop established connections and that `--freebsd-network-mode=vnet` gives a link that can be taken down.
+
+**Still open:** the `ipfw`/`pf` path for shared-mode jails, and a live per-platform test (the plugin tests cover the argv and the tap matching, not a real link). Use VNET mode where the isolation guarantee matters.
+
 ### Root Check
 
 The root check comes too early.  I should be able to know the version and perhaps we should only enfore root on `daemon`, `status`, and `cleanup` modes where you should be the run as user for proper access.

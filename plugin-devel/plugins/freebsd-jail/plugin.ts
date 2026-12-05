@@ -113,6 +113,27 @@ function networkMode(): string {
 function vnetGateway(): string {
   return str(host.options["freebsd-vnet-gateway"]);
 }
+
+// requireNoJailIPv4 checks that `jail -m ip4=disable` really took the jail's
+// IPv4 address away. A shared-IP jail shares the host's stack, so that policy
+// change is the whole of the teardown: if the kernel left an address behind,
+// the finished workspace is still reachable and the caller must be told rather
+// than reading a clean log line. A `jls` that cannot report (non-zero exit, or
+// output with no address in it) is not treated as a failure — the change has
+// already been made, and the check must not invent a teardown error out of a
+// reporting quirk.
+function requireNoJailIPv4(jailName: string): void {
+  const res = host.run(escalate(["jls", "-j", jailName, "-n", "ip4.addr"]));
+  if (res.exit_code !== 0) {
+    return;
+  }
+  const m = /[0-9]{1,3}(\.[0-9]{1,3}){3}/.exec(str(res.stdout));
+  if (m !== null) {
+    throw new Error(
+      "jail " + jailName + " still has IPv4 address " + m[0] + " after ip4=disable; its network is still reachable",
+    );
+  }
+}
 function ipPoolSize(): number {
   return num(host.options["ip-pool-size"], 0);
 }
@@ -1043,6 +1064,21 @@ const freebsdJailPlugin: RuntimePlugin = {
     if (templateBaseURL() === "") {
       validateArch();
     }
+    // A shared-IP jail shares the host's network stack, so "network off" can
+    // only be expressed as a policy change (ip4=disable): the jail's address is
+    // taken away, which stops new IPv4 sockets, but a connection that is
+    // already established keeps working until it closes. Operators deserve to
+    // hear that at startup rather than infer it from a workspace that is
+    // supposed to be offline but still talks.
+    if (networkMode() === "shared") {
+      host.log(
+        1,
+        "freebsd-jail: network-mode=shared cannot drop established connections; " +
+          "a finished workspace is cut with `jail -m ip4=disable`, which removes its IPv4 address " +
+          "but leaves connections that are already open. Use --freebsd-network-mode=vnet for a link " +
+          "that can be taken down.",
+      );
+    }
     if (escalator() !== "") {
       const res = host.run(escalate(["jls"]));
       if (res.exit_code !== 0) {
@@ -1262,6 +1298,9 @@ const freebsdJailPlugin: RuntimePlugin = {
     const res = host.run(escalate(["jail", "-m", "name=" + str(handle.native_id), "ip4=" + mode]));
     if (res.exit_code !== 0) {
       throw new Error("failed to set jail network " + mode + ": " + res.stderr);
+    }
+    if (!enabled) {
+      requireNoJailIPv4(str(handle.native_id));
     }
   },
 

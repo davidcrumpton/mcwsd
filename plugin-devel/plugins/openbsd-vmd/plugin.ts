@@ -218,6 +218,66 @@ function localGuestIP(vmID: number): string {
   return localNetworkPrefix + "." + vmID + "." + localGuestLast;
 }
 
+// vmIDFor returns the running VM's numeric id: from the handle when it carries
+// one (both provision and recover record it), otherwise from `vmctl status`.
+// The id is what labels the VM's host-side tap(4) interfaces.
+function vmIDFor(handle: Handle): number {
+  const recorded = handle.vm_id;
+  if (typeof recorded === "number" && isFinite(recorded) && recorded > 0) {
+    return recorded;
+  }
+  const vmName = str(handle.native_id);
+  const status = host.run(escalate(["vmctl", "status"]));
+  if (!vmctlStatusOk(status)) {
+    throw new Error("failed to query vmctl status for VM " + vmName + ": " + status.stderr);
+  }
+  return parseVMIDByName(str(status.stdout), vmName);
+}
+
+// hostTapsFor returns the host-side tap(4) interfaces that vmd(8) created for a
+// VM's network interfaces, read out of `ifconfig -a`.
+//
+// vmd(8) labels every tap it allocates with
+// "description: vm<id>-if<index>-<name>" (vmctl(8), LOCAL INTERFACES), so the
+// label — not interface order — is what identifies the interface belonging to
+// this VM. The whole label is matched: an id or a name on its own would let
+// "vm1" match "vm10"'s interface and cut the wrong guest's network.
+function hostTapsFor(vmID: number, vmName: string): string[] {
+  const res = host.run(["ifconfig", "-a"]);
+  if (res.exit_code !== 0) {
+    throw new Error("failed to list host interfaces: " + res.stderr);
+  }
+  const prefix = "vm" + vmID + "-if";
+  const suffix = "-" + vmName;
+  const taps: string[] = [];
+  let current = "";
+  for (const line of str(res.stdout).split("\n")) {
+    const head = /^([A-Za-z0-9._-]+):\s/.exec(line);
+    if (head !== null) {
+      current = head[1];
+      continue;
+    }
+    const desc = /^\s+description:\s*(.*)$/.exec(line);
+    if (desc === null || current === "") {
+      continue;
+    }
+    const label = desc[1].trim();
+    if (label.indexOf(prefix) !== 0) {
+      continue;
+    }
+    // "vm1-if0-wsd-abc" -> rest "0-wsd-abc": a numeric index, then "-<name>".
+    const rest = label.slice(prefix.length);
+    const dash = rest.indexOf("-");
+    if (dash <= 0 || !/^[0-9]+$/.test(rest.slice(0, dash)) || rest.slice(dash) !== suffix) {
+      continue;
+    }
+    if (taps.indexOf(current) === -1) {
+      taps.push(current);
+    }
+  }
+  return taps;
+}
+
 // vmctlStatusReachable reports whether `vmctl status` actually reached vmd(8).
 // vmctl(8) exits non-zero when there are no VMs to list, which is the normal
 // startup state, so the exit code alone cannot distinguish "empty" from
@@ -342,8 +402,10 @@ function isFatalSSHProbeError(stderr: string): boolean {
 
 // handleFor builds the per-workspace handle. Beyond the four fixed fields it
 // carries the SSH connection details (ip/port/key/escalation) that execArgs
-// needs, plus the guest os so the handle reports the right package-manager OS.
-function handleFor(vmName: string, ip: string, workDir: string): Handle {
+// needs, the guest os so the handle reports the right package-manager OS, and
+// the VM id, which is what identifies the VM's host-side tap(4) interface when
+// the network is toggled (see setNetwork).
+function handleFor(vmName: string, vmID: number, ip: string, workDir: string): Handle {
   const user = loginUser();
   const privilege: "root" | "user" = user === "root" ? "root" : "user";
   const escalation = user === "root" ? "" : guestEscalation();
@@ -353,6 +415,7 @@ function handleFor(vmName: string, ip: string, workDir: string): Handle {
     username: user,
     privilege: privilege,
     os: guestOS(),
+    vm_id: vmID,
     ip: ip,
     port: sshPort(),
     key_path: sshKey(),
@@ -501,10 +564,15 @@ function destroyVM(vmName: string): void {
 const openbsdVMDPlugin: RuntimePlugin = {
   name: "openbsd-vmd",
   description: "OpenBSD vmd(8) virtual machines, driven through vmctl(8) and ssh(1)",
-  version: "1.0.0",
+  version: "1.1.0",
   os: "openbsd",
   isolation: "vm",
-  binaries: ["vmctl", "ssh", "arp", "mkdir", "rm", "ls", "test", "doas", "sudo"],
+  binaries: ["vmctl", "ssh", "arp", "ifconfig", "mkdir", "rm", "ls", "test", "doas", "sudo"],
+  // The daemon reaches this runtime over ssh(1), so detaching the workspace
+  // network also detaches the daemon's own control channel. Core therefore
+  // reattaches the network around every transport operation; see
+  // setNetwork below for what "attached" means on the host.
+  transport_needs_network: true,
   // The only address a VM is probed at is its vmd(8) local interface,
   // 100.64.<id>.3 (see localNetworkPrefix). 100.64.0.0/10 is the whole CGNAT
   // block vmd allocates from, so this covers every VM id without naming one.
@@ -710,7 +778,7 @@ const openbsdVMDPlugin: RuntimePlugin = {
 
     waitForSSH(ip);
 
-    return handleFor(vmName, ip, spec.work_dir);
+    return handleFor(vmName, vmID, ip, spec.work_dir);
   },
 
   destroy(handle: Handle): void {
@@ -740,7 +808,7 @@ const openbsdVMDPlugin: RuntimePlugin = {
     }
     const vmID = parseVMIDByName(str(status.stdout), nativeID);
     const ip = localGuestIP(vmID);
-    return handleFor(nativeID, ip, workDir);
+    return handleFor(nativeID, vmID, ip, workDir);
   },
 
   cleanupOrphans(keep: string[]): number {
@@ -790,6 +858,34 @@ const openbsdVMDPlugin: RuntimePlugin = {
     const fullEnv = ["PATH=" + guestPath].concat(env || []);
     const payload = remotePayload(str(handle.escalation), cmd, workDir, fullEnv);
     return sshArgv(str(handle.ip), num(handle.port, sshPort()), str(handle.username), str(handle.key_path), payload, 55);
+  },
+
+  // setNetwork takes the VM's network away by taking its host-side tap(4)
+  // interface down. That is the host side of the link, so it needs nothing from
+  // the guest and is reversible in the other direction — bringing the guest's
+  // own interface down would be a one-way trip, because re-enabling it would
+  // have to travel over the network that was just cut. vmctl(8) sanctions this
+  // explicitly: "Any valid host-side interface configuration may be performed
+  // on these tap interfaces". A link that is down drops the connections that are
+  // already open, which is what "the task is finished" has to mean.
+  setNetwork(handle: Handle, enabled: boolean): void {
+    const vmName = str(handle.native_id);
+    validateVMName(vmName);
+    const vmID = vmIDFor(handle);
+    const taps = hostTapsFor(vmID, vmName);
+    if (taps.length === 0) {
+      throw new Error(
+        "no host tap interface labelled " + JSON.stringify("vm" + vmID + "-if*-" + vmName) +
+          " for VM " + vmName + ": was it started without a local interface (-L)?",
+      );
+    }
+    const state = enabled ? "up" : "down";
+    for (const tap of taps) {
+      const res = host.run(escalate(["ifconfig", tap, state]));
+      if (res.exit_code !== 0) {
+        throw new Error("failed to set " + tap + " " + state + " for VM " + vmName + ": " + res.stderr);
+      }
+    }
   },
 };
 
