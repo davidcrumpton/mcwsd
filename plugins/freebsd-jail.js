@@ -36,7 +36,7 @@ const containersDirName = "containers";
 const defaultRelease = "15.1-RELEASE";
 const defaultBaseURL = "https://download.freebsd.org/releases";
 const jailPath = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
-const bootstrapScript = "certctl rehash && env ASSUME_ALWAYS_YES=yes pkg bootstrap -y && pkg install -y git ca_root_nss && git config --system --add safe.directory '*'";
+const bootstrapScript = "certctl rehash && env ASSUME_ALWAYS_YES=yes pkg bootstrap -y && pkg install -y git ca_root_nss; rc=$?; { git config --system --get-all safe.directory 2>/dev/null | grep -qxF '*' || git config --system --add safe.directory '*'; }; exit $rc";
 const safeNameRE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const ipv4RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const jailIP4AddrRE = /ip4\.addr \+= "([^"]+)"/;

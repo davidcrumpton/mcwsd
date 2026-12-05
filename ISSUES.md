@@ -327,6 +327,14 @@ The clone is created under one uid (the provisioning/root context) while `git` e
 
 **Proposed fix:** Make the working copy owned by the user that will run git inside it — `chown -R <workspace-uid> /workspace/repo` after the clone (or perform the clone as that user). As a belt-and-suspenders for the single-tenant sandbox, set `safe.directory` for the work dir in the workspace image (`git config --global --add safe.directory '*'`, or scope it to `/workspace/repo`). Add a git smoke test to provisioning so an ownership mismatch fails loudly instead of silently.
 
+**Chosen fix (implemented):** three parts, in the order they take effect.
+
+1. **The copy no longer imports the daemon's uid.** `CopyDirIn` streams a tar archive built on the host, and the extraction preserved the archived owner — so a repo created by `_wsd` (uid 1001) landed inside a jail or VM owned by 1001, a user that does not exist there, while git ran as root. The extraction now passes `--no-same-owner` (`copyInExtractArgv`), so the files belong to the user doing the extracting, which is the ownership the runtime expects.
+2. **A check that fails loudly, and repairs when it can.** After bootstrap (which is where a runtime that does not ship git installs it), provisioning runs `git -C <work_dir> rev-parse --is-inside-work-tree`. If git answers with its ownership complaint, core hands the tree to the exec user (`chown -R <handle.Username>`) and asks again; if git still refuses, provisioning fails with git's own words instead of registering a workspace whose every git command will fail. Any other failure — no git yet, not a repository — is not an ownership problem and is left alone (`repo_ownership_check_skipped`).
+3. **The `safe.directory` belt is no longer skippable.** `freebsd-jail`'s bootstrap had the entry as the tail of an `&&` chain, so it never ran whenever an earlier step failed — the same bug `zones` had. It now runs unconditionally (guarded against duplicate entries) while the chain's own exit status is still what gets reported.
+
+Verified by unit tests for the repair path (`repoowner_test.go`) and the plugin bootstrap argv; the jail-side ownership itself can only be confirmed on a real FreeBSD host, where `mcwsd full-test`'s git check (exit 128) is the signal.
+
 ---
 
 ### GitHub commit/PR daemon (freebsd) has an invalid `GITHUB_TOKEN`

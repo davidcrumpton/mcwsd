@@ -199,6 +199,17 @@ func (t *ExecTransport) SetNetwork(ctx context.Context, enabled bool) error {
 	return t.provisioner.setNetwork(ctx, t.handle, enabled)
 }
 
+// copyInExtractArgv is the in-runtime half of CopyDirIn: unpack the streamed
+// archive into the destination directory, which the caller appends.
+//
+// --no-same-owner is not optional. The archive is created on the host, so
+// without it the extraction reproduces the daemon's uid/gid inside the runtime —
+// an identity that means nothing there. A repository owned by an unknown uid is
+// one git refuses to touch ("detected dubious ownership"), which turns every
+// agent git command into a failure in a workspace that provisioning reported as
+// ready. Extracting as the runtime's own user is the ownership it expects.
+var copyInExtractArgv = []string{"tar", "-xf", "-", "--no-same-owner", "-C"}
+
 func (t *ExecTransport) CopyDirIn(ctx context.Context, hostSrcDir, destPath string) error {
 	if res, err := t.run(ctx, execOp{kind: opExec, root: true}, []string{"mkdir", "-p", destPath}, "", nil, nil); err != nil {
 		return fmt.Errorf("mkdir %s: %w", destPath, err)
@@ -218,7 +229,8 @@ func (t *ExecTransport) CopyDirIn(ctx context.Context, hostSrcDir, destPath stri
 	}
 	defer f.Close()
 
-	argv, _, err := t.execArgsOp(execOp{kind: opCopyIn, path: destPath, root: true}, []string{"tar", "-xf", "-", "-C", destPath}, "", nil, true)
+	argv, _, err := t.execArgsOp(execOp{kind: opCopyIn, path: destPath, root: true},
+		append(append([]string{}, copyInExtractArgv...), destPath), "", nil, true)
 	if err != nil {
 		return err
 	}

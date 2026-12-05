@@ -785,6 +785,23 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 		}
 	}
 
+	// A working copy owned by the daemon's host uid is one git refuses to touch
+	// inside the runtime, and the failure only shows up on the agent's first git
+	// command. Checked after bootstrap, which is where a runtime that does not
+	// ship git installs it, and only when there is a repository to check.
+	if strings.TrimSpace(spec.RepoURL) != "" {
+		emit("repo_ownership", "checking that git accepts the working copy")
+		if err := ensureRepoUsable(ctx, handle, wsID); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("repository ownership check interrupted: %w", ctxErr)
+			}
+			if destroyErr := b.rollbackProvision(ctx, handle, wsID); destroyErr != nil {
+				return nil, fmt.Errorf("%w (rollback destroy also failed: %v)", err, destroyErr)
+			}
+			return nil, err
+		}
+	}
+
 	// Run install command if not cache hit
 	if !cacheHit && profile.InstallCommand != "" {
 		emit("dependency_install", "installing dependencies: %s", profile.InstallCommand)

@@ -86,7 +86,19 @@ const jailPath = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
 // `binaries`: that list gates argv[0] of a host command, and the host command
 // here is jexec (or the escalator). bootstrapCmd returns the in-jail argv, which
 // core hands to execArgs, which is what turns it into a host argv.
-const bootstrapScript = "certctl rehash && env ASSUME_ALWAYS_YES=yes pkg bootstrap -y && pkg install -y git ca_root_nss && git config --system --add safe.directory '*'";
+//
+// The safe.directory entry is a belt for a repo whose files are owned by
+// someone else inside the jail (a nullfs-mounted workspace base path), so it
+// must not be skippable: as the tail of an && chain it never ran whenever an
+// earlier step failed, and the workspace then reported success with a git that
+// refused every command. The --add is guarded so repeated provisions do not pile
+// up duplicate entries.
+const bootstrapScript =
+  "certctl rehash && env ASSUME_ALWAYS_YES=yes pkg bootstrap -y && pkg install -y git ca_root_nss; " +
+  "rc=$?; " +
+  "{ git config --system --get-all safe.directory 2>/dev/null | grep -qxF '*' || " +
+  "git config --system --add safe.directory '*'; }; " +
+  "exit $rc";
 
 const safeNameRE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const ipv4RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
