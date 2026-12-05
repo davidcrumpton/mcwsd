@@ -100,9 +100,15 @@ func (j *provisionJob) finish(ws *internal.Workspace, err error, status internal
 }
 
 // exitCodeLocked reports the job's exit code by status. Caller must hold j.mu.
+// A pipeline the daemon itself stopped reports the same conventional codes a
+// shell job does (124 timed out, 137 cancelled), so a client cannot tell the
+// two kinds of job apart by exit status alone.
 func (j *provisionJob) exitCodeLocked() int {
-	if j.status == internal.ProcessSucceeded {
+	switch j.status {
+	case internal.ProcessSucceeded:
 		return 0
+	case internal.ProcessTimedOut, internal.ProcessCancelled:
+		return exitCodeForTerminal(j.status)
 	}
 	if isTerminalProcessStatus(j.status) {
 		return 1
@@ -134,8 +140,10 @@ func (b *Backend) saveProvisionEntry(job *provisionJob) {
 		ExitCode:    job.exitCodeLocked(),
 		StartedAt:   job.startedAt,
 		EndedAt:     job.endedAt,
-		LogTail:     job.log,
-		Kind:        jobs.KindProvision,
+		// The in-memory log is bounded by --job-log-max-bytes; the persisted
+		// tail is capped much lower, like every other retained job tail.
+		LogTail: truncateLogTail(job.log),
+		Kind:    jobs.KindProvision,
 	}
 	job.mu.Unlock()
 	if err := b.jobStore.Put(e); err != nil {
@@ -212,15 +220,23 @@ func (b *Backend) startProvisionJob(ctx context.Context, spec internal.Workspace
 		b.saveProvisionEntry(job)
 
 		ws, err := b.runProvision(jobCtx, wsID, spec, job.appendLog)
+		// Check the context before trusting a nil error: the pipeline's
+		// install and post-create steps tolerate ordinary failures, so a
+		// deadline that fires mid-install surfaces as a warning and a nil
+		// return. A provision that ran out of time is a timeout, not a
+		// success, whatever runProvision reported.
 		switch {
-		case err == nil:
-			job.finish(ws, nil, internal.ProcessSucceeded)
 		case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
 			logger.Warn("provision_timed_out", "workspace_id", job.workspaceID, "timeout", timeout)
 			job.finish(nil, fmt.Errorf("provisioning timed out after %s", timeout), internal.ProcessTimedOut)
-		default:
+		case errors.Is(jobCtx.Err(), context.Canceled):
+			logger.Warn("provision_cancelled", "workspace_id", job.workspaceID)
+			job.finish(nil, fmt.Errorf("provisioning cancelled: %w", jobCtx.Err()), internal.ProcessFailed)
+		case err != nil:
 			logger.Warn("provision_failed", "workspace_id", job.workspaceID, "error", err)
 			job.finish(nil, err, internal.ProcessFailed)
+		default:
+			job.finish(ws, nil, internal.ProcessSucceeded)
 		}
 		b.saveProvisionEntry(job)
 	}()
@@ -383,6 +399,24 @@ func (b *Backend) Provision(ctx context.Context, req internal.ProvisionRequest) 
 		return &internal.ProvisionResult{WorkspaceID: job.workspaceID, JobID: job.id, Status: status}, nil
 	}
 	return b.awaitProvisionJob(ctx, job, wait)
+}
+
+// rollbackProvision tears down a runtime that was created but never became a
+// usable workspace, so a failed or timed-out pipeline does not leave a running
+// container behind. The destroy runs on a context detached from the caller's
+// (which is usually already cancelled). If the destroy fails, the state entry
+// is kept so the runtime stays discoverable as a leftover rather than leaking
+// untracked.
+func (b *Backend) rollbackProvision(ctx context.Context, handle *runtime.RuntimeHandle, wsID string) {
+	destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	defer cancel()
+	if err := b.provisioner.Destroy(destroyCtx, handle); err != nil {
+		logger.Warn("provision_rollback_destroy_failed", "workspace_id", wsID, "error", err)
+		return
+	}
+	if err := b.stateStore.Remove(wsID); err != nil {
+		logger.Warn("state_store_remove_failed", "workspace_id", wsID, "error", err)
+	}
 }
 
 // validateProvision performs the cheap, request-time gates that must fail
@@ -628,6 +662,9 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	if bs, ok := handle.Transport.(runtime.Bootstrapper); ok {
 		emit("runtime_bootstrap", "bootstrapping runtime")
 		if err := bs.Bootstrap(ctx, handle.WorkDir); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("runtime bootstrap interrupted: %w", ctxErr)
+			}
 			logger.Warn("runtime_bootstrap_failed", "workspace_id", wsID, "error", err)
 		} else {
 			logger.Info("runtime_bootstrap_complete", "workspace_id", wsID)
@@ -638,6 +675,13 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	if !cacheHit && profile.InstallCommand != "" {
 		emit("dependency_install", "installing dependencies: %s", profile.InstallCommand)
 		if _, err := handle.Transport.Exec(ctx, []string{"sh", "-c", profile.InstallCommand}, handle.WorkDir, nil); err != nil {
+			// A genuine non-zero exit is tolerated: the agent can install what
+			// the project needs itself. A cancelled or expired context is not
+			// — the install never ran to completion, so reporting the
+			// workspace as ready would be a lie.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("dependency install interrupted: %w", ctxErr)
+			}
 			logger.Warn("install_failed", "workspace_id", wsID, "error", err)
 			// Continue anyway - agent can handle install failures
 		} else {
@@ -649,8 +693,21 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	if profile.PostCreateCommand != "" {
 		emit("post_create", "running post-create: %s", profile.PostCreateCommand)
 		if _, err := handle.Transport.Exec(ctx, []string{"sh", "-c", profile.PostCreateCommand}, handle.WorkDir, nil); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("post-create interrupted: %w", ctxErr)
+			}
 			logger.Warn("post_create_failed", "workspace_id", wsID, "error", err)
 		}
+	}
+
+	// The pipeline's remaining steps use non-cancellable contexts, so a
+	// deadline that fired during install/post-create would otherwise be
+	// swallowed here. Stop before registering a workspace that was never
+	// fully provisioned, and tear down the runtime so a timed-out provision
+	// does not leave a running container behind.
+	if err := ctx.Err(); err != nil {
+		b.rollbackProvision(ctx, handle, wsID)
+		return nil, fmt.Errorf("provisioning did not complete: %w", err)
 	}
 
 	// Provisioning (clone was done on the host; install/post-create ran

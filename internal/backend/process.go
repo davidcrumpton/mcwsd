@@ -57,6 +57,14 @@ func exitCodeForTerminal(status internal.ProcessStatus) int {
 // continues from the returned cursor.
 const maxProcessReadBytes = 256 * 1024
 
+// maxRetainedLogTailBytes hard-caps the log tail the daemon keeps for a
+// finished job. The per-stream runtime cap (--job-log-max-bytes) bounds what a
+// job may write inside its runtime; this bounds what the daemon holds in
+// memory and rewrites to the host-side store. It is deliberately far smaller
+// than the runtime cap: a retained tail is a diagnostic sample, not a copy of
+// the job's output.
+const maxRetainedLogTailBytes = 64 * 1024
+
 // jobSupervisorScript runs a background command detached, capturing its
 // stdout/stderr to files and recording its pid, exit code and terminal
 // status. It is deliberately POSIX sh so it runs unmodified on Linux (busybox
@@ -349,11 +357,11 @@ func streamToLog(stream string, chunk []byte) (string, int64) {
 	return b.String(), int64(idx + 1)
 }
 
-// streamToLogForced is streamToLog for a chunk that filled the read cap without
-// a newline. Keeping such a partial line would mean the cursor never advances
-// (the same capped bytes are re-read forever), so the whole chunk is consumed
-// and emitted as one record. A line longer than the cap is delivered in
-// successive records rather than blocking the stream.
+// streamToLogForced is streamToLog for a chunk that contains no newline at
+// all. Keeping such a partial line would mean the cursor never advances (the
+// same bytes are re-read forever), so the whole chunk is consumed and emitted
+// as one record. A line longer than the read cap is delivered in successive
+// records rather than blocking the stream.
 func streamToLogForced(stream string, chunk []byte) (string, int64) {
 	if bytes.IndexByte(chunk, '\n') >= 0 {
 		return streamToLog(stream, chunk)
@@ -584,9 +592,13 @@ func (b *Backend) captureJobTail(ctx context.Context, wsState *workspaceState, p
 	jobDir := proc.jobDir
 	proc.mu.Unlock()
 
+	// Retained tails are capped well below the runtime cap: this is what the
+	// daemon keeps and rewrites, so it must not scale with job output.
+	// Half the budget per stream keeps the combined tail within the cap.
 	limit := b.jobLimits.MaxLogBytes
-	if limit <= 0 {
-		limit = maxProcessReadBytes
+	perStream := int64(maxRetainedLogTailBytes / 2)
+	if limit <= 0 || limit > perStream {
+		limit = perStream
 	}
 	// Tail capture is cleanup: it must still run if the triggering request was
 	// cancelled (client disconnect, timeout, workspace teardown).
@@ -625,6 +637,23 @@ func tailToLog(stream string, chunk []byte) string {
 	}
 	out, _ := streamToLog(stream, chunk[i+1:])
 	return out
+}
+
+// truncateLogTail returns the last maxRetainedLogTailBytes of an already
+// encoded JSON log, starting at a line boundary so a retained record is never
+// half a line. Used for logs the daemon accumulates itself (provision jobs),
+// which have no runtime-side cap.
+func truncateLogTail(s string) string {
+	if len(s) <= maxRetainedLogTailBytes {
+		return s
+	}
+	cut := len(s) - maxRetainedLogTailBytes
+	if i := strings.IndexByte(s[cut:], '\n'); i >= 0 {
+		cut += i + 1
+	} else {
+		cut = len(s)
+	}
+	return s[cut:]
 }
 
 // saveJob writes a job's current state to the host-side store.
@@ -786,11 +815,21 @@ func (b *Backend) startJob(ctx context.Context, ws *internal.Workspace, req inte
 	// Persist the job so it can be reconciled after a daemon restart.
 	b.saveJob(proc)
 
+	// Install the timeout under proc.mu and re-check the flags: the process is
+	// already reachable from b.processes, so a concurrent status poll may have
+	// finalized it (stopping a nil timer and setting finalized) while the
+	// launch round-trips above were in flight. Assigning the timer outside the
+	// lock would race that read and could leave a timer armed for a job that
+	// already ended.
 	if proc.timeoutSeconds > 0 {
 		d := time.Duration(proc.timeoutSeconds) * time.Second
-		proc.timer = time.AfterFunc(d, func() {
-			b.cancelProcess(wsState, proc, internal.ProcessTimedOut)
-		})
+		proc.mu.Lock()
+		if !proc.finalized && !isTerminalProcessStatus(proc.status) && proc.timer == nil {
+			proc.timer = time.AfterFunc(d, func() {
+				b.cancelProcess(wsState, proc, internal.ProcessTimedOut)
+			})
+		}
+		proc.mu.Unlock()
 	}
 
 	// Watch network-enabled jobs so the workspace's network is detached as
@@ -1076,15 +1115,22 @@ func (b *Backend) GetProcessStatus(ctx context.Context, ws *internal.Workspace, 
 	cur := parseProcessCursor(cursor)
 
 	var stdout, stderr, output string
+	readAny := false
 	if !cur.done {
 		stdoutData := b.readProcessStream(ctx, wsState, proc.jobDir, "stdout", cur.outOffset)
 		stderrData := b.readProcessStream(ctx, wsState, proc.jobDir, "stderr", cur.errOffset)
 		stdout = string(stdoutData)
 		stderr = string(stderrData)
+		readAny = len(stdoutData) > 0 || len(stderrData) > 0
 
 		if len(stdoutData) > 0 {
 			records, consumed := streamToLog("stdout", stdoutData)
-			if consumed == 0 && len(stdoutData) >= maxProcessReadBytes {
+			// A chunk with no newline yields nothing to emit, and leaving it
+			// unconsumed would re-read the same bytes forever (the read is
+			// bounded, so the cursor would never advance past a long line).
+			// Consume it as one record instead — the read cap, not the chunk
+			// length, is what bounds progress.
+			if consumed == 0 && len(stdoutData) > 0 {
 				records, consumed = streamToLogForced("stdout", stdoutData)
 			}
 			output += records
@@ -1092,7 +1138,7 @@ func (b *Backend) GetProcessStatus(ctx context.Context, ws *internal.Workspace, 
 		}
 		if len(stderrData) > 0 {
 			records, consumed := streamToLog("stderr", stderrData)
-			if consumed == 0 && len(stderrData) >= maxProcessReadBytes {
+			if consumed == 0 && len(stderrData) > 0 {
 				records, consumed = streamToLogForced("stderr", stderrData)
 			}
 			output += records
@@ -1105,7 +1151,11 @@ func (b *Backend) GetProcessStatus(ctx context.Context, ws *internal.Workspace, 
 	exitCode := proc.exitCode
 	proc.mu.Unlock()
 
-	if !cur.done && isTerminalProcessStatus(status) {
+	// The terminal record ends the stream, so only emit it once the reader has
+	// caught up. A finished job can still have output left to read — one poll
+	// returns at most maxProcessReadBytes — and marking the cursor done on a
+	// poll that returned data would drop the rest of the job's output.
+	if !cur.done && !readAny && isTerminalProcessStatus(status) {
 		output += exitLogRecord(exitCode)
 		cur = processCursor{done: true}
 	}
@@ -1134,6 +1184,11 @@ func (b *Backend) readProcessStream(ctx context.Context, wsState *workspaceState
 	path := jobDir + "/" + name
 	// tail -c +N is 1-based, so +1 starts at the beginning. Cap the read with
 	// dd (POSIX bs/count) rather than head -c: OpenBSD's head(1) has no -c.
+	//
+	// dd reads from a pipe, so it can return a short block (the pipe buffer,
+	// typically 64 KiB, not maxProcessReadBytes). That is fine: the caller
+	// consumes whatever arrives and polls again from the returned cursor, so
+	// a short read costs an extra poll, not a stalled stream.
 	script := fmt.Sprintf("tail -c +%d %s 2>/dev/null | dd bs=%d count=1 2>/dev/null",
 		offset+1, shellQuote(path), maxProcessReadBytes)
 	res, err := wsState.handle.Transport.Exec(ctx, []string{"sh", "-c", script}, wsState.handle.WorkDir, nil)
@@ -1371,9 +1426,14 @@ func (b *Backend) RecoverJobs(ctx context.Context) {
 }
 
 // PruneJobs removes persisted job records (and their retained log tails) older
-// than the configured retention. It returns the number removed.
+// than the configured retention, and drops the matching terminal in-memory
+// process records so b.processes tracks live work rather than history. It
+// returns the number of persisted records removed.
 func (b *Backend) PruneJobs(now time.Time) int {
 	b.pruneProvisionJobs(now)
+	if b.jobLimits.Retention > 0 {
+		b.pruneProcesses(now.Add(-b.jobLimits.Retention))
+	}
 	if b.jobStore == nil || b.jobLimits.Retention <= 0 {
 		return 0
 	}
@@ -1387,6 +1447,28 @@ func (b *Backend) PruneJobs(now time.Time) int {
 		removed++
 	}
 	return removed
+}
+
+// pruneProcesses forgets terminal process records that ended before cutoff.
+// Only records whose result has already been captured and persisted are
+// dropped: GetProcessStatus then falls back to the host-side job store, so the
+// job's status and retained tail stay queryable while the daemon stops holding
+// one managedProcess per job a workspace ever ran.
+func (b *Backend) pruneProcesses(cutoff time.Time) {
+	b.procMu.Lock()
+	defer b.procMu.Unlock()
+	for key, proc := range b.processes {
+		proc.mu.Lock()
+		drop := isTerminalProcessStatus(proc.status) &&
+			proc.finalized &&
+			proc.tailCaptured &&
+			!proc.endedAt.IsZero() &&
+			proc.endedAt.Before(cutoff)
+		proc.mu.Unlock()
+		if drop {
+			delete(b.processes, key)
+		}
+	}
 }
 
 // forgetProvisionJobsForWorkspace drops in-memory provision job records for a

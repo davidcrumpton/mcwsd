@@ -363,7 +363,20 @@ These control basic daemon behavior and resource management.
 
 - Type: duration
 - Default: `24h`
-- How long finished job records and log tails are retained.
+- How long finished job records and log tails are retained. The retained tail
+  is capped at 64 KiB per job regardless of `--job-log-max-bytes` (which caps
+  what a job may write inside its runtime); the in-memory job record is dropped
+  on the same schedule, after which the status API serves it from the store.
+
+### `--secret-env-prefix`
+
+- Type: string
+- Default: `MCWSD_SECRET_`
+- Prefix of the daemon environment variables an exec `secrets` reference
+  resolves under. A request for `"TOKEN"` injects `<prefix>TOKEN` for that one
+  command. A reference with no matching variable fails the exec (fail closed),
+  and names outside the prefix never resolve, so the daemon's own credentials
+  cannot be requested by an agent.
 
 ### `--exec-wait-seconds`
 

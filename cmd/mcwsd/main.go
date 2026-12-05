@@ -25,6 +25,7 @@ import (
 	"github.com/davidcrumpton/mcwsd/internal/jobs"
 	"github.com/davidcrumpton/mcwsd/internal/runtime"
 	"github.com/davidcrumpton/mcwsd/internal/script"
+	"github.com/davidcrumpton/mcwsd/internal/secrets"
 	"github.com/davidcrumpton/mcwsd/internal/state"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -216,6 +217,11 @@ func newDaemonCmd() *cobra.Command {
 		capacityMaxWorkspaces int
 	)
 
+	// ---- secrets broker ----
+	var (
+		secretEnvPrefix string
+	)
+
 	// ---- background job limits ----
 	var (
 		jobsFile             string
@@ -310,6 +316,7 @@ Flags are grouped into four concerns:
 					MaxLogBytes:     jobLogMaxBytes,
 					Retention:       jobRetention,
 				},
+				secretEnvPrefix,
 				execWaitSeconds,
 				provisionWaitSeconds, provisionTimeout,
 				workspaceAuthMode,
@@ -353,6 +360,8 @@ Flags are grouped into four concerns:
 		"Per-stream byte cap on a background job's captured output (0 disables)")
 	f.DurationVar(&jobRetention, "job-retention", 24*time.Hour,
 		"How long finished job records and log tails are retained (0 keeps until workspace cleanup)")
+	f.StringVar(&secretEnvPrefix, "secret-env-prefix", secrets.DefaultEnvPrefix,
+		"Daemon-environment prefix a secret reference is resolved under: an exec asking for secret \"FOO\" receives the value of <prefix>FOO, and a reference with no such variable fails the exec")
 	f.IntVar(&execWaitSeconds, "exec-wait-seconds", 0,
 		"Default seconds an exec blocks before promoting to a background job (0 = never promote; requests can override with wait_seconds/async)")
 	f.IntVar(&provisionWaitSeconds, "provision-wait-seconds", 0,
@@ -459,6 +468,7 @@ func runDaemon(
 	forgejoTokenEnvVar, forgejoAPIBase, forgejoProjectPath string,
 	gitCommitEmail, gitCommitName string,
 	jobsFile string, jobLimits jobs.Limits,
+	secretEnvPrefix string,
 	execWaitSeconds int,
 	provisionWaitSeconds int, provisionTimeout time.Duration,
 	workspaceAuthMode string,
@@ -663,6 +673,7 @@ func runDaemon(
 	backend.WithCapacityCheck(capacityCfg).WithMaxWorkspaces(capacityMaxWorkspaces).WithProvisioningHints(provisioningHints)
 	backend.WithExecWait(execWaitSeconds)
 	backend.WithProvisionWait(provisionWaitSeconds).WithProvisionTimeout(provisionTimeout)
+	backend.WithSecretEnvPrefix(secretEnvPrefix)
 	if _, err := backend.WithJobs(jobsFile, jobLimits); err != nil {
 		return fmt.Errorf("failed to configure background jobs: %w", err)
 	}

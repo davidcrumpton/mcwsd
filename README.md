@@ -338,6 +338,7 @@ Job behavior is bounded by daemon flags:
 | `--job-max-runtime` | `0` | Daemon-wide cap on job duration (0 = disabled) |
 | `--job-log-max-bytes` | `10 MiB` | Per-stream output cap (0 = unlimited) |
 | `--job-retention` | `24h` | How long finished job records/logs are retained |
+| `--secret-env-prefix` | `MCWSD_SECRET_` | Environment prefix an exec `secrets` reference is resolved under |
 | `--exec-wait-seconds` | `0` | Default exec wait before promoting to a job (0 = never; requests can override) |
 | `--provision-wait-seconds` | `0` | Default provision wait before promoting the whole pipeline (0 = never; requests can override) |
 | `--provision-timeout` | `0` | Daemon-wide cap on a provisioning pipeline (0 = disabled; requests can override) |

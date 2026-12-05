@@ -164,6 +164,15 @@ Fields:
 - `command` (required): shell command to execute inside the workspace
 - `timeout_seconds` (optional): command deadline in seconds
 - `secrets` (optional): short-lived secret references; values are not sent in the request body
+
+Each secret reference names an environment variable on the daemon, prefixed by
+`--secret-env-prefix` (default `MCWSD_SECRET_`): a request for `"GITLAB_TOKEN"`
+resolves `MCWSD_SECRET_GITLAB_TOKEN` and injects it into that one command's
+environment. The value is revoked when the call returns and scrubbed from the
+response. A reference with no matching variable **fails the exec** — nothing is
+ever injected as a placeholder, so a missing secret cannot be mistaken for a
+delivered one. Names without the prefix never resolve, so an agent cannot ask
+for one of the daemon's own credentials.
 - `allow_network` (optional): allow network access for this execution
 - `wait_seconds` (optional): block before promoting to a background job
 - `async` (optional): start a background job immediately
@@ -408,6 +417,11 @@ Read a job's state, output, and optional finished workspace detail.
 Query parameters:
 
 - `cursor` or `since`: return only output emitted after the previous cursor
+
+Poll until `cursor` is `"done"`: that is the only signal that the job's whole
+output has been delivered. A terminal `status` can still be followed by output
+the daemon had not read back yet, so stopping at `status` may truncate the tail
+of a chatty job.
 
 Response:
 

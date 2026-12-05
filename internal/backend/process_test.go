@@ -16,6 +16,7 @@ import (
 	"github.com/davidcrumpton/mcwsd/internal"
 	"github.com/davidcrumpton/mcwsd/internal/jobs"
 	"github.com/davidcrumpton/mcwsd/internal/runtime"
+	"github.com/davidcrumpton/mcwsd/internal/secrets"
 	"github.com/davidcrumpton/mcwsd/internal/state"
 )
 
@@ -45,6 +46,11 @@ func (t *localTransport) Exec(ctx context.Context, cmd []string, workDir string,
 	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	if workDir != "" {
 		c.Dir = workDir
+	}
+	// The backend passes granted secrets as extra environment entries; honour
+	// them so the secret path is exercised end to end.
+	if len(env) > 0 {
+		c.Env = append(os.Environ(), env...)
 	}
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
@@ -112,8 +118,9 @@ func newJobTestBackend(t *testing.T) (*Backend, *internal.Workspace) {
 		workspaces: map[string]*workspaceState{
 			"ws-test": {workspace: ws, handle: handle, secrets: map[string]string{}},
 		},
-		processes:  make(map[string]*managedProcess),
-		stateStore: store,
+		processes:    make(map[string]*managedProcess),
+		secretBroker: secrets.NewBroker(""),
+		stateStore:   store,
 	}
 	return b, ws
 }
@@ -168,7 +175,9 @@ func TestBackgroundJobLifecycle(t *testing.T) {
 	}
 
 	// Collect output incrementally using the returned cursor; polling twice
-	// must not replay the same bytes.
+	// must not replay the same bytes. The stream is finished when the cursor
+	// says "done": a terminal status can still be followed by output the
+	// daemon had not read back yet.
 	var collected strings.Builder
 	cursor := ""
 	var lastStatus internal.ProcessStatus
@@ -181,7 +190,7 @@ func TestBackgroundJobLifecycle(t *testing.T) {
 		collected.WriteString(res.Output)
 		cursor = res.Cursor
 		lastStatus = res.Status
-		if isTerminalProcessStatus(res.Status) {
+		if cursor == "done" {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -1121,5 +1130,185 @@ func TestNetworkReferenceCounting(t *testing.T) {
 	calls = ft.networkCalls()
 	if len(calls) == 0 || calls[len(calls)-1] {
 		t.Fatalf("network not detached after the last reference was released: %v", calls)
+	}
+}
+
+// countLogLineBytes decodes combined JSON log records and returns the total
+// number of line bytes they carry.
+func countLogLineBytes(t *testing.T, output string) int {
+	t.Helper()
+	total := 0
+	for _, ln := range strings.Split(strings.TrimSuffix(output, "\n"), "\n") {
+		if ln == "" {
+			continue
+		}
+		var rec processLogRecord
+		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+			t.Fatalf("bad log record %q: %v", ln, err)
+		}
+		total += len(rec.Line)
+	}
+	return total
+}
+
+// TestLongLineWithoutNewlineDoesNotStallCursor covers the read-cap footgun: a
+// job writes a single line far longer than one read returns, then a newline.
+// Each poll must consume what it read (advancing the cursor) instead of
+// re-reading the same head bytes forever and losing the rest of the output.
+func TestLongLineWithoutNewlineDoesNotStallCursor(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	ctx := context.Background()
+
+	// 120000 bytes with no intervening newline: well past any single read.
+	info, err := b.StartProcess(ctx, ws, internal.StartProcessRequest{
+		Command: `i=0; while [ $i -lt 12000 ]; do printf '0123456789'; i=$((i+1)); done; printf '\n'`,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+
+	const wantBytes = 120000
+	var cursor string
+	var lineBytes int
+	var status internal.ProcessStatus
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		res, err := b.GetProcessStatus(ctx, ws, info.ID, cursor)
+		if err != nil {
+			t.Fatalf("GetProcessStatus: %v", err)
+		}
+		cursor = res.Cursor
+		lineBytes += countLogLineBytes(t, res.Output)
+		if isTerminalProcessStatus(res.Status) && res.Cursor == "done" {
+			status = res.Status
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job stalled: status=%s, %d of %d line bytes delivered, cursor=%q",
+				res.Status, lineBytes, wantBytes, cursor)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if status != internal.ProcessSucceeded {
+		t.Fatalf("status = %q, want succeeded", status)
+	}
+	if lineBytes < wantBytes {
+		t.Fatalf("delivered %d line bytes, want at least %d (output was lost or re-read)", lineBytes, wantBytes)
+	}
+}
+
+// TestPruneJobsDropsTerminalProcessRecords verifies finished jobs do not stay
+// in the in-memory process table forever: past retention, a captured record is
+// dropped and the status API falls back to the host-side store.
+func TestPruneJobsDropsTerminalProcessRecords(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{Retention: time.Hour})
+	old := time.Now().Add(-2 * time.Hour)
+
+	// The pruned job's result is in the store, as it would be after
+	// finalization.
+	// The store record is inside the retention window (PruneJobs would remove
+	// an older one); the in-memory record is what has aged out.
+	if err := b.jobStore.Put(jobs.Entry{
+		ID: "proc-old", WorkspaceID: ws.ID, Command: "echo old",
+		Status: internal.ProcessSucceeded, StartedAt: old, EndedAt: time.Now(),
+		LogTail: `{"ts":"t","stream":"stdout","line":"old output"}` + "\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b.procMu.Lock()
+	b.processes[processKey(ws.ID, "proc-old")] = &managedProcess{
+		id: "proc-old", workspaceID: ws.ID, status: internal.ProcessSucceeded,
+		endedAt: old, finalized: true, tailCaptured: true,
+	}
+	b.processes[processKey(ws.ID, "proc-live")] = &managedProcess{
+		id: "proc-live", workspaceID: ws.ID, status: internal.ProcessRunning,
+	}
+	b.processes[processKey(ws.ID, "proc-new")] = &managedProcess{
+		id: "proc-new", workspaceID: ws.ID, status: internal.ProcessSucceeded,
+		endedAt: time.Now(), finalized: true, tailCaptured: true,
+	}
+	// Finalized but never captured (no jobs store at the time): its only copy
+	// of the result is in memory, so it must be kept.
+	b.processes[processKey(ws.ID, "proc-untailed")] = &managedProcess{
+		id: "proc-untailed", workspaceID: ws.ID, status: internal.ProcessSucceeded,
+		endedAt: old, finalized: true,
+	}
+	b.procMu.Unlock()
+
+	b.PruneJobs(time.Now())
+
+	b.procMu.Lock()
+	_, haveOld := b.processes[processKey(ws.ID, "proc-old")]
+	_, haveLive := b.processes[processKey(ws.ID, "proc-live")]
+	_, haveNew := b.processes[processKey(ws.ID, "proc-new")]
+	_, haveUntailed := b.processes[processKey(ws.ID, "proc-untailed")]
+	b.procMu.Unlock()
+
+	if haveOld {
+		t.Error("terminal record past retention should have been dropped")
+	}
+	if !haveLive {
+		t.Error("running job must not be dropped")
+	}
+	if !haveNew {
+		t.Error("terminal job inside the retention window must not be dropped")
+	}
+	if !haveUntailed {
+		t.Error("record whose tail was never captured must not be dropped")
+	}
+
+	// The pruned job is still answerable from the store.
+	res, err := b.GetProcessStatus(context.Background(), ws, "proc-old", "")
+	if err != nil {
+		t.Fatalf("GetProcessStatus after prune: %v", err)
+	}
+	if !strings.Contains(res.Output, "old output") {
+		t.Fatalf("retained output missing after prune: %q", res.Output)
+	}
+}
+
+// TestExecFailsClosedOnUnknownSecret verifies a secret reference the daemon
+// cannot resolve fails the exec instead of delivering a placeholder that looks
+// like a credential.
+func TestExecFailsClosedOnUnknownSecret(t *testing.T) {
+	b, ws := newJobTestBackend(t)
+	ctx := context.Background()
+
+	_, err := b.Exec(ctx, ws, internal.ExecRequest{
+		Command: "echo hi", Secrets: []string{"NOT_SET_ANYWHERE"},
+	})
+	if err == nil {
+		t.Fatal("exec with an unresolvable secret should fail")
+	}
+	if !strings.Contains(err.Error(), "NOT_SET_ANYWHERE") {
+		t.Fatalf("error should name the unresolved reference, got %v", err)
+	}
+}
+
+// TestExecInjectsResolvedSecret verifies a resolvable reference is delivered to
+// the command (and scrubbed from the output).
+func TestExecInjectsResolvedSecret(t *testing.T) {
+	t.Setenv(secrets.DefaultEnvPrefix+"MY_TOKEN", "tok-123")
+	b, ws := newJobTestBackend(t)
+	ctx := context.Background()
+
+	res, err := b.Exec(ctx, ws, internal.ExecRequest{
+		Command: `printf '%s' "$MY_TOKEN"`, Secrets: []string{"MY_TOKEN"},
+	})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if !strings.Contains(res.Stdout, "[REDACTED]") {
+		t.Fatalf("expected the injected value to be scrubbed from output, got %q", res.Stdout)
+	}
+	if strings.Contains(res.Stdout, "tok-123") {
+		t.Fatalf("secret value leaked into output: %q", res.Stdout)
+	}
+
+	// The grant is revoked when the call returns.
+	if _, ok := b.secretBroker.GetValue(ws.ID, "MY_TOKEN"); ok {
+		t.Error("secret grant outlived the exec call")
 	}
 }

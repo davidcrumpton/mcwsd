@@ -21,12 +21,18 @@ import (
 type provisionStub struct {
 	root      string
 	isolation runtime.IsolationType
+	// delay is slept inside Provision, so a test can make the pipeline
+	// outlive its deadline deterministically.
+	delay time.Duration
 }
 
 func (p *provisionStub) Name() string               { return "provision-stub" }
 func (p *provisionStub) Init(context.Context) error { return nil }
 
 func (p *provisionStub) Provision(_ context.Context, spec runtime.ProvisionSpec) (*runtime.RuntimeHandle, error) {
+	if p.delay > 0 {
+		time.Sleep(p.delay)
+	}
 	workDir := filepath.Join(p.root, "repo")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return nil, err
@@ -242,5 +248,54 @@ func TestMaxWorkspacesLimit(t *testing.T) {
 	}
 	if second.Workspace == nil {
 		t.Fatal("provision after destroy should return a workspace")
+	}
+}
+
+// TestProvisionDeadlineReportsTimedOut verifies a pipeline that outlives its
+// deadline is reported as timed_out (exit code 124), not as a success. The
+// steps after the runtime is up tolerate ordinary failures, so the job must
+// check the context itself rather than trusting a nil error.
+func TestProvisionDeadlineReportsTimedOut(t *testing.T) {
+	b := newProvisionTestBackend(t)
+	b.provisioner.(*provisionStub).delay = 400 * time.Millisecond
+
+	job, err := b.startProvisionJob(context.Background(), internal.WorkspaceSpec{}, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("startProvisionJob: %v", err)
+	}
+
+	ws := &internal.Workspace{ID: job.workspaceID}
+	var status *internal.ProcessStatusResult
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		status, err = b.GetProcessStatus(context.Background(), ws, job.id, "")
+		if err != nil {
+			t.Fatalf("GetProcessStatus: %v", err)
+		}
+		if isTerminalProcessStatus(status.Status) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("provision job did not finish: %+v", status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if status.Status != internal.ProcessTimedOut {
+		t.Fatalf("status = %q, want timed out", status.Status)
+	}
+	if status.ExitCode != exitCodeTimedOut {
+		t.Fatalf("exit code = %d, want %d", status.ExitCode, exitCodeTimedOut)
+	}
+	if status.Workspace != nil {
+		t.Fatalf("timed-out provision must not report a workspace: %+v", status.Workspace)
+	}
+
+	// The half-built workspace must not be registered as usable.
+	b.mu.RLock()
+	_, registered := b.workspaces[job.workspaceID]
+	b.mu.RUnlock()
+	if registered {
+		t.Fatal("timed-out provision registered a workspace")
 	}
 }

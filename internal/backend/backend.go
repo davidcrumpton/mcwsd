@@ -230,7 +230,7 @@ func NewBackend(provisioner runtime.Provisioner, cacheDir string, maxCacheSizeGB
 		return nil, fmt.Errorf("failed to create cache manager: %w", err)
 	}
 
-	secretBroker := secrets.NewBroker()
+	secretBroker := secrets.NewBroker("")
 
 	stateStore, err := state.NewStore(stateFilePath)
 	if err != nil {
@@ -324,6 +324,17 @@ func (b *Backend) WithProvisionTimeout(d time.Duration) *Backend {
 		d = 0
 	}
 	b.provisionTimeout = d
+	return b
+}
+
+// WithSecretEnvPrefix sets the daemon-environment prefix the secret broker
+// resolves references under (--secret-env-prefix). A request for reference
+// "FOO" resolves the variable <prefix>FOO; anything without the prefix is
+// refused, so an agent can never request one of the daemon's own credentials
+// by name. An empty prefix keeps the built-in default. Returns the receiver so
+// it can be chained after NewBackend.
+func (b *Backend) WithSecretEnvPrefix(prefix string) *Backend {
+	b.secretBroker = secrets.NewBroker(prefix)
 	return b
 }
 

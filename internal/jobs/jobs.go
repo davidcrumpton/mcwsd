@@ -7,6 +7,11 @@
 // and stamped with a per-daemon-run session ID. The state store answers
 // "which containers exist"; this store answers "which jobs exist, how did they
 // end, and what was the tail of their output".
+//
+// The index and the log tails are stored separately: the index is one small
+// JSON file rewritten on every mutation, and each job's tail is its own file,
+// so a daemon tracking many jobs does not re-serialise every tail on every
+// state transition.
 package jobs
 
 import (
@@ -14,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,7 +49,9 @@ type Entry struct {
 	TimeoutSeconds int       `json:"timeout_seconds,omitempty"`
 	// LogTail is a capped copy of the job's combined log, captured host-side
 	// when the job reaches a terminal state (or when its workspace is torn
-	// down) so the result survives the runtime being destroyed.
+	// down) so the result survives the runtime being destroyed. It is stored
+	// in its own file (see Store) and is only populated on read; the JSON
+	// index never carries it.
 	LogTail string `json:"log_tail,omitempty"`
 }
 
@@ -85,8 +93,14 @@ func Terminal(s internal.ProcessStatus) bool {
 // Store is a JSON-file-backed, mutex-guarded map of job ID -> Entry. Every
 // mutation is persisted immediately via an atomic write, so a killed process
 // never leaves the file mid-write or out of sync with what has happened.
+//
+// Log tails are deliberately *not* kept in the JSON index: each job's tail
+// lives in its own file under logDir, so a Put rewrites one small tail file
+// plus the index, not every tail of every job ever run. Entry.LogTail is
+// loaded on read and is always empty in the persisted index.
 type Store struct {
 	path    string
+	logDir  string
 	mu      sync.Mutex
 	entries map[string]Entry
 }
@@ -95,12 +109,14 @@ type Store struct {
 // unreadable file is treated as empty rather than fatal — losing the job index
 // must not stop the daemon from starting.
 func NewStore(path string) (*Store, error) {
+	dir := filepath.Dir(path)
 	s := &Store{
 		path:    path,
+		logDir:  filepath.Join(dir, "job-logs"),
 		entries: make(map[string]Entry),
 	}
 
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
+	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("failed to create jobs dir: %w", err)
 		}
@@ -123,18 +139,55 @@ func NewStore(path string) (*Store, error) {
 		return s, nil
 	}
 	s.entries = entries
+
+	// Migrate tails written by an older version, where they lived inside the
+	// index, into their per-job files. A failure keeps the tail in the entry
+	// (and therefore in the index) rather than losing it.
+	migrated := false
+	for id, e := range s.entries {
+		if e.LogTail == "" {
+			continue
+		}
+		if err := s.writeTailLocked(id, e.LogTail); err != nil {
+			internal.Log.Warn("jobs_tail_migrate_failed", "job_id", id, "error", err)
+			continue
+		}
+		e.LogTail = ""
+		s.entries[id] = e
+		migrated = true
+	}
+	if migrated {
+		if err := s.saveLocked(); err != nil {
+			internal.Log.Warn("jobs_index_rewrite_failed", "path", path, "error", err)
+		}
+	}
 	return s, nil
 }
 
-// Put records or replaces a job entry.
+// Put records or replaces a job entry. A non-empty log tail is written to its
+// own file and the entry stored in the index without it.
+//
+// Put never deletes a tail: callers commonly hold an entry that was read
+// without one (ListForWorkspace, FinishedBefore) and would otherwise wipe a
+// job's retained output by writing the status change back. Remove deletes it.
 func (s *Store) Put(e Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if tail := e.LogTail; tail != "" {
+		if err := s.writeTailLocked(e.ID, tail); err != nil {
+			// Keep the tail in the index rather than dropping it; the write
+			// cost is the old behaviour, which is worse but not lossy.
+			internal.Log.Warn("jobs_tail_write_failed", "job_id", e.ID, "error", err)
+		} else {
+			e.LogTail = ""
+		}
+	}
 	s.entries[e.ID] = e
 	return s.saveLocked()
 }
 
-// Remove deletes a job entry. Removing a missing ID is a no-op.
+// Remove deletes a job entry and its retained log tail. Removing a missing ID
+// is a no-op.
 func (s *Store) Remove(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -142,18 +195,28 @@ func (s *Store) Remove(id string) error {
 		return nil
 	}
 	delete(s.entries, id)
+	if err := s.removeTailLocked(id); err != nil {
+		internal.Log.Warn("jobs_tail_remove_failed", "job_id", id, "error", err)
+	}
 	return s.saveLocked()
 }
 
-// Get returns the entry for id, if tracked.
+// Get returns the entry for id, if tracked, with its log tail loaded.
 func (s *Store) Get(id string) (Entry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.entries[id]
-	return e, ok
+	if !ok {
+		return e, false
+	}
+	if e.LogTail == "" {
+		e.LogTail = s.readTailLocked(id)
+	}
+	return e, true
 }
 
-// ListForWorkspace returns every tracked job for a workspace.
+// ListForWorkspace returns every tracked job for a workspace. Log tails are
+// not loaded; callers that need them use Get.
 func (s *Store) ListForWorkspace(workspaceID string) []Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -166,12 +229,17 @@ func (s *Store) ListForWorkspace(workspaceID string) []Entry {
 	return out
 }
 
-// All returns a snapshot of every tracked entry.
+// All returns a snapshot of every tracked entry, with log tails loaded. It is
+// the recovery path, so the (bounded, once-per-startup) tail reads are worth
+// it; hot paths use ListForWorkspace or Get.
 func (s *Store) All() []Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]Entry, 0, len(s.entries))
-	for _, e := range s.entries {
+	for id, e := range s.entries {
+		if e.LogTail == "" {
+			e.LogTail = s.readTailLocked(id)
+		}
 		out = append(out, e)
 	}
 	return out
@@ -196,6 +264,65 @@ func (s *Store) FinishedBefore(cutoff time.Time) []Entry {
 		}
 	}
 	return out
+}
+
+// tailPath returns the file holding a job's retained log tail. Job IDs are
+// generated by the daemon (never client-supplied), so they cannot contain a
+// path separator.
+func (s *Store) tailPath(id string) string {
+	return filepath.Join(s.logDir, id+".log")
+}
+
+// writeTailLocked persists a job's log tail to its own file. An empty tail
+// removes the file. Caller must hold s.mu.
+func (s *Store) writeTailLocked(id, tail string) error {
+	if id == "" || strings.ContainsAny(id, `/\`) {
+		return fmt.Errorf("invalid job id %q", id)
+	}
+	p := s.tailPath(id)
+	if tail == "" {
+		return s.removeTailLocked(id)
+	}
+	if err := os.MkdirAll(s.logDir, 0o755); err != nil {
+		return fmt.Errorf("failed to create job log dir: %w", err)
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, []byte(tail), 0o600); err != nil {
+		return fmt.Errorf("failed to write job log tail: %w", err)
+	}
+	// WriteFile keeps the mode of a pre-existing file, so force the
+	// restrictive mode in case a stale temp file was left behind.
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		return fmt.Errorf("failed to secure job log tail: %w", err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return fmt.Errorf("failed to rename job log tail: %w", err)
+	}
+	return nil
+}
+
+// removeTailLocked deletes a job's tail file. Caller must hold s.mu.
+func (s *Store) removeTailLocked(id string) error {
+	if id == "" || strings.ContainsAny(id, `/\`) {
+		return nil
+	}
+	if err := os.Remove(s.tailPath(id)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove job log tail: %w", err)
+	}
+	return nil
+}
+
+// readTailLocked returns a job's retained tail, or "" if there is none.
+// Caller must hold s.mu.
+func (s *Store) readTailLocked(id string) string {
+	if id == "" || strings.ContainsAny(id, `/\`) {
+		return ""
+	}
+	data, err := os.ReadFile(s.tailPath(id))
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 // saveLocked writes the current entries map to disk atomically. Caller must
