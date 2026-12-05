@@ -72,6 +72,10 @@ WSD_KEYS = (
     "wsd_provision_timeout_seconds",
 )
 
+# The plugin these options belong to, used when no manifest is available to say
+# so authoritatively.
+WSD_PLUGIN_NAME = "wsd"
+
 # (config key) -> (env vars it feeds, kind)
 ENV_MAP = {
     "wsd_base_url": (("MCWSD_BASE_URL", "MCWSD_LIVE_BASE_URL"), "str"),
@@ -133,9 +137,28 @@ class Candidate:
         return self.label
 
 
+def declares_wsd(plugin_name):
+    """True when this plugin's own manifest lists the wsd options it reads."""
+    options = (find_manifest(plugin_name) or {}).get("options") or {}
+    return any(key in options for key in WSD_KEYS)
+
+
 def find_candidates(plugins_doc):
-    """Every plugin instance that declares at least one wsd_* option."""
-    found = []
+    """Instances of the plugins that actually consume the wsd_* options.
+
+    Carrying the keys is not the same as using them. LLMCF's consolidation
+    migration copied the old global ``plugin_options`` map into every instance
+    — it was genuinely global, so that preserved behaviour — which leaves
+    ``wsd_token`` sitting in weather, git and web. Treating every instance that
+    mentions a wsd key as a candidate would list all six and could resolve this
+    script's daemon from ``containers``.
+
+    The manifest is the statement of which plugin reads these options, so it
+    decides; the plugin literally named ``wsd`` is accepted as a fallback for
+    installs with no manifest on disk. Only if neither identifies anything do
+    we fall back to every instance that carries the keys.
+    """
+    carrying, declared = [], []
     for plugin_name, plugin in sorted((plugins_doc.get("plugins") or {}).items()):
         if not isinstance(plugin, dict):
             continue
@@ -143,16 +166,19 @@ def find_candidates(plugins_doc):
             if not isinstance(instance, dict):
                 continue
             options = instance.get("options") or {}
-            if any(key in options for key in WSD_KEYS):
-                found.append(
-                    Candidate(
-                        plugin_name,
-                        instance_name,
-                        options,
-                        f"plugins.json plugins.{plugin_name}.instances.{instance_name}.options",
-                    )
-                )
-    return found
+            if not any(key in options for key in WSD_KEYS):
+                continue
+            candidate = Candidate(
+                plugin_name,
+                instance_name,
+                options,
+                f"plugins.json plugins.{plugin_name}.instances.{instance_name}.options",
+            )
+            carrying.append(candidate)
+            if plugin_name == WSD_PLUGIN_NAME or declares_wsd(plugin_name):
+                declared.append(candidate)
+
+    return declared or carrying
 
 
 def resolve_env_reference(value, where):
