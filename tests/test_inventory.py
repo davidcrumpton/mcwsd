@@ -38,6 +38,7 @@ PORTED_MODULES = [
     "tests.test_functions_positive",
     "tests.test_functions_negative",
     "tests.test_runner_positive",
+    "tests.test_runner_probe",
 ]
 
 

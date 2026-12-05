@@ -149,6 +149,25 @@ class RepositorySelectionTests(RunnerHarness):
         self.assertEqual(env["MCWSD_TOKEN"], "config-token")
 
 
+class StageEnvironmentTests(RunnerHarness):
+    def test_the_offline_suite_does_not_export_live_variables(self):
+        """'offline' must mean offline.
+
+        tests/test_live.py opts in on MCWSD_LIVE_*, so exporting those into the
+        offline stage provisions real workspaces under an offline label -- and
+        makes --all run the live suite twice.
+        """
+        _stdout, stages = self.run_runner(["--offline", "--all"])
+        offline = [env for label, _command, env in stages if label == "offline suite"]
+        live = [env for label, _command, env in stages if label == "live suite"]
+        self.assertEqual(len(offline), 1, stages)
+        self.assertEqual(len(live), 1, stages)
+        leaked = [key for key in offline[0] if key.startswith("MCWSD_LIVE_")]
+        self.assertEqual(leaked, [], f"offline stage exported {leaked}")
+        # The live stage still gets them: that is the whole point of the split.
+        self.assertIn("MCWSD_LIVE_BASE_URL", live[0])
+
+
 class PrintTests(RunnerHarness):
     def test_print_exports_the_resolved_repository(self):
         """--print is the documented way to export a run into a shell."""
@@ -169,6 +188,7 @@ CASES = {
     "RepositorySelectionTests.test_ref_alone_does_not_land_in_the_repo_slot": "runner.ref-without-repo",
     "RepositorySelectionTests.test_repo_and_ref_are_exported_for_the_live_suite": "runner.live-exports",
     "RepositorySelectionTests.test_a_stale_daemon_variable_is_discarded": "runner.stale-discarded",
+    "StageEnvironmentTests.test_the_offline_suite_does_not_export_live_variables": "runner.offline-stays-offline",
     "PrintTests.test_print_exports_the_resolved_repository": "runner.print",
     "PrintTests.test_print_redacts_the_token_on_request": "runner.print-redact",
 }

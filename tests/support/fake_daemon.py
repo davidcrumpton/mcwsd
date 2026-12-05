@@ -197,6 +197,9 @@ class FakeWorkspace:
             "system_install_command": "apt-get install -y",
         }
         self.cache_hit = cache_hit
+        # A blank workspace has no .git. The real daemon derives artifacts from
+        # git, so this flag is what decides whether artifacts can exist at all.
+        self.is_repo = bool(repo_url)
         self.files = dict(SEED_FILES) if repo_url else {}
         self.baseline = dict(self.files)
         self.jobs = {}
@@ -219,7 +222,15 @@ class FakeWorkspace:
         return _relpath(self.work_dir, resolve_path(self.work_dir, path))
 
     def artifacts(self):
-        """Diff the file tree against the snapshot taken at prepare time."""
+        """Diff the file tree against the snapshot taken at prepare time.
+
+        The real daemon builds artifacts from git (unstaged diff, staged diff,
+        untracked files), so a workspace that is not a repository reports none.
+        Modelling that here is what lets the offline suite catch a caller that
+        expects artifacts from a blank workspace.
+        """
+        if not self.is_repo:
+            return []
         artifacts = []
         changed = sorted(
             name
@@ -678,6 +689,21 @@ class FakeDaemon:
                             stdout += f"{kind}rw-r--r--  1 mcwsd  mcwsd  {size:>6} {entry}\n"
                     else:
                         stdout += "".join(f"{entry}\n" for entry in names)
+            elif name == "git":
+                # Only the query the scripts ask: is this a git repository?
+                # Artifacts are git-derived, so this answer gates them.
+                if args[:2] == ["rev-parse", "--is-inside-work-tree"]:
+                    if workspace.is_repo:
+                        stdout += "true\n"
+                    else:
+                        stderr += (
+                            "fatal: not a git repository (or any of the parent "
+                            "directories): .git\n"
+                        )
+                        exit_code = 128
+                else:
+                    stderr += f"git {args[0] if args else ''}: not modelled by the fake daemon\n"
+                    exit_code = 2
             elif name == "test":
                 if len(args) >= 2 and args[0] == "-f":
                     try:

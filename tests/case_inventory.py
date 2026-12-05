@@ -111,6 +111,7 @@ CASES = [
     ("cli.write-verify", 8, POSITIVE, "write-file reads the file back and verifies the content."),
     ("cli.edit-verify", 8, POSITIVE, "edit-file verifies the replacement landed."),
     ("cli.file-roundtrip", 8, POSITIVE, "file-roundtrip writes, edits and verifies one file."),
+    ("cli.file-roundtrip-blank", 8, POSITIVE, "On a blank workspace the git-derived artifacts check is skipped, not failed."),
     ("cli.artifacts-expect-path", 8, POSITIVE, "artifacts --expect-path passes when the file is present."),
     ("cli.full-test", 8, POSITIVE, "full-test runs every step, reports a summary and destroys the workspace."),
     ("cli.full-test-keep", 8, POSITIVE, "--keep leaves the workspace running."),
@@ -144,6 +145,15 @@ CASES = [
     ("runner.print-redact", 11, POSITIVE, "--redact masks the token and leaves the rest readable."),
     ("runner.ref-without-repo", 11, NEGATIVE, "A ref with no repo is omitted rather than passed as the repo_url."),
     ("runner.stale-discarded", 11, NEGATIVE, "An inherited MCWSD_* variable cannot redirect a run at another daemon."),
+    ("runner.offline-stays-offline", 11, POSITIVE, "The offline stage exports no MCWSD_LIVE_* variables, so it stays offline."),
+    ("runner.probe-strict", 11, POSITIVE, "The probe accepts the admin token on a strict-mode daemon."),
+    ("runner.probe-scoped", 11, POSITIVE, "The probe accepts the admin token on a scoped-mode daemon."),
+    ("runner.probe-no-workspace", 11, POSITIVE, "The probe uses an admin route and needs no workspace to exist."),
+    ("runner.probe-trailing-slash", 11, POSITIVE, "A base_url with a trailing slash still probes successfully."),
+    ("runner.probe-bad-token", 11, NEGATIVE, "A wrong token is reported as rejected, not as unreachable."),
+    ("runner.probe-no-token", 11, NEGATIVE, "A missing token is reported as missing, not as wrong."),
+    ("runner.probe-unreachable", 11, NEGATIVE, "A dead daemon is reported as unreachable, not as a token failure."),
+    ("runner.probe-no-base-url", 11, NEGATIVE, "An unset base_url is reported before any request is sent."),
 ]
 
 CASE_IDS = [case[0] for case in CASES]

@@ -467,26 +467,53 @@ def pick_python(explicit=""):
 # Daemon probe
 # ---------------------------------------------------------------------------
 
+# Admin-auth, read-only, and answers in both workspace-auth modes. See
+# probe_daemon() for why a /workspaces/{id}/... route cannot be used here.
+ADMIN_PROBE_PATH = "/admin/leftovers"
+
 
 def probe_daemon(env, timeout=5):
-    """Return (ok, message). Any HTTP answer means something is listening."""
-    if not env["base_url"]:
+    """Return (ok, message). Any HTTP answer means something is listening.
+
+    The probe must use an *admin* route, because ``wsd_token`` is the admin
+    token. ``/workspaces/{id}/...`` is the wrong surface to check it on:
+
+    * in ``strict`` mode those routes refuse the admin token by design -- the
+      daemon's own contract tests pin exactly that (auth.strict-admin-rejected);
+    * a made-up id such as ``ws-probe`` has no minted workspace token, so no
+      credential could ever match it.
+
+    Probing a workspace route therefore reports 401 for a perfectly healthy
+    daemon and blames the token. ``GET /admin/leftovers`` is admin-auth, a GET,
+    and read-only, so it distinguishes "wrong token" from "fine" in both modes.
+    """
+    base_url = (env["base_url"] or "").rstrip("/")
+    if not base_url:
         return False, "no base URL configured"
-    url = env["base_url"] + "/workspaces/ws-probe/status"
+    url = base_url + ADMIN_PROBE_PATH
     request = urllib.request.Request(url, method="GET")
     if env["token"]:
         request.add_header("Authorization", f"Bearer {env['token']}")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return True, f"reachable ({response.status} from {url})"
+            return True, f"reachable, admin token accepted ({response.status} from {url})"
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
-            return False, f"reachable, but the token was rejected (401 from {url})"
+            if not env["token"]:
+                return False, f"reachable, but the request carried no token (401 from {url})"
+            return False, f"reachable, but the admin token was rejected (401 from {url})"
+        if exc.code == 404:
+            # An older daemon without the admin route: reachable, but the token
+            # was never actually checked, so say so instead of claiming success.
+            return True, (
+                f"reachable ({exc.code} from {url}), but this daemon has no "
+                f"{ADMIN_PROBE_PATH}, so the token could not be verified"
+            )
         return True, f"reachable ({exc.code} from {url})"
     except urllib.error.URLError as exc:
-        return False, f"not reachable at {env['base_url']} ({exc.reason})"
+        return False, f"not reachable at {base_url} ({exc.reason})"
     except OSError as exc:
-        return False, f"not reachable at {env['base_url']} ({exc})"
+        return False, f"not reachable at {base_url} ({exc})"
 
 
 # ---------------------------------------------------------------------------
@@ -632,7 +659,18 @@ examples:
     results = []
 
     if args.offline:
-        results.append(("offline suite", stage("offline suite", [python, "-m", "tests"], test_env)))
+        # tests/test_live.py opts in on MCWSD_LIVE_*, and build_env() exports
+        # those for every stage. Left in place, the "offline" run provisions real
+        # workspaces (a minute of live traffic labelled offline) and --all then
+        # runs the live suite twice. Strip them so the label is true.
+        offline_env = {
+            key: value
+            for key, value in test_env.items()
+            if not key.startswith("MCWSD_LIVE_")
+        }
+        results.append(
+            ("offline suite", stage("offline suite", [python, "-m", "tests"], offline_env))
+        )
 
     ok, message = probe_daemon(env)
     print(f"\n--- daemon probe ---\n{'ok  ' if ok else 'FAIL'} {message}")

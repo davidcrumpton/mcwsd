@@ -111,9 +111,27 @@ class FileVerificationTests(CliTestCase):
         result = self.cli("file-roundtrip", self.workspace.id)
         self.assertOk(result)
         self.assertIn("file round-trip passed", result.stdout)
+        # In a repository the git-derived artifacts check must still run, so the
+        # blank-workspace skip cannot quietly swallow it everywhere.
+        self.assertIn("artifacts contain", result.stdout)
         created = [name for name in self.workspace.files if name.startswith("mcwsd_roundtrip_")]
         self.assertEqual(len(created), 1, output_of(result))
         self.assertIn("status: edited-", self.workspace.files[created[0]])
+
+    def test_file_roundtrip_on_a_blank_workspace_skips_artifacts(self):
+        """A blank workspace has no .git, so artifacts are skipped, not faked.
+
+        The daemon derives artifacts from git. On a blank workspace there is no
+        repository, so an empty artifact list is correct and asserting the file
+        appears there failed a healthy daemon (seen live against a strict
+        daemon with a blank workspace). The skip must be announced, not silent.
+        """
+        blank = self.daemon.create_workspace()
+        result = self.cli("file-roundtrip", blank.id)
+        self.assertOk(result)
+        self.assertIn("skipping the artifacts check", result.stdout)
+        self.assertIn("skipped artifacts", result.stdout)
+        self.assertNotIn("FAILED", result.stdout)
 
     def test_artifacts_expect_path(self):
         """artifacts --expect-path passes when the file is in the diff."""
@@ -159,6 +177,7 @@ CASES = {
     "FileVerificationTests.test_write_file_verifies_by_reading_back": "cli.write-verify",
     "FileVerificationTests.test_edit_file_verifies_the_replacement": "cli.edit-verify",
     "FileVerificationTests.test_file_roundtrip": "cli.file-roundtrip",
+    "FileVerificationTests.test_file_roundtrip_on_a_blank_workspace_skips_artifacts": "cli.file-roundtrip-blank",
     "FileVerificationTests.test_artifacts_expect_path": "cli.artifacts-expect-path",
     "FullTestTests.test_full_test_passes_and_cleans_up": "cli.full-test",
     "FullTestTests.test_full_test_keep_leaves_the_workspace_running": "cli.full-test-keep",

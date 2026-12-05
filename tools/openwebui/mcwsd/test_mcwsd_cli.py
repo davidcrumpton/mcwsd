@@ -384,6 +384,23 @@ def cmd_edit_file(tools, workspace_id, path, pattern, replacement):
     return report(True, f"{path} edited and verified")
 
 
+def workspace_is_git_repo(tools, workspace_id):
+    """True when the workspace's work dir is a git repository.
+
+    Artifacts are derived from git -- the unstaged diff, the staged diff and the
+    untracked-file list -- so a workspace with no ``.git`` has nothing for the
+    daemon to report and correctly answers with an empty list. Asking for the
+    file there would assert something the daemon never promised.
+    """
+    result = tools.exec_command(
+        workspace_id, "git rev-parse --is-inside-work-tree", allow_network=False
+    )
+    data, _ = parse_response(result)
+    if not data or data.get("exit_code") != 0:
+        return False
+    return (data.get("stdout") or "").strip() == "true"
+
+
 def cmd_file_roundtrip(tools, workspace_id, path=""):
     """Write a file, read it back, edit it, verify the edit, and list it.
 
@@ -391,6 +408,9 @@ def cmd_file_roundtrip(tools, workspace_id, path=""):
     changes one string in it, and reads it again. Exercising that loop end to
     end catches a daemon that accepts a PUT but drops it, an editor that
     replaces nothing, or a read that returns a stale body.
+
+    The git-derived artifacts check is included only when the workspace is a
+    repository; on a blank workspace it is skipped and the skip is reported.
     """
     name = path or f"mcwsd_roundtrip_{uuid.uuid4().hex[:8]}.txt"
     marker = uuid.uuid4().hex[:8]
@@ -413,18 +433,33 @@ def cmd_file_roundtrip(tools, workspace_id, path=""):
     )
 
     # The edited file must also show up in the artifacts the daemon reports,
-    # otherwise a later commit_and_pr would push nothing.
+    # otherwise a later commit_and_pr would push nothing. That is only a
+    # meaningful claim inside a repository: a blank workspace has no .git, the
+    # daemon derives artifacts from git, and an empty list is the honest answer
+    # rather than a defect. Skip it there and say so, so the gap is visible.
+    skipped = []
     parent = os.path.dirname(name) or "."
-    steps.append(
-        ("artifacts", cmd_artifacts(tools, workspace_id, "", expect_path=name))
-    )
+    if workspace_is_git_repo(tools, workspace_id):
+        steps.append(
+            ("artifacts", cmd_artifacts(tools, workspace_id, "", expect_path=name))
+        )
+    else:
+        skipped.append("artifacts")
+        print(
+            "\n"
+            f"{OK} skipping the artifacts check: {workspace_id} is not a git "
+            "repository, and artifacts are derived from git\n"
+            "   (diff, staged diff, untracked files) -- a blank workspace has "
+            "nothing to report."
+        )
     steps.append(("list", cmd_list_files(tools, workspace_id, parent)))
 
     failed = [label for label, ok in steps if not ok]
     print()
     if failed:
         return report(False, f"file round-trip FAILED at: {', '.join(failed)}")
-    return report(True, f"file round-trip passed ({len(steps)} steps) for {name}")
+    note = f", skipped {', '.join(skipped)}" if skipped else ""
+    return report(True, f"file round-trip passed ({len(steps)} steps{note}) for {name}")
 
 
 # ---------------------------------------------------------------------------

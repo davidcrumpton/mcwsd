@@ -85,6 +85,23 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(exec_result["exit_code"], 0)
         self.assertIn("live", exec_result["stdout"])
 
+    def is_git_repo(self):
+        """True when the workspace's work dir is a git repository.
+
+        Artifacts are derived from git (unstaged diff, staged diff, untracked
+        files). With MCWSD_LIVE_REPO unset the workspace is blank and has no
+        .git, so "the file appears in the artifacts" is not a claim the daemon
+        ever makes there -- it correctly reports none.
+        """
+        raw = self.tools.exec_command(
+            self.workspace_id, "git rev-parse --is-inside-work-tree", allow_network=False
+        )
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        return data.get("exit_code") == 0 and (data.get("stdout") or "").strip() == "true"
+
     def test_file_roundtrip(self):
         """Write, read back, edit, verify and diff a real file."""
         name = "mcwsd_live_roundtrip.txt"
@@ -101,7 +118,13 @@ class LiveWorkspaceTests(unittest.TestCase):
         self.assertEqual(json.loads(self.tools.read_file(self.workspace_id, name))["content"], expected)
 
         artifacts = json.loads(self.tools.get_artifacts(self.workspace_id))["artifacts"]
-        self.assertIn(name, [artifact["name"] for artifact in artifacts])
+        if self.is_git_repo():
+            self.assertIn(name, [artifact["name"] for artifact in artifacts])
+        else:
+            # A blank workspace: the write and edit are verified above, and the
+            # daemon has no repository to diff, so it must report nothing rather
+            # than invent an artifact.
+            self.assertEqual(artifacts, [])
 
     def test_unknown_workspace_is_reported(self):
         """A workspace that does not exist is an error, not an empty success."""
