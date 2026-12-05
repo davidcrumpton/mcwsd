@@ -258,3 +258,42 @@ On FreeBSD there is an ordering constraint for any fix: the host directory is th
 2. *Plugins own it.*  Add the base path to the destroy payload (or to the options the script host exposes), and have each plugin remove `<base>/<instance_id>` in the same place it already releases the IPAM lease.
 
 Either way, guard the removal the way the jail root is guarded: derive the path only from a validated instance id, require the base path to be non-empty and absolute, refuse to act unless the resolved path is a direct child of it, and refuse a base path of `/`.  Remove only after the runtime resource is confirmed gone, so a failed destroy still leaves the working copy for debugging.  For leftovers from an earlier daemon run the state entry's `container_id` (`wsd-ac-…` → `ac-…`) is the only remaining link, so widening `cleanupOrphans` to scan `--workspace-base-path` outside the keep-set covers the case where the entry is already gone.  On FreeBSD the host side of the `work_dir` nullfs must be unmounted before the directory can be removed.
+
+---
+
+### Git "dubious ownership" on forge-cloned workspaces
+
+When the daemon provisions a workspace from a forge repository, the clone lands in `/workspace/repo` and the files are all present (`.git`, sources, `Makefile`), but any `git` command the agent runs inside the workspace fails:
+
+```text
+fatal: detected dubious ownership in repository at '/workspace/repo'
+To add an exception for this directory, call:
+
+	git config --global --add safe.directory /workspace/repo
+```
+
+The clone is created under one uid (the provisioning/root context) while `git` executes as a different, unprivileged workspace user, so git's `safe.directory` guard refuses to operate on it. The `full-test` git check exits 128 for this reason even though the clone itself succeeded.
+
+**Impact:** Medium — a forge workspace looks correctly provisioned, but every git operation the agent attempts (`status`, `diff`, `commit`, `rev-parse`) fails, and the failure is easy to miss because provisioning reports success.
+
+**Proposed fix:** Make the working copy owned by the user that will run git inside it — `chown -R <workspace-uid> /workspace/repo` after the clone (or perform the clone as that user). As a belt-and-suspenders for the single-tenant sandbox, set `safe.directory` for the work dir in the workspace image (`git config --global --add safe.directory '*'`, or scope it to `/workspace/repo`). Add a git smoke test to provisioning so an ownership mismatch fails loudly instead of silently.
+
+---
+
+### GitHub commit/PR daemon (freebsd) has an invalid `GITHUB_TOKEN`
+
+The `freebsd` daemon is the only one wired to GitHub (`--forge-type=github --git-auth-mode=ssh --git-push-url-policy=convert`), so it is the host the commit+PR test (`tests/run_all.py --tiers commit`, repo `git@github.com:davidcrumpton/mcwsd-test-commit.git`) targets. Its SSH key pushes fine, but the `GITHUB_TOKEN` in `/etc/wsd/env` is rejected by the GitHub API:
+
+```text
+$ curl -sH "Authorization: token $GITHUB_TOKEN" https://api.github.com/user
+{"message": "Bad credentials", ...}
+$ curl -s -o /dev/null -w '%{http_code}' -H "Authorization: token $GITHUB_TOKEN" \
+      https://api.github.com/repos/davidcrumpton/mcwsd-test-commit
+404
+```
+
+Consequently `commit_and_pr` clones over SSH, writes and commits, pushes the branch, and then fails at PR creation with HTTP 500 (the API call behind it 401/404s). The harness reports `commit-and-pr ... 500 Server Error`.
+
+**Impact:** Medium — the commit/push half works, but no PR can be opened on any GitHub-backed workspace until the token is valid and scoped to the repo.
+
+**Proposed fix:** Replace `GITHUB_TOKEN` in `/etc/wsd/env` with a valid token that has **Contents: read** and **Pull requests: write** on `davidcrumpton/mcwsd-test-commit` (a fine-grained PAT), or a classic PAT with `repo` scope. Because clone and push use SSH (`id_ed25519`), the token is only needed for the PR API, so a minimal fine-grained token scoped to that one repo is enough.
