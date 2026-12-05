@@ -228,3 +228,33 @@ This is not caused by the runtime plugin conversion; the failing path (`gitpush.
 **Alternate fix:** Add an option to control the decision when both HTTP and SSH options are present: `fail` (the daemon exits with an error by default), `forceToHTTP`, or `forceToSSH`.  How do we know the URL?  We could guess, but the URLs can be different for the SSH intake, unusual but possible.  At least, if we got an SSH URL and the admin wants to forceToHTTP, we can convert it to the corresponding HTTPS URL as long as the base URL is specified.  This option really requires base URLs specified so the daemon doesn't guess something wrong.
 
 **Chosen fix (implemented):** `--git-push-url-policy=fail|convert`, default `fail`.  The policy applies only to the privileged push (`commit_and_pr`), not to provisioning: an anonymous HTTPS clone is still valid for read-only use under ssh auth mode.  `fail` reports the scheme mismatch clearly at push time; `convert` rewrites only the push target to the transport implied by `--git-auth-mode`, preserving host and path, and refuses to convert when the host does not match the configured forge host.  No separate HTTP/SSH force flags and no extra base-URL options: the existing forge API base already provides the host, and `--git-auth-mode` determines the direction.
+
+### Host Workspace Directories Are Never Removed on Destroy
+
+When `--workspace-base-path` is set, a runtime plugin creates a per-instance host directory `<workspace_base_path>/<instance_id>` (e.g. `/home/wsd/ac-c86a03dcb419`) and mounts it into the workspace as `work_dir`.  Nothing ever removes it.  Five runtimes create one — `docker`, `podman`, `apple-container`, `zones` and `freebsd-jail` — and not one of them removes it in `destroy`/`destroyByID`; the destroy paths only tear down the container/zone/jail (`docker rm -f`, `zoneadm uninstall`, `jail -r` + `rm -rf <jailRoot>`).  Core passes the path in at provision time only (`internal/backend/provision.go` → `ProvisionSpec.WorkspaceBasePath` → `internal/script/provisioner.go`) and never cleans it either.  The prune loop cannot help: it reaps through `DestroyLeftover`, which calls the same `provisioner.DestroyByID` that the manual path reaches.
+
+Each leaked directory holds the workspace's git clone — the tenant's working copy, including untracked files the agent wrote.  Observed on the FreeBSD daemon (FreeBSD 15.1, `freebsd-jail` 1.0.1) after a handful of full-test runs:
+
+```text
+$ sudo ls -d /home/wsd/ac-*
+/home/wsd/ac-1083912484ed  /home/wsd/ac-64a0471fc010  /home/wsd/ac-74f4f0548fc6
+/home/wsd/ac-b23276ec451b  /home/wsd/ac-c15647439f69  /home/wsd/ac-c86a03dcb419
+/home/wsd/ac-df69f77da6cd
+$ sudo du -sh /home/wsd/ac-c86a03dcb419
+214K    /home/wsd/ac-c86a03dcb419
+```
+
+Every one of those was an orphan: `state.json` held zero entries and `/admin/leftovers` was empty, so no live workspace owned any of them.  214K is just a small test repo; a real repository is orders of magnitude larger, and the leak is one directory per workspace ever created, forever.
+
+The naming makes the debris hard to attribute after the fact: the directory is named after the random per-instance id, so once the state entry is gone there is nothing on disk tying it to a workspace id, an owner or a repo.  `cleanupOrphans` does not cover it — it scans only the jail-root directory (`<base_jail_path>/containers`), not `--workspace-base-path`.
+
+On FreeBSD there is an ordering constraint for any fix: the host directory is the nullfs source for the jail's `work_dir` mount (`mount += "<workspaceHostDir> <jailRoot>/workspace/repo nullfs rw 0 0"`), so it must be unmounted before it can be removed — `unmountJailRoot` currently unmounts the jail-side target, not the host side.
+
+**Impact:** Medium — unbounded host disk growth proportional to workspace count, plus retention of finished tenants' source code and untracked files well past the workspace's lifetime, which contradicts what `destroy` is documented to do.  It is silent: destroy reports success and `/admin/leftovers` shows nothing, so the only symptom is a filesystem that slowly fills.
+
+**Proposed fix:** The directory cannot be removed by the plugin as things stand: `--workspace-base-path` is a daemon flag, and the destroy payloads never carry it — `destroy` receives `handleToJS(handle)` (native id, work dir, os, no base path) and `destroyByID` receives only the native id string.  Two workable shapes:
+
+1. *Core owns it.*  Core chose the path, so core should clean it up.  Record the directory in the state entry at provision time, when core knows both `workspaceBasePath` and the instance id it just generated, then remove it after `provisioner.Destroy`/`DestroyByID` succeeds — before the state entry is dropped, so a crash between the two steps is recoverable.  This fixes all five runtimes at once and needs no per-plugin naming knowledge, which matters because the `wsd-<instance>` convention is plugin-private.
+2. *Plugins own it.*  Add the base path to the destroy payload (or to the options the script host exposes), and have each plugin remove `<base>/<instance_id>` in the same place it already releases the IPAM lease.
+
+Either way, guard the removal the way the jail root is guarded: derive the path only from a validated instance id, require the base path to be non-empty and absolute, refuse to act unless the resolved path is a direct child of it, and refuse a base path of `/`.  Remove only after the runtime resource is confirmed gone, so a failed destroy still leaves the working copy for debugging.  For leftovers from an earlier daemon run the state entry's `container_id` (`wsd-ac-…` → `ac-…`) is the only remaining link, so widening `cleanupOrphans` to scan `--workspace-base-path` outside the keep-set covers the case where the entry is already gone.  On FreeBSD the host side of the `work_dir` nullfs must be unmounted before the directory can be removed.
