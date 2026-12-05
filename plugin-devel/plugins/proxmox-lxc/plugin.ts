@@ -4,8 +4,9 @@ import type { RuntimePlugin, ProvisionSpec, Handle, ExecArgsOptions } from "../.
 
 /**
  * Proxmox VE LXC runtime plugin: provisions each workspace as an LXC container
- * on a Proxmox VE node, driven over the Proxmox REST API (via curl and a
- * stateless PVEAPIToken), and reached over SSH into the container's IP address.
+ * on a Proxmox VE node, driven over the Proxmox REST API (in-process through
+ * host.http with a stateless PVEAPIToken), and reached over SSH into the
+ * container's IP address.
  *
  * Lifecycle maps onto the Proxmox REST API (`/nodes/{node}/lxc`, `.../status`,
  * `.../interfaces`, `.../tasks`); the transport maps onto ssh(1) — the same
@@ -234,106 +235,79 @@ function validateConfig(): void {
   }
 }
 
-// --- Proxmox REST API helpers (curl + JSON.parse) ---
+// --- Proxmox REST API helpers (host.http + JSON.parse) ---
 
 function apiBase(): string {
   return apiURL().replace(/\/+$/, "") + "/api2/json";
 }
 
-// encodeQueryPart percent-encodes one query-string component. goja may not
-// expose encodeURIComponent, and the components used here are simple, so a
-// minimal encoder is sufficient.
-function encodeQueryPart(s: string): string {
-  let out = "";
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charAt(i);
-    if (/[A-Za-z0-9\-_.~]/.test(c)) {
-      out += c;
-    } else {
-      out += "%" + ("0" + s.charCodeAt(i).toString(16)).slice(-2);
-    }
-  }
-  return out;
-}
-
-// authConfig renders the Proxmox authorization header as a curl config body,
-// fed to `curl -K -` on stdin. The token must never appear in argv: a child's
-// argv is world-readable (/proc/<pid>/cmdline, ps) for the life of the call,
-// and it is also what core's undo/error paths echo into the daemon log.
+// authConfig and apiArgs are gone: they built a curl invocation whose
+// Authorization header travelled as a config on stdin, purely to keep the token
+// out of argv (which is world-readable via /proc/<pid>/cmdline). host.http sets
+// the header in-process, so there is no argv to leak into and no curl config
+// syntax to quote around.
 //
-// The token is re-read from the environment on every call so it can be rotated
-// without restarting the daemon. An empty token is not rejected here (startup
-// validate() already refuses to run without one); it is simply sent, so the
-// API answers 401 rather than the plugin failing in a confusing place.
-function authConfig(): string {
-  const token = apiToken();
-  if (/[\r\n"\\]/.test(token)) {
-    throw new Error(
-      "proxmox API token contains a character (quote, backslash, or newline) that cannot be passed safely in a curl config",
-    );
-  }
-  return 'header = "Authorization: PVEAPIToken=' + token + '"\n';
-}
-
-// apiArgs builds the curl argv for one API request. The authorization header is
-// deliberately absent: it travels on stdin via authConfig() so the token stays
-// off the command line.
+// apiCall runs an API request and returns the parsed `data` member (or the full
+// body when there is no `data`).
 //
 // Proxmox takes GET/DELETE parameters as URL query parameters and POST/PUT
 // parameters as an x-www-form-urlencoded body; sending a body on DELETE is
 // rejected with "Unexpected content for method 'DELETE'".
-function apiArgs(method: string, path: string, form: Array<[string, string]>): string[] {
-  const args = ["curl", "-sS", "-K", "-"];
-  if (insecureTLS()) {
-    args.push("-k");
-  }
-  // Bound every API call so a hung connection cannot block a provision
-  // indefinitely (the daemon-side request may have no deadline). All API
-  // responses are small JSON returned within seconds; 30s is generous.
-  args.push("--connect-timeout", "10", "--max-time", "30");
-  if (method !== "GET") {
-    args.push("-X", method);
-  }
-
-  let url = apiBase() + path;
-  if (method === "GET" || method === "DELETE") {
-    const qs: string[] = [];
-    for (let i = 0; i < form.length; i++) {
-      qs.push(encodeQueryPart(form[i][0]) + "=" + encodeQueryPart(form[i][1]));
-    }
-    if (qs.length > 0) {
-      url += "?" + qs.join("&");
-    }
-  } else {
-    for (let i = 0; i < form.length; i++) {
-      args.push("--data-urlencode", form[i][0] + "=" + form[i][1]);
-    }
-  }
-  args.push(url);
-  return args;
-}
-
-// apiCall runs an API request and returns the parsed `data` member (or the full
-// body when there is no `data`). HTTP error responses arrive as JSON bodies
-// with an `errors` member and curl still exits 0, so those are checked here.
+//
 // One-shot calls log their method+path and any error; poll loops pass
 // quiet=true to avoid a log line every poll interval.
 function apiCall(method: string, path: string, form: Array<[string, string]>, quiet?: boolean): any {
   if (!quiet) {
     logInfo("proxmox-api " + method + " " + path);
   }
-  const res = host.run(apiArgs(method, path, form), { stdin: authConfig() });
-  if (res.exit_code !== 0) {
-    logWarn("proxmox-api " + method + " " + path + " failed (curl exit " + res.exit_code + "): " + str(res.stderr));
-    throw new Error("proxmox API " + method + " " + path + " failed (curl exit " + res.exit_code + "): " + str(res.stderr));
+
+  const encoded = host.url.buildQuery(form);
+  const headers: Record<string, string> = { Authorization: "PVEAPIToken=" + apiToken() };
+  let url = apiBase() + path;
+  let body = "";
+  if (method === "GET" || method === "DELETE") {
+    if (encoded !== "") {
+      url += "?" + encoded;
+    }
+  } else if (encoded !== "") {
+    // Only declare a form body when there is one: curl sent no Content-Type for
+    // a parameterless POST (e.g. status/start), and neither do we.
+    headers["Content-Type"] = "application/x-www-form-urlencoded";
+    body = encoded;
   }
-  const body = str(res.stdout).trim();
+
+  let res: any;
+  try {
+    res = host.http.request({
+      url,
+      method,
+      headers,
+      body,
+      // Bound every API call so a hung connection cannot block a provision
+      // indefinitely. All API responses are small JSON returned within
+      // seconds; 30s matches the curl --max-time this replaced.
+      timeout_seconds: 30,
+      insecure_tls: insecureTLS(),
+    });
+  } catch (e) {
+    logWarn("proxmox-api " + method + " " + path + " failed: " + str((e as Error).message));
+    throw new Error("proxmox API " + method + " " + path + " failed: " + str((e as Error).message));
+  }
+
+  const status = typeof res.status === "number" ? res.status : 0;
+  if (status >= 400) {
+    // Proxmox reports most errors in the body, handled below. The status is
+    // logged so a proxy's 502 is not mistaken for a PVE answer.
+    logWarn("proxmox-api " + method + " " + path + " returned HTTP " + status);
+  }
+
+  const bodyText = str(res.body).trim();
   let parsed: any;
   try {
-    parsed = JSON.parse(body);
+    parsed = JSON.parse(bodyText);
   } catch (e) {
-    logWarn("proxmox-api " + method + " " + path + " returned non-JSON: " + body.slice(0, 200));
-    throw new Error("proxmox API " + method + " " + path + " returned non-JSON: " + body.slice(0, 200));
+    logWarn("proxmox-api " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200));
+    throw new Error("proxmox API " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200));
   }
   if (parsed && parsed.errors !== undefined && parsed.errors !== null) {
     logWarn("proxmox-api " + method + " " + path + " error: " + JSON.stringify(parsed.errors));
@@ -760,10 +734,19 @@ function destroyVM(vmid: string, workspaceID: string): void {
 const proxmoxLXCPlugin: RuntimePlugin = {
   name: "proxmox-lxc",
   description: "Proxmox VE LXC containers, driven through the REST API and ssh(1)",
-  version: "1.0.1",
+  version: "1.1.0",
   os: "linux",
   isolation: "container",
-  binaries: ["curl", "ssh", "nc", "cat", "test"],
+  binaries: ["ssh", "nc", "cat", "test"],
+  // host.http may reach exactly the endpoint the operator configured: "$flag"
+  // resolves to the host and port of that option's value, so changing
+  // --proxmox-api-url changes the allow-list with it. No literal hostname is
+  // baked in, and nothing else is reachable.
+  http_domains: ["$proxmox-api-url"],
+  // The PVE node normally presents a self-signed certificate on :8006. This
+  // grants the capability; the request still asks for it per call, so the
+  // operator's --proxmox-insecure-tls stays authoritative.
+  http_insecure_tls: true,
   options: [
     {
       flag: "proxmox-api-url",
@@ -787,7 +770,7 @@ const proxmoxLXCPlugin: RuntimePlugin = {
       flag: "proxmox-insecure-tls",
       type: "bool",
       default: "false",
-      usage: "Accept the Proxmox VE TLS certificate without verifying it (curl -k); only for self-signed certificates you control",
+      usage: "Accept the Proxmox VE TLS certificate without verifying it; only for self-signed certificates you control",
     },
     {
       flag: "proxmox-storage",
@@ -1051,10 +1034,9 @@ const proxmoxLXCPlugin: RuntimePlugin = {
     } catch (e) {
       // Roll back inline rather than through host.onFail: onFail carries only
       // an argv slice, and any argv that authenticates would put the API token
-      // back on the command line (the very leak this plugin avoids elsewhere).
-      // destroyVM authenticates through the same stdin config as every other
-      // call, and returns the pooled address to core (a no-op when none was
-      // allocated).
+      // back on a command line. destroyVM goes through the same host.http path
+      // as every other call (the token travels as a request header), and
+      // returns the pooled address to core (a no-op when none was allocated).
       try {
         destroyVM(vmid, workspaceID);
       } catch (cleanupErr) {

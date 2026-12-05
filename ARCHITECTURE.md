@@ -200,6 +200,7 @@ generic file I/O (ReadFile/WriteFile/CopyDirIn) on top of the plugin's pure
 `execArgs` function, and owns IPAM, options, and the undo stack.
 
 One plugin backs one daemon instance (`mcwsd daemon --plugin <path>`); a plugin
-declares its options (surfaced as `--help` flags) and the host binaries it may
-run. See [PLUGINS.md](../PLUGINS.md) for the contract and the single-plugin
-policy.
+declares its options (surfaced as `--help` flags), the host binaries it may
+run, and — when it talks to an API — the hosts `host.http` may reach, so a
+plugin never has to shell out to `curl`. See [PLUGINS.md](../PLUGINS.md) for the
+contract and the single-plugin policy.

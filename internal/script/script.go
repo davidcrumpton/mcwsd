@@ -31,6 +31,18 @@ type Runtime struct {
 	Binaries    []string
 	binaries    map[string]bool
 
+	// HTTPDomains is the plugin's declared network allow-list for host.http.
+	// Entries are literal hostnames ("pve.example"), "host:port", or "$flag"
+	// references resolved against the operator's option values at provisioner
+	// construction. An empty list disables host.http entirely.
+	HTTPDomains []string
+	// HTTPMethods narrows the permitted method set; empty means the standard
+	// methods.
+	HTTPMethods []string
+	// HTTPInsecureTLS lets a request skip certificate verification. The plugin
+	// must still ask per request, so an operator option stays authoritative.
+	HTTPInsecureTLS bool
+
 	src string
 
 	// transport holds the pure argv-mapping functions. It is a separate VM
@@ -92,6 +104,17 @@ func Load(path string) (*Runtime, error) {
 	r.binaries = make(map[string]bool, len(r.Binaries))
 	for _, b := range r.Binaries {
 		r.binaries[b] = true
+	}
+
+	if r.HTTPDomains, err = stringSliceField(obj, "http_domains"); err != nil {
+		return nil, err
+	}
+	if r.HTTPMethods, err = stringSliceField(obj, "http_methods"); err != nil {
+		return nil, err
+	}
+	r.HTTPInsecureTLS = boolOrFalse(obj, "http_insecure_tls")
+	if err := r.validateHTTPManifest(); err != nil {
+		return nil, err
 	}
 
 	// Extract the transport callables into a long-lived VM whose host object
@@ -162,6 +185,18 @@ func stringField(obj *goja.Object, name string) (string, error) {
 func stringOrEmpty(obj *goja.Object, name string) string {
 	s, _ := stringField(obj, name)
 	return s
+}
+
+// boolOrFalse reads an optional boolean manifest field. A non-boolean value is
+// treated as false rather than an error: the field only ever grants an opt-in
+// capability, so the safe reading of a malformed one is "not granted".
+func boolOrFalse(obj *goja.Object, name string) bool {
+	v := obj.Get(name)
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return false
+	}
+	b, ok := v.Export().(bool)
+	return ok && b
 }
 
 func stringSliceField(obj *goja.Object, name string) ([]string, error) {

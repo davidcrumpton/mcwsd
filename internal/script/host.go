@@ -25,6 +25,10 @@ type callState struct {
 	ipam     *ipam.IPAM
 	vm       *goja.Runtime
 
+	// http is the plugin's resolved network policy. It is nil when the plugin
+	// declares no http_domains, which makes every host.http call fail closed.
+	http *httpAllow
+
 	// scratchRoot is a per-call temporary directory handed to the plugin as
 	// its confined fs root. It is removed when the call finishes.
 	scratchRoot string
@@ -78,6 +82,15 @@ func makeHostObject(c *callState) map[string]interface{} {
 		"fetch": func(url string, opts map[string]interface{}) (string, error) {
 			return c.fetch(url, opts)
 		},
+		// host.http talks to an API in-process instead of shelling out to
+		// curl(1). Every entry point funnels through callState.httpDo, which
+		// applies the plugin's http_domains/http_methods gate to the
+		// requested URL and to every redirect hop.
+		"http": c.httpNamespace(),
+		// Pure helpers: no I/O, so no allow-list.
+		"url":    urlNamespace(),
+		"path":   pathNamespace(),
+		"crypto": cryptoNamespace(),
 		"fs": map[string]interface{}{
 			"write": func(path string, content string) error { return c.fsWrite(path, content) },
 			"read":  func(path string) (string, error) { return c.fsRead(path) },

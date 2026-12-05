@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { buildMockHost, installMockHost } from "./mock-host";
+import { buildMockHost, installMockHost, queryEscape } from "./mock-host";
 
 describe("mock-host", () => {
   it("throws when a plugin runs a binary it did not declare", () => {
@@ -54,5 +54,39 @@ describe("mock-host", () => {
   it("installs itself as the host global", () => {
     const host = installMockHost({ binaries: ["ls"] });
     expect((globalThis as unknown as { host: unknown }).host).toBe(host);
+  });
+
+  it("throws from host.http when no handler is supplied", () => {
+    const host = buildMockHost();
+    expect(() => host.http.get("https://api.example/x")).toThrow(/no `http` handler/);
+  });
+
+  it("enforces http_domains, including the port", () => {
+    const host = buildMockHost({
+      httpDomains: ["api.example"],
+      http: () => ({ status: 200, headers: {}, body: "ok" }),
+    });
+    expect(host.http.get("https://api.example/x").body).toBe("ok");
+    expect(() => host.http.get("https://evil.example/x")).toThrow(/undeclared host/);
+    expect(() => host.http.get("https://api.example:8080/x")).toThrow(/refused port 8080/);
+  });
+
+  it("resolves a $flag http_domains entry from the option values", () => {
+    const host = buildMockHost({
+      options: { "api-url": "https://pve.example:8006" },
+      httpDomains: ["$api-url"],
+      http: () => ({ status: 200, headers: {}, body: "ok" }),
+    });
+    expect(host.http.get("https://pve.example:8006/api2/json").status).toBe(200);
+    // The scheme default is not granted when the option names :8006.
+    expect(() => host.http.get("https://pve.example/api2/json")).toThrow(/refused port 443/);
+  });
+
+  it("queryEscape matches Go's url.QueryEscape, not encodeURIComponent", () => {
+    // A space is "+" and "!" is escaped; encodeURIComponent would leave "!".
+    expect(queryEscape("a b")).toBe("a+b");
+    expect(queryEscape("a!b")).toBe("a%21b");
+    expect(queryEscape("~-_.A9")).toBe("~-_.A9");
+    expect(queryEscape("x&y=z")).toBe("x%26y%3Dz");
   });
 });

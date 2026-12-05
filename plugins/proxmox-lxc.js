@@ -175,69 +175,50 @@ function validateConfig() {
 function apiBase() {
   return apiURL().replace(/\/+$/, "") + "/api2/json";
 }
-function encodeQueryPart(s) {
-  let out = "";
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charAt(i);
-    if (/[A-Za-z0-9\-_.~]/.test(c)) {
-      out += c;
-    } else {
-      out += "%" + ("0" + s.charCodeAt(i).toString(16)).slice(-2);
-    }
-  }
-  return out;
-}
-function authConfig() {
-  const token = apiToken();
-  if (/[\r\n"\\]/.test(token)) {
-    throw new Error(
-      "proxmox API token contains a character (quote, backslash, or newline) that cannot be passed safely in a curl config"
-    );
-  }
-  return 'header = "Authorization: PVEAPIToken=' + token + '"\n';
-}
-function apiArgs(method, path, form) {
-  const args = ["curl", "-sS", "-K", "-"];
-  if (insecureTLS()) {
-    args.push("-k");
-  }
-  args.push("--connect-timeout", "10", "--max-time", "30");
-  if (method !== "GET") {
-    args.push("-X", method);
-  }
-  let url = apiBase() + path;
-  if (method === "GET" || method === "DELETE") {
-    const qs = [];
-    for (let i = 0; i < form.length; i++) {
-      qs.push(encodeQueryPart(form[i][0]) + "=" + encodeQueryPart(form[i][1]));
-    }
-    if (qs.length > 0) {
-      url += "?" + qs.join("&");
-    }
-  } else {
-    for (let i = 0; i < form.length; i++) {
-      args.push("--data-urlencode", form[i][0] + "=" + form[i][1]);
-    }
-  }
-  args.push(url);
-  return args;
-}
 function apiCall(method, path, form, quiet) {
   if (!quiet) {
     logInfo("proxmox-api " + method + " " + path);
   }
-  const res = host.run(apiArgs(method, path, form), { stdin: authConfig() });
-  if (res.exit_code !== 0) {
-    logWarn("proxmox-api " + method + " " + path + " failed (curl exit " + res.exit_code + "): " + str(res.stderr));
-    throw new Error("proxmox API " + method + " " + path + " failed (curl exit " + res.exit_code + "): " + str(res.stderr));
+  const encoded = host.url.buildQuery(form);
+  const headers = { Authorization: "PVEAPIToken=" + apiToken() };
+  let url = apiBase() + path;
+  let body = "";
+  if (method === "GET" || method === "DELETE") {
+    if (encoded !== "") {
+      url += "?" + encoded;
+    }
+  } else if (encoded !== "") {
+    headers["Content-Type"] = "application/x-www-form-urlencoded";
+    body = encoded;
   }
-  const body = str(res.stdout).trim();
+  let res;
+  try {
+    res = host.http.request({
+      url,
+      method,
+      headers,
+      body,
+      // Bound every API call so a hung connection cannot block a provision
+      // indefinitely. All API responses are small JSON returned within
+      // seconds; 30s matches the curl --max-time this replaced.
+      timeout_seconds: 30,
+      insecure_tls: insecureTLS()
+    });
+  } catch (e) {
+    logWarn("proxmox-api " + method + " " + path + " failed: " + str(e.message));
+    throw new Error("proxmox API " + method + " " + path + " failed: " + str(e.message));
+  }
+  const status = typeof res.status === "number" ? res.status : 0;
+  if (status >= 400) {
+    logWarn("proxmox-api " + method + " " + path + " returned HTTP " + status);
+  }
+  const bodyText = str(res.body).trim();
   let parsed;
   try {
-    parsed = JSON.parse(body);
+    parsed = JSON.parse(bodyText);
   } catch (e) {
-    logWarn("proxmox-api " + method + " " + path + " returned non-JSON: " + body.slice(0, 200));
-    throw new Error("proxmox API " + method + " " + path + " returned non-JSON: " + body.slice(0, 200));
+    logWarn("proxmox-api " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200));
+    throw new Error("proxmox API " + method + " " + path + " returned non-JSON (HTTP " + status + "): " + bodyText.slice(0, 200));
   }
   if (parsed && parsed.errors !== void 0 && parsed.errors !== null) {
     logWarn("proxmox-api " + method + " " + path + " error: " + JSON.stringify(parsed.errors));
@@ -543,10 +524,19 @@ function destroyVM(vmid, workspaceID) {
 const proxmoxLXCPlugin = {
   name: "proxmox-lxc",
   description: "Proxmox VE LXC containers, driven through the REST API and ssh(1)",
-  version: "1.0.1",
+  version: "1.1.0",
   os: "linux",
   isolation: "container",
-  binaries: ["curl", "ssh", "nc", "cat", "test"],
+  binaries: ["ssh", "nc", "cat", "test"],
+  // host.http may reach exactly the endpoint the operator configured: "$flag"
+  // resolves to the host and port of that option's value, so changing
+  // --proxmox-api-url changes the allow-list with it. No literal hostname is
+  // baked in, and nothing else is reachable.
+  http_domains: ["$proxmox-api-url"],
+  // The PVE node normally presents a self-signed certificate on :8006. This
+  // grants the capability; the request still asks for it per call, so the
+  // operator's --proxmox-insecure-tls stays authoritative.
+  http_insecure_tls: true,
   options: [
     {
       flag: "proxmox-api-url",
@@ -570,7 +560,7 @@ const proxmoxLXCPlugin = {
       flag: "proxmox-insecure-tls",
       type: "bool",
       default: "false",
-      usage: "Accept the Proxmox VE TLS certificate without verifying it (curl -k); only for self-signed certificates you control"
+      usage: "Accept the Proxmox VE TLS certificate without verifying it; only for self-signed certificates you control"
     },
     {
       flag: "proxmox-storage",

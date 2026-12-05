@@ -41,6 +41,7 @@ module.exports = {
   os: "linux",          // reported to the agent (package manager selection)
   isolation: "container", // container | jail | vm | zone | process
   binaries: ["docker", "mkdir"], // the only host binaries this plugin may run
+  http_domains: ["$docker-api-url"], // optional: hosts host.http may reach
   options: [            // surfaced as `mcwsd daemon --help` flags
     { flag: "docker-network", type: "string", default: "bridge", usage: "..." },
   ],
@@ -124,11 +125,58 @@ functions via `host.options`):
 | `host.ipam` | `allocate/release/reserve/gateway/network` — the shared IP pool (core-owned). |
 | `host.fetch(url, { sha256, username, password_env, header, header_env, public_key })` | Download to a scratch file, returning its path. Options add a checksum, HTTP Basic/header auth (env-var names, never values), and detached OpenPGP signature verification of `url+".sig"`. |
 | `host.fs.write/read` | File I/O confined to a per-call scratch root. |
+| `host.http.request({ url, method, headers, body, timeout_seconds, insecure_tls })` | In-process HTTP, returning `{ status, headers, body }`. Gated by the plugin's `http_domains` (see below). |
+| `host.http.get/post/put/patch/delete/head/options` | Convenience wrappers. `headers` is a flat `{ "Name": "value" }` object; an object or array `body` is JSON-encoded. |
+| `host.url.parse/canParse/resolve/searchParams/encode/decode/buildQuery` | Pure URL helpers, including a Go-compatible `encode` (a space becomes `+`) and `buildQuery([[name, value], ...])`. |
+| `host.path.join/dirname/basename/extname/normalize/resolve/isAbs` | Pure path algebra. |
+| `host.crypto.randomBytes/sha256/sha512/hmacSha256/base64*` | Hashing, HMAC, randomness (hex) and base64 (standard and URL-safe). |
 
 `host.run` never accepts shell strings — argv only — and rejects any binary
 outside the plugin's `binaries` list. That is the gate that makes a
 root-capable plugin reviewable: an operator can read the `binaries` list and
 know exactly what it may execute.
+
+### Talking to an API: `host.http`, not `curl`
+
+A plugin that needs an API uses `host.http`, not `curl`. Declare the endpoints
+it may reach in the manifest:
+
+```js
+module.exports = {
+  // ...
+  binaries: ["ssh", "nc"],              // no curl
+  http_domains: ["$proxmox-api-url"],   // resolved from that option's value
+  http_insecure_tls: true,              // permit per-request insecure_tls
+};
+```
+
+`http_domains` entries are a literal hostname (`api.example`), a `host:port`
+pair, or a `"$flag"` reference. A reference resolves to the **host and port of
+that option's value**, so a plugin can say "I only talk to whatever
+`--proxmox-api-url` points at" without hardcoding a hostname the operator
+cannot change — and an unset or unparseable option grants nothing. Omitting
+`http_domains` disables `host.http` entirely.
+
+The gate is enforced on the requested URL **and on every redirect hop**: the
+scheme must be http/https, the host must be allow-listed, and the port must be
+one the allow-list granted (a URL with no explicit port is compared against
+80/443). Bodies are capped at 32 MiB, redirects at 5, and a request cannot
+outlive its call: cancelling the request cancels the HTTP call. Certificate
+verification is on unless a plugin declares `http_insecure_tls` **and** the
+request asks for `insecure_tls: true`, which keeps the operator's own
+`--proxmox-insecure-tls` authoritative.
+
+Two consequences worth knowing:
+
+- **Credentials never reach a command line.** The Authorization header is set
+  in-process, so there is no argv to expose through `/proc/<pid>/cmdline` and
+  nothing for an undo step or error message to echo into the log.
+- **Unknown request keys are an error**, not ignored. A misspelled `headers`
+  fails loudly instead of silently dropping authentication.
+
+`host.fetch` remains the right call for *downloading a file* (it verifies a
+checksum and an OpenPGP signature and returns a path); `host.http` is for
+*asking a question* and reading the response.
 
 ## Options bubble up to `--help`
 

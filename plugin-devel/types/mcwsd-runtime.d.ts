@@ -8,7 +8,8 @@
  *
  * goja constraints:
  *   - No async/await. Every function is synchronous; host.* calls block.
- *   - No fetch / URL / Node.js builtins — use host.fetch / host.run.
+ *   - No fetch / URL / Node.js builtins — use host.http, host.url, host.path,
+ *     host.crypto, host.fetch and host.run.
  *   - transport functions (execArgs, setNetworkArgs, bootstrapCmd) must be
  *     pure: no host.run / host.sleep / host.onFail side effects. They map
  *     (handle, argv) -> host argv. Core runs the result and implements
@@ -56,6 +57,120 @@ export interface HostFS {
   read(path: string): string;
 }
 
+/** The response every host.http call returns. `body` is always a string; use
+ *  JSON.parse() for a JSON API. */
+export interface HTTPResponse {
+  status: number;
+  headers: Record<string, string[]>;
+  body: string;
+}
+
+export interface HTTPRequestOptions {
+  url: string;
+  /** Defaults to "GET". Must be in the plugin's `http_methods` if declared. */
+  method?: string;
+  /** FLAT object: { "Authorization": "Bearer x" }. A nested "headers" key is
+   *  refused with an error rather than silently dropped. */
+  headers?: Record<string, string>;
+  /** A string is sent as-is; an object or array is JSON-encoded. */
+  body?: string | Record<string, unknown> | unknown[];
+  /** Whole-request timeout in seconds (default 30, clamped to 300). */
+  timeout_seconds?: number;
+  /** Skip certificate verification. Requires `http_insecure_tls: true` in the
+   *  plugin manifest, so the operator's own option stays authoritative. */
+  insecure_tls?: boolean;
+}
+
+/** In-process HTTP, replacing `curl` in the plugin's `binaries` list.
+ *
+ *  Every call is gated by the manifest's `http_domains` (and optional
+ *  `http_methods`): the host, port and scheme of the URL — and of every
+ *  redirect hop — must be allow-listed, or the call throws. A
+ *  `"$flag"` entry in `http_domains` resolves to the host and port of that
+ *  option's value, so a plugin can talk to whatever the operator configured
+ *  without hardcoding a hostname. */
+export interface HostHTTP {
+  request(opts: HTTPRequestOptions): HTTPResponse;
+  get(url: string, headers?: Record<string, string>): HTTPResponse;
+  head(url: string, headers?: Record<string, string>): HTTPResponse;
+  options(url: string, headers?: Record<string, string>): HTTPResponse;
+  delete(url: string, headers?: Record<string, string>): HTTPResponse;
+  post(url: string, headers: Record<string, string> | undefined, body?: string | Record<string, unknown> | unknown[]): HTTPResponse;
+  put(url: string, headers: Record<string, string> | undefined, body?: string | Record<string, unknown> | unknown[]): HTTPResponse;
+  patch(url: string, headers: Record<string, string> | undefined, body?: string | Record<string, unknown> | unknown[]): HTTPResponse;
+}
+
+/** URLSearchParams. get() returns null when the name is absent. */
+export interface HostURLSearchParams {
+  get(name: string): string | null;
+  getAll(name: string): string[];
+  has(name: string): boolean;
+  keys(): string[];
+  set(name: string, value: string): void;
+  append(name: string, value: string): void;
+  delete(name: string): void;
+  /** Encoded query string, no leading "?". */
+  toString(): string;
+  size: number;
+}
+
+export interface HostURLObject {
+  href: string;
+  origin: string;
+  protocol: string;
+  username: string;
+  password: string;
+  /** hostname:port */
+  host: string;
+  hostname: string;
+  port: string;
+  pathname: string;
+  /** "?a=1", or "" */
+  search: string;
+  /** "#frag", or "" */
+  hash: string;
+  searchParams: HostURLSearchParams;
+  toString(): string;
+}
+
+/** Pure URL helpers (no network access, so no allow-list). */
+export interface HostURL {
+  /** THROWS when href is not an absolute URL (unless a base is given). */
+  parse(href: string, base?: string): HostURLObject;
+  canParse(href: string, base?: string): boolean;
+  resolve(base: string, relative: string): string;
+  searchParams(init: string): HostURLSearchParams;
+  /** Percent-encodes one query-string / form component (space becomes "+"). */
+  encode(s: string): string;
+  decode(s: string): string;
+  /** Renders [[name, value], ...] as an encoded query string, no "?". */
+  buildQuery(pairs: string[][]): string;
+}
+
+/** Pure path algebra. */
+export interface HostPath {
+  join(...parts: string[]): string;
+  dirname(p: string): string;
+  basename(p: string): string;
+  extname(p: string): string;
+  normalize(p: string): string;
+  resolve(...parts: string[]): string;
+  isAbs(p: string): boolean;
+}
+
+/** Hashing, HMAC, randomness and base64 (no I/O). */
+export interface HostCrypto {
+  /** n random bytes as a 2n-character lower-case hex string. */
+  randomBytes(n: number): string;
+  sha256(data: string): string;
+  sha512(data: string): string;
+  hmacSha256(key: string, data: string): string;
+  base64Encode(data: string): string;
+  base64Decode(data: string): string;
+  base64UrlEncode(data: string): string;
+  base64UrlDecode(data: string): string;
+}
+
 export interface Host {
   /** Run argv on the host. argv[0] must be in the plugin's `binaries` list.
    *  A non-zero exit is returned in exit_code; a start failure throws. */
@@ -94,6 +209,11 @@ export interface Host {
   ): string;
   /** File I/O confined to a per-call scratch root (never the host root). */
   fs: HostFS;
+  /** In-process HTTP, gated by the manifest's http_domains. */
+  http: HostHTTP;
+  url: HostURL;
+  path: HostPath;
+  crypto: HostCrypto;
 }
 
 // ---------------------------------------------------------------------------
@@ -152,6 +272,17 @@ export interface RuntimePlugin {
   options: PluginOption[];
   /** Host binaries this plugin may execute (reviewable gate). */
   binaries: string[];
+  /** Hosts this plugin may reach through host.http. Entries are literal
+   *  hostnames ("pve.example"), "host:port", or "$flag" references resolved
+   *  against that option's value at startup (so an operator-configured
+   *  endpoint is allowed without hardcoding it). Omitting this disables
+   *  host.http entirely. */
+  http_domains?: string[];
+  /** Narrow the permitted HTTP methods; omitted means the standard set. */
+  http_methods?: string[];
+  /** Permit requests to pass `insecure_tls: true` (self-signed endpoints such
+   *  as the Proxmox API on :8006). Without this, such a request throws. */
+  http_insecure_tls?: boolean;
 
   init?(): void;
   validate?(): void;

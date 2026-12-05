@@ -30,6 +30,12 @@ type Provisioner struct {
 	runtime *Runtime
 	options map[string]interface{}
 	ipam    *ipam.IPAM
+
+	// http is the plugin's resolved host.http policy: the manifest's declared
+	// domains, with "$option" entries replaced by the host of the operator's
+	// configured value. Resolved once here so a plugin cannot widen it at call
+	// time.
+	http *httpAllow
 }
 
 func newProvisioner(r *Runtime, options *OptionValues) (*Provisioner, error) {
@@ -37,6 +43,7 @@ func newProvisioner(r *Runtime, options *OptionValues) (*Provisioner, error) {
 	p := &Provisioner{
 		runtime: r,
 		options: obj,
+		http:    resolveHTTPAllow(r, obj),
 	}
 	if base, ok := obj[optionIPBaseNetwork].(string); ok && base != "" {
 		size, _ := obj[optionIPPoolSize].(int64)
@@ -179,6 +186,7 @@ func (p *Provisioner) newCall(ctx context.Context) (*callState, error) {
 		options:     p.options,
 		binaries:    p.runtime.binaries,
 		ipam:        p.ipam,
+		http:        p.http,
 		scratchRoot: scratch,
 	}, nil
 }
@@ -264,6 +272,7 @@ func (cs *callState) unwind() {
 		options:  cs.options,
 		binaries: cs.binaries,
 		ipam:     cs.ipam,
+		http:     cs.http,
 	}
 	for i := len(cs.undo) - 1; i >= 0; i-- {
 		if _, err := cleanup.run(cs.undo[i], nil); err != nil {
