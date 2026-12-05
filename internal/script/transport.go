@@ -202,13 +202,21 @@ func (t *ExecTransport) SetNetwork(ctx context.Context, enabled bool) error {
 // copyInExtractArgv is the in-runtime half of CopyDirIn: unpack the streamed
 // archive into the destination directory, which the caller appends.
 //
-// --no-same-owner is not optional. The archive is created on the host, so
-// without it the extraction reproduces the daemon's uid/gid inside the runtime —
-// an identity that means nothing there. A repository owned by an unknown uid is
-// one git refuses to touch ("detected dubious ownership"), which turns every
-// agent git command into a failure in a workspace that provisioning reported as
-// ready. Extracting as the runtime's own user is the ownership it expects.
-var copyInExtractArgv = []string{"tar", "-xf", "-", "--no-same-owner", "-C"}
+// There is deliberately no ownership option on tar here. The archive is created
+// on the host, so a plain extraction as root reproduces the daemon's uid/gid
+// inside the runtime — an identity that means nothing there, and one git refuses
+// to work with ("detected dubious ownership"), which turns every agent git
+// command into a failure in a workspace that provisioning called ready. The
+// obvious spelling of that is --no-same-owner, but no portable spelling exists:
+// OpenBSD's base tar has no long options at all and answers
+// "tar: unknown option -- -" and exits, failing the whole extraction (a blank
+// workspace could not be provisioned); its -o means something else again (V7
+// directory headers on create), while for bsdtar (FreeBSD, NetBSD) -o is exactly
+// --no-same-owner. So the ownership rule is applied by us instead of by tar, in
+// chownCopyIn: extract as root, then hand the tree to the user that runs git.
+// One rule, identical on every runtime, instead of a flag whose meaning depends
+// on which tar happens to be installed.
+var copyInExtractArgv = []string{"tar", "-xf", "-", "-C"}
 
 func (t *ExecTransport) CopyDirIn(ctx context.Context, hostSrcDir, destPath string) error {
 	if res, err := t.run(ctx, execOp{kind: opExec, root: true}, []string{"mkdir", "-p", destPath}, "", nil, nil); err != nil {
@@ -241,7 +249,39 @@ func (t *ExecTransport) CopyDirIn(ctx context.Context, hostSrcDir, destPath stri
 	if res.ExitCode != 0 {
 		return fmt.Errorf("tar extraction failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
+	return t.chownCopyIn(ctx, destPath)
+}
+
+// chownCopyIn hands an extracted tree to the user that runs commands in the
+// runtime, which is the ownership git expects (see copyInExtractArgv for why this
+// is done here rather than with a tar option). A container runtime whose handle
+// names root needs nothing: the extraction already produced root-owned files.
+func (t *ExecTransport) chownCopyIn(ctx context.Context, destPath string) error {
+	argv, needed := copyInChownArgv(t.handle, destPath)
+	if !needed {
+		return nil
+	}
+	owner := argv[2]
+	res, err := t.run(ctx, execOp{kind: opCopyIn, path: destPath, root: true}, argv, "", nil, nil)
+	if err != nil {
+		return fmt.Errorf("chown %s to %s: %w", destPath, owner, err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("chown -R %s %s exited %d: %s", owner, destPath, res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
 	return nil
+}
+
+// copyInChownArgv decides whether an extracted tree needs re-owning and returns
+// the command that does it. It is separated from chownCopyIn so the decision can
+// be tested without a host to run it on.
+func copyInChownArgv(handle map[string]interface{}, destPath string) ([]string, bool) {
+	owner, _ := handle["username"].(string)
+	owner = strings.TrimSpace(owner)
+	if owner == "" || owner == "root" {
+		return nil, false
+	}
+	return []string{"chown", "-R", owner, destPath}, true
 }
 
 // maxReadFileBytes caps a single file read pulled out of a runtime. It keeps a
