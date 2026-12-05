@@ -236,9 +236,21 @@ narrow `doas` rule. For example, in `/etc/doas.conf`:
 ```text
 permit nopass keepenv _wsd as root cmd rm
 permit nopass keepenv _wsd as root cmd vmctl
+permit nopass keepenv _wsd as root cmd ifconfig
 ```
 
 Then start the daemon with `-openbsd-escalation-command doas`.
+
+`ifconfig` is not optional. The daemon disconnects a workspace's network when a
+task finishes, and on this runtime the only way to do that is the **host side of
+the VM's link**: vmd(8) labels each tap it allocates
+`description: vm<id>-if<n>-<name>` and vmctl(8) explicitly allows host-side
+interface configuration on it, so the plugin runs `ifconfig tap<n> down`. Without
+the rule above the teardown fails with `doas: Operation not permitted`, and since
+the transport *is* the network here (ssh to `100.64.<id>.3`), every exec, file
+operation and background job then fails with a 500 — the workspace provisions
+successfully and is unusable afterwards. `args tap*` does not narrow this rule
+(doas(1) matches arguments literally), so the rule is per-command.
 
 **Guest side (commands the agent runs).** This is configured separately with
 `-openbsd-guest-escalation-command`, so the host and guest may use different
