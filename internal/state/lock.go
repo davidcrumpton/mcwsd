@@ -57,14 +57,33 @@ func AcquirePIDLock(path string) (*PIDLock, error) {
 		}
 
 		data, readErr := os.ReadFile(path)
-		if readErr == nil {
-			pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-			if pid > 0 && processAlive(pid) {
+		if readErr != nil {
+			// An unreadable lock is not a stale lock. Deleting it here would
+			// let `cleanup --orphans` destroy a live daemon's workspaces (the
+			// lock is the entire single-instance story), so fail closed: a
+			// permission mismatch or transient I/O error must not be read as
+			// "the previous owner is gone".
+			return nil, fmt.Errorf("%w (lock %s is unreadable: %v)", ErrLocked, path, readErr)
+		}
+		content := strings.TrimSpace(string(data))
+		switch {
+		case content == "":
+			// Created but never written: the previous owner crashed between
+			// the O_EXCL create above and its pid write. Safe to reclaim —
+			// otherwise a crash would leave the daemon permanently unstartable.
+		default:
+			pid, perr := strconv.Atoi(content)
+			if perr != nil || pid <= 0 {
+				// Non-empty content we cannot parse means the owner is
+				// unknown, not absent.
+				return nil, fmt.Errorf("%w (lock %s holds an unreadable pid)", ErrLocked, path)
+			}
+			if processAlive(pid) {
 				return nil, fmt.Errorf("%w (pid %d, lock %s)", ErrLocked, pid, path)
 			}
+			// The pid is dead: the previous owner left the lock behind.
 		}
-		// Missing/empty content or a dead pid: the previous owner left it
-		// behind. Remove it and try to take it over.
+		// Remove it and try to take it over.
 		if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
 			return nil, fmt.Errorf("failed to remove stale daemon lock %s: %w", path, rmErr)
 		}

@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/davidcrumpton/mcwsd/internal"
@@ -281,17 +282,17 @@ func PushAndOpenMR(ctx context.Context, cfg Config, req Request) (*Result, error
 	}
 
 	cloneDir := filepath.Join(scratchDir, "repo")
-	env := GitEnv(cfg)
-	authArgs := GitAuthArgs(cfg, pushRepoURL)
+	// The credential rides in the environment, never in argv (see GitAuthEnv).
+	authEnv := GitAuthEnv(cfg, pushRepoURL, GitEnv(cfg))
 
-	cloneArgs := append(append([]string{}, authArgs...), "clone", "--no-checkout", pushRepoURL, cloneDir)
-	if err := runGit(ctx, "", env, cloneArgs...); err != nil {
+	cloneArgs := []string{"clone", "--no-checkout", pushRepoURL, cloneDir}
+	if err := runGit(ctx, "", authEnv, cloneArgs...); err != nil {
 		return nil, fmt.Errorf("failed to clone repo: %w", err)
 	}
 
 	// Refuse if the branch already exists on the remote. New branches only.
-	lsRemoteArgs := append(append([]string{}, authArgs...), "ls-remote", "--heads", "origin", req.Branch)
-	existsOut, err := runGitOutput(ctx, cloneDir, env, lsRemoteArgs...)
+	lsRemoteArgs := []string{"ls-remote", "--heads", "origin", req.Branch}
+	existsOut, err := runGitOutput(ctx, cloneDir, authEnv, lsRemoteArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check remote branches: %w", err)
 	}
@@ -305,15 +306,15 @@ func PushAndOpenMR(ctx context.Context, cfg Config, req Request) (*Result, error
 	// No auth needed here — the bundle is a local file, not a remote. The
 	// remote-oriented protocol restriction from GitEnv would reject the local
 	// file transport, so allow only "file" for this one invocation.
-	bundleEnv := envWithAllowedProtocols(env, "file")
+	bundleEnv := envWithAllowedProtocols(GitEnv(cfg), "file")
 	if err := runGit(ctx, cloneDir, bundleEnv, "-c", "core.hooksPath=/dev/null",
 		"fetch", bundlePath, fmt.Sprintf("%s:%s", req.Branch, req.Branch)); err != nil {
 		return nil, fmt.Errorf("failed to fetch bundle: %w", err)
 	}
 
 	// Push — never force.
-	pushArgs := append(append([]string{}, authArgs...), "push", "origin", req.Branch)
-	if err := runGit(ctx, cloneDir, env, pushArgs...); err != nil {
+	pushArgs := []string{"push", "origin", req.Branch}
+	if err := runGit(ctx, cloneDir, authEnv, pushArgs...); err != nil {
 		return nil, fmt.Errorf("failed to push branch: %w", err)
 	}
 
@@ -613,47 +614,100 @@ func (c Config) gitHTTPToken(forgeType string) (string, bool) {
 	}
 }
 
-// GitAuthArgs returns extra `-c` flags to prepend to git invocations that
-// actually touch the remote (clone/ls-remote/push). In SSH mode this is
-// empty — auth is handled entirely via GIT_SSH_COMMAND in the environment.
-// In token mode, the token for the forge serving repoURL is sent as a Basic
-// Authorization header via http.extraHeader, which git only applies for the
-// lifetime of that single invocation — it is never written into the clone's
-// on-disk git config, so it can't be read back out of .git/config later.
+// GitAuthEnv returns a copy of env with the forge credential for repoURL added
+// as git's environment-based config. In SSH mode it returns env unchanged —
+// auth is handled entirely via GIT_SSH_COMMAND in GitEnv. In token mode, the
+// token for the forge serving repoURL is sent as a Basic Authorization header
+// through http.extraHeader, which git only applies for the lifetime of that
+// single invocation — it is never written into the clone's on-disk git config,
+// so it can't be read back out of .git/config later.
+//
+// The header travels in the environment, not in argv, because argv is readable
+// by any local user through /proc/<pid>/cmdline for the lifetime of
+// `git clone`/`ls-remote`/`push`. That is the same rule main.go states for the
+// daemon's own flags: secret values are never passed as command-line
+// arguments. (Environment-based config needs git >= 2.31; on anything older the
+// credential is simply not applied and the push fails with git's own auth
+// error, which is the fail-closed direction.)
 //
 // The token is selected by forge (github → GitHubToken, gitea → GiteaToken,
 // forgejo → ForgeJOToken, otherwise GitLabToken), using the same
 // detectForgeType precedence as the merge-request path: the daemon's configured
 // forge wins, falling back to inference from the repo URL. When no token is
-// configured for that forge the args are nil, so a public repo still clones and
-// a private one fails with git's own auth error rather than a bogus header.
-func GitAuthArgs(cfg Config, repoURL string) []string {
-	if cfg.AuthMode != AuthModeToken {
-		return nil
-	}
-	forgeType := detectForgeType(repoURL, cfg.ForgeType)
-	token, ok := cfg.gitHTTPToken(forgeType)
+// configured for that forge the env is unchanged, so a public repo still clones
+// and a private one fails with git's own auth error rather than a bogus header.
+func GitAuthEnv(cfg Config, repoURL string, env []string) []string {
+	header, ok := cfg.gitAuthHeader(repoURL)
 	if !ok {
-		return nil
+		return env
+	}
+	return appendGitConfig(env, "http.extraHeader", "Authorization: Basic "+header)
+}
+
+// gitAuthHeader returns the Basic credential for repoURL, or reports false
+// when no credential applies to it.
+func (c Config) gitAuthHeader(repoURL string) (string, bool) {
+	if c.AuthMode != AuthModeToken {
+		return "", false
+	}
+	forgeType := detectForgeType(repoURL, c.ForgeType)
+	token, ok := c.gitHTTPToken(forgeType)
+	if !ok {
+		return "", false
 	}
 	// Scope the credential to the configured forge host. Without this check a
 	// caller could set repo_url to an arbitrary host and the daemon would send
 	// its forge token there (the repo URL is request-controlled). The repo URL
 	// host must match the host implied by the forge's configured API base.
-	allowedHost, ok := cfg.forgeGitHost(forgeType)
+	allowedHost, ok := c.forgeGitHost(forgeType)
 	if !ok {
-		return nil
+		return "", false
 	}
 	repoHost, ok := repoURLHost(repoURL)
 	if !ok || !strings.EqualFold(repoHost, allowedHost) {
-		return nil
+		return "", false
 	}
 	// Never send a bearer token over cleartext HTTP, even to the right host.
 	if strings.HasPrefix(strings.TrimSpace(repoURL), "http://") {
-		return nil
+		return "", false
 	}
-	basicAuth := base64.StdEncoding.EncodeToString([]byte(cfg.gitHTTPUsername(forgeType) + ":" + token))
-	return []string{"-c", "http.extraHeader=Authorization: Basic " + basicAuth}
+	return base64.StdEncoding.EncodeToString([]byte(c.gitHTTPUsername(forgeType) + ":" + token)), true
+}
+
+// appendGitConfig adds one key/value pair to git's environment-based config
+// (GIT_CONFIG_COUNT + GIT_CONFIG_KEY_<n>/GIT_CONFIG_VALUE_<n>). It extends a
+// GIT_CONFIG_COUNT the caller's environment already sets instead of clobbering
+// it, and replaces a stale entry for the slot it writes, since git reads
+// exactly one value per index.
+func appendGitConfig(env []string, key, value string) []string {
+	base := 0
+	for _, kv := range env {
+		v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT=")
+		if !ok {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			base = n
+		}
+	}
+	idx := strconv.Itoa(base)
+	keyPrefix := "GIT_CONFIG_KEY_" + idx + "="
+	valuePrefix := "GIT_CONFIG_VALUE_" + idx + "="
+
+	out := make([]string, 0, len(env)+3)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GIT_CONFIG_COUNT=") ||
+			strings.HasPrefix(kv, keyPrefix) ||
+			strings.HasPrefix(kv, valuePrefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out,
+		"GIT_CONFIG_COUNT="+strconv.Itoa(base+1),
+		keyPrefix+key,
+		valuePrefix+value,
+	)
 }
 
 // forgeGitHost returns the git host implied by the forge's configured API base
@@ -730,7 +784,9 @@ func runGitOutput(ctx context.Context, dir string, env []string, args ...string)
 
 // redactArgs prevents a token from ever appearing in an error message or
 // log line, since runGitOutput's error path otherwise echoes the full
-// argv back verbatim.
+// argv back verbatim. Credentials now travel in the environment rather than in
+// argv (see GitAuthEnv), so this is defence in depth: it also covers callers
+// outside this package that build their own `-c http.extraHeader=...` argv.
 func redactArgs(args []string) []string {
 	out := make([]string, len(args))
 	for i, a := range args {

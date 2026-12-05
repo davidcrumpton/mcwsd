@@ -601,6 +601,11 @@ const freebsdJailPlugin = {
     "sudo",
     "doas"
   ],
+  // host.fetch consults the same allow-list host.http does, and the only URL
+  // this plugin downloads from is the operator-configured template directory.
+  // "$flag" resolves to that option's host and port, so an unset
+  // --base-template-url grants nothing (and the fetch path is not taken).
+  http_domains: ["$base-template-url"],
   options: [
     { flag: "freebsd-release", type: "string", default: "15.1-RELEASE", usage: "FreeBSD release, or archive filename when base-template-url is configured" },
     { flag: "freebsd-arch", type: "string", default: "amd64", usage: "FreeBSD architecture used to construct the base.txz download URL (amd64, arm64, or i386)" },

@@ -200,3 +200,30 @@ func TestPinnedRepoURL(t *testing.T) {
 		t.Fatal("pinnedRepoURL should reject an empty workspace repository")
 	}
 }
+
+// TestSafeDirectoryCmdIsScopedToTheWorkspace is the regression test for M6:
+// `git config --system --add safe.directory "*"` disabled git's
+// dubious-ownership check for every repository in the runtime (and, on a
+// jail/zone whose system gitconfig is the host's, for the host), and grew a
+// duplicate entry on every CommitAndPR call.
+func TestSafeDirectoryCmdIsScopedToTheWorkspace(t *testing.T) {
+	const workDir = "/var/lib/mcwsd/workspaces/ws-abc/repo"
+	argv := safeDirectoryCmd(workDir)
+
+	joined := strings.Join(argv, " ")
+	if strings.Contains(joined, "--system") {
+		t.Errorf("argv = %q: must not write the runtime's system git config", joined)
+	}
+	if strings.Contains(joined, "\"*\"") || strings.Contains(joined, " *") {
+		t.Errorf("argv = %q: must not disable the ownership check for every repository", joined)
+	}
+	if !strings.Contains(joined, "--global") {
+		t.Errorf("argv = %q: want --global (--local cannot be written while ownership is dubious)", joined)
+	}
+	if !strings.Contains(joined, "--replace-all") {
+		t.Errorf("argv = %q: want --replace-all so repeated calls do not accumulate entries", joined)
+	}
+	if argv[len(argv)-1] != workDir {
+		t.Errorf("argv = %q: want the workspace directory %q as the value", joined, workDir)
+	}
+}

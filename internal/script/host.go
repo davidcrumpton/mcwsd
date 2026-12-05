@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	neturl "net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -160,10 +162,17 @@ func (c *callState) run(argv []string, opts map[string]interface{}) (map[string]
 	if err != nil {
 		return nil, err
 	}
+	if res.Truncated {
+		// Not an error: the command ran, but the plugin is looking at a
+		// partial stream and should be able to tell.
+		c.log(2, "host.run: output truncated at "+strconv.Itoa(hostMaxOutputBytes)+
+			" bytes for "+argv[0])
+	}
 	return map[string]interface{}{
 		"stdout":    res.Stdout,
 		"stderr":    res.Stderr,
 		"exit_code": res.ExitCode,
+		"truncated": res.Truncated,
 	}, nil
 }
 
@@ -206,6 +215,29 @@ func (c *callState) fetch(url string, opts map[string]interface{}) (string, erro
 	// detached-signature verification of url+".sig".
 	fo := parseFetchOpts(opts)
 
+	// host.fetch is the second egress path in this package, and it consults the
+	// same allow-list host.http does. Without that, a plugin declaring
+	// http_domains: ["pve.example"] could still fetch from a cloud metadata
+	// endpoint or the daemon's own loopback API, which is exactly the drift the
+	// http_domains declaration exists to prevent.
+	allow := c.http
+	if !allow.enabled() {
+		return "", fmt.Errorf(
+			"host.fetch is not enabled for this plugin: declare http_domains in the plugin manifest " +
+				"(a \"$flag\" entry resolves to the host of that option's value)",
+		)
+	}
+	parsed, err := neturl.Parse(url)
+	if err != nil {
+		// The parse error quotes the input, which may carry a credential.
+		c.log(1, "host.fetch: invalid URL")
+		return "", fmt.Errorf("host.fetch: invalid URL")
+	}
+	if err := allow.checkURL(parsed); err != nil {
+		c.log(1, "host.fetch: blocked "+parsed.Host+": "+err.Error())
+		return "", fmt.Errorf("host.fetch: %w", err)
+	}
+
 	dest, err := os.CreateTemp(c.scratchRoot, "fetch-*")
 	if err != nil {
 		return "", err
@@ -220,7 +252,7 @@ func (c *callState) fetch(url string, opts map[string]interface{}) (string, erro
 		defer cancel()
 	}
 
-	if err := download(reqCtx, url, name, fo, 0); err != nil {
+	if err := download(reqCtx, url, name, fo, fetchMaxBytes, allow); err != nil {
 		return "", err
 	}
 	if fo.sha256 != "" {
@@ -235,7 +267,7 @@ func (c *callState) fetch(url string, opts map[string]interface{}) (string, erro
 		}
 		sigName := sig.Name()
 		sig.Close()
-		if err := download(reqCtx, url+".sig", sigName, fo, 1<<20); err != nil {
+		if err := download(reqCtx, url+".sig", sigName, fo, 1<<20, allow); err != nil {
 			return "", err
 		}
 		if err := verifyTemplate(name, sigName, fo.publicKey); err != nil {

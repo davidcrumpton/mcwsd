@@ -9,11 +9,13 @@
 // plugin did exactly that, and passed its API token through a curl config on
 // stdin purely to keep it out of argv.
 //
-// This package replaces that with a single gated path. Every entry point
-// (get/post/put/patch/delete/head/options/request) funnels into
-// callState.httpDo, which is the only place the scheme, host, port and method
-// gates live. That is deliberate: eight near-identical helpers with eight
-// copies of the checks is how mcphe's allow-lists drifted apart.
+// This package replaces that with a single gated path. Every host.http entry
+// point (get/post/put/patch/delete/head/options/request) funnels into
+// callState.httpDo, and the scheme, host and port gates themselves live in
+// exactly one place: httpAllow.checkURL. host.fetch — the other way a plugin
+// can reach the network — consults the same httpAllow, so there is no second
+// egress path to keep in step. (Eight near-identical helpers with eight copies
+// of the checks is how mcphe's allow-lists drifted apart.)
 //
 // The allow-list is declared by the plugin manifest (`http_domains`) and may
 // reference an operator option with a "$flag" entry, so a plugin can say "I

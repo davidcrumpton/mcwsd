@@ -27,6 +27,11 @@ export interface CommandResult {
   stdout: string;
   stderr: string;
   exit_code: number;
+  /** True when stdout or stderr hit the 8 MiB per-stream cap and the rest was
+   *  dropped (the string then ends with a truncation marker). Core always sets
+   *  it; optional so a hand-written mock need not. Check it before parsing
+   *  output that could be large. */
+  truncated?: boolean;
 }
 
 export interface HostIPAM {
@@ -201,7 +206,9 @@ export interface HostCrypto {
 
 export interface Host {
   /** Run argv on the host. argv[0] must be in the plugin's `binaries` list.
-   *  A non-zero exit is returned in exit_code; a start failure throws. */
+   *  A non-zero exit is returned in exit_code; a start failure throws, as does
+   *  cancellation (the whole process group is killed, so nothing is left
+   *  running behind a cancelled call). Each stream is capped at 8 MiB. */
   run(argv: string[], opts?: { stdin?: string; input?: string }): CommandResult;
   /** Sleep for ms milliseconds, honoring request cancellation (throws on cancel). */
   sleep(ms: number): void;
@@ -222,7 +229,13 @@ export interface Host {
    *  opts may carry sha256 (verify digest), username/password_env (HTTP Basic),
    *  header/header_env (custom auth header), and public_key (verify the
    *  detached OpenPGP signature at url+".sig"). Credentials are referenced by
-   *  environment-variable name, never embedded. */
+   *  environment-variable name, never embedded.
+   *
+   *  Gated by the manifest's `http_domains` — the same allow-list host.http
+   *  uses, including the port and every redirect hop — so a plugin that
+   *  downloads from an operator-configured directory declares that option
+   *  (`http_domains: ["$template-url"]`). With no `http_domains` this throws.
+   *  One download is capped at 2 GiB. */
   fetch(
     url: string,
     opts?: {

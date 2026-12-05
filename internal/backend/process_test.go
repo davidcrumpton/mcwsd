@@ -1312,3 +1312,86 @@ func TestExecInjectsResolvedSecret(t *testing.T) {
 		t.Error("secret grant outlived the exec call")
 	}
 }
+
+// failingProbeTransport is localTransport with a switch that makes the job
+// state probe fail. That is what a transient transport error (a hiccuping
+// docker exec/jexec/ssh, a non-zero probe exit) looks like to the backend: the
+// launch succeeded, the probe afterwards did not.
+type failingProbeTransport struct {
+	*localTransport
+
+	mu   sync.Mutex
+	fail bool
+}
+
+func (t *failingProbeTransport) setFail(v bool) {
+	t.mu.Lock()
+	t.fail = v
+	t.mu.Unlock()
+}
+
+func (t *failingProbeTransport) Exec(ctx context.Context, cmd []string, workDir string, env []string) (*internal.ExecResult, error) {
+	// The probe script is the only command that inspects exit_code directly.
+	if len(cmd) == 3 && strings.Contains(cmd[2], `-f "$d/exit_code"`) {
+		t.mu.Lock()
+		fail := t.fail
+		t.mu.Unlock()
+		if fail {
+			return nil, fmt.Errorf("simulated transport failure")
+		}
+	}
+	return t.localTransport.Exec(ctx, cmd, workDir, env)
+}
+
+// TestExecProbeErrorKillsForegroundJob is the regression test for M1: a probe
+// failure must not abandon a running foreground job. Foreground jobs are exempt
+// from the job limits and may have no timeout, so if this path returned without
+// killing, nothing would ever stop the command.
+func TestExecProbeErrorKillsForegroundJob(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	local := b.workspaces["ws-test"].handle.Transport.(*localTransport)
+	transport := &failingProbeTransport{localTransport: local}
+	b.workspaces["ws-test"].handle.Transport = transport
+
+	ctx := context.Background()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := b.Exec(ctx, ws, internal.ExecRequest{
+			Command:     "sleep 30",
+			WaitSeconds: 60,
+		})
+		errCh <- err
+	}()
+
+	// Wait until the job is registered, then break the probe.
+	var proc *managedProcess
+	deadline := time.Now().Add(15 * time.Second)
+	for proc == nil {
+		b.procMu.Lock()
+		for _, p := range b.processes {
+			proc = p
+		}
+		b.procMu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("job was never registered")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	transport.setFail(true)
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("Exec returned success even though the probe failed")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Exec did not return after the probe failed")
+	}
+
+	proc.mu.Lock()
+	status := proc.status
+	proc.mu.Unlock()
+	if !isTerminalProcessStatus(status) {
+		t.Fatalf("job status = %q after a probe failure; want terminal (the job must be killed, not orphaned)", status)
+	}
+}

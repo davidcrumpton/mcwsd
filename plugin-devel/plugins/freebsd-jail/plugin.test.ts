@@ -11,6 +11,7 @@ const plugin = pluginModule as unknown as {
   os: string;
   isolation: string;
   binaries: string[];
+  http_domains?: string[];
   options: { flag: string; type: string; default?: string }[];
   provision: (spec: Record<string, unknown>) => Record<string, unknown>;
   destroy: (h: { native_id: string }) => void;
@@ -72,6 +73,14 @@ describe("freebsd-jail plugin", () => {
     for (const b of ["jail", "jexec", "jls", "tar", "chroot", "mdo", "tee", "fetch"]) {
       expect(plugin.binaries).toContain(b);
     }
+  });
+
+  // host.fetch is gated by http_domains, and this plugin's only download is the
+  // operator-configured template directory. Without this declaration the fetch
+  // path would fail closed; with a "*" or a literal host it would reach outside
+  // what the operator configured.
+  it("gates host.fetch to the configured base-template-url host", () => {
+    expect(plugin.http_domains).toEqual(["$base-template-url"]);
   });
 
   it("declares the freebsd-* and reserved ip-* options", () => {

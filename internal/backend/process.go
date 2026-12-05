@@ -953,6 +953,15 @@ func (b *Backend) execAsJob(ctx context.Context, wsState *workspaceState, ws *in
 	for {
 		terminal, err := b.reconcileProcess(ctx, wsState, proc)
 		if err != nil {
+			// A probe failure is not the caller leaving: the job is still
+			// running and nothing else is scheduled to stop it (foreground
+			// jobs are exempt from the job limits and may have no timeout),
+			// so returning here would orphan it. Kill it before returning.
+			// The deferred kill above already covers caller cancellation,
+			// which is why this is skipped when ctx is done.
+			if ctx.Err() == nil {
+				b.cancelProcess(wsState, proc, internal.ProcessFailed)
+			}
 			return nil, err
 		}
 

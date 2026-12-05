@@ -300,7 +300,7 @@ function urlObject(u: URL): HostURLObject {
 }
 
 export function buildMockHost(options: MockHostOptions = {}): Host {
-  const defaultRun = (): CommandResult => ({ stdout: "", stderr: "", exit_code: 0 });
+  const defaultRun = (): CommandResult => ({ stdout: "", stderr: "", exit_code: 0, truncated: false });
 
   const binaries = options.binaries;
   const allowed: Record<string, boolean> = {};

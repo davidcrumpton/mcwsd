@@ -366,3 +366,63 @@ func TestPIDLockReclaimsStaleFile(t *testing.T) {
 	}
 	lock.Close()
 }
+
+// TestPIDLockFailsClosedOnUnreadableLock is the regression test for M4: an
+// unreadable lock file used to be treated as stale and deleted, which would let
+// `cleanup --orphans` destroy a live daemon's workspaces. An unreadable lock
+// means "unknown owner", not "no owner".
+func TestPIDLockFailsClosedOnUnreadableLock(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a 0000 file, so this case cannot be reproduced")
+	}
+	path := filepath.Join(t.TempDir(), "state.json.lock")
+	if err := os.WriteFile(path, []byte("1\n"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	// Sanity: the file really is unreadable to us, or the test proves nothing.
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("lock file is still readable; cannot exercise the unreadable path")
+	}
+
+	if _, err := AcquirePIDLock(path); !errors.Is(err, ErrLocked) {
+		t.Fatalf("AcquirePIDLock on an unreadable lock = %v, want ErrLocked", err)
+	}
+	// The lock must still be there: refusing to acquire is not a licence to
+	// delete it.
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("unreadable lock was removed: %v", err)
+	}
+	_ = os.Chmod(path, 0o600)
+}
+
+// TestPIDLockFailsClosedOnUnparsablePid covers the other half of M4: non-empty
+// content we cannot parse means the owner is unknown, not absent.
+func TestPIDLockFailsClosedOnUnparsablePid(t *testing.T) {
+	for _, content := range []string{"not-a-pid\n", "0\n", "-1\n"} {
+		path := filepath.Join(t.TempDir(), "state.json.lock")
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := AcquirePIDLock(path); !errors.Is(err, ErrLocked) {
+			t.Fatalf("AcquirePIDLock with content %q = %v, want ErrLocked", content, err)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("lock with content %q was removed: %v", content, err)
+		}
+	}
+}
+
+// TestPIDLockReclaimsEmptyFile keeps the one case that must stay recoverable: a
+// crash between the O_EXCL create and the pid write leaves an empty file, and
+// treating that as "locked" would make the daemon permanently unstartable.
+func TestPIDLockReclaimsEmptyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json.lock")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := AcquirePIDLock(path)
+	if err != nil {
+		t.Fatalf("AcquirePIDLock should reclaim an empty lock: %v", err)
+	}
+	lock.Close()
+}

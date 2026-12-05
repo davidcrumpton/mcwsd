@@ -3,6 +3,7 @@ package gitpush
 import (
 	"encoding/base64"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -182,64 +183,96 @@ func TestValidateForge_Unsupported(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// GitAuthArgs
+// GitAuthEnv
 // ---------------------------------------------------------------------------
 
-func TestGitAuthArgs_SSHMode_Nil(t *testing.T) {
-	args := GitAuthArgs(Config{AuthMode: AuthModeSSH}, "https://github.com/owner/repo.git")
-	if args != nil {
-		t.Errorf("GitAuthArgs SSH mode: expected nil, got %v", args)
+// testBaseEnv stands in for the daemon's environment: the credential must be
+// added to it, not to a fresh slice, or the child loses PATH and everything
+// GitEnv set.
+var testBaseEnv = []string{"PATH=/usr/bin:/bin", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=https:http:ssh"}
+
+func TestGitAuthEnv_SSHMode_Unchanged(t *testing.T) {
+	env := GitAuthEnv(Config{AuthMode: AuthModeSSH}, "https://github.com/owner/repo.git", testBaseEnv)
+	if len(env) != len(testBaseEnv) {
+		t.Errorf("GitAuthEnv SSH mode: expected env unchanged, got %v", env)
+	}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GIT_CONFIG_") {
+			t.Errorf("GitAuthEnv SSH mode: unexpected config entry %q", kv)
+		}
 	}
 }
 
-func TestGitAuthArgs_TokenMode_ContainsBasicAuth(t *testing.T) {
+func TestGitAuthEnv_TokenMode_ContainsBasicAuth(t *testing.T) {
 	cfg := Config{
 		AuthMode:            AuthModeToken,
 		GitLabTokenUsername: "oauth2",
 		GitLabToken:         "mytoken",
 		GitLabAPIBase:       "https://gitlab.example.com/api/v4",
 	}
-	args := GitAuthArgs(cfg, "https://gitlab.example.com/group/repo.git")
-	if len(args) == 0 {
-		t.Fatal("GitAuthArgs token mode: expected non-empty args")
-	}
+	env := GitAuthEnv(cfg, "https://gitlab.example.com/group/repo.git", testBaseEnv)
 
 	want := base64.StdEncoding.EncodeToString([]byte("oauth2:mytoken"))
-	found := false
-	for _, a := range args {
-		if strings.HasPrefix(a, "http.extraHeader=Authorization:") {
-			found = true
-			if !strings.Contains(a, want) {
-				t.Errorf("GitAuthArgs: expected base64 %q in header arg %q", want, a)
-			}
+	var (
+		count, key, value string
+	)
+	for _, kv := range env {
+		switch {
+		case strings.HasPrefix(kv, "GIT_CONFIG_COUNT="):
+			count = strings.TrimPrefix(kv, "GIT_CONFIG_COUNT=")
+		case strings.HasPrefix(kv, "GIT_CONFIG_KEY_0="):
+			key = strings.TrimPrefix(kv, "GIT_CONFIG_KEY_0=")
+		case strings.HasPrefix(kv, "GIT_CONFIG_VALUE_0="):
+			value = strings.TrimPrefix(kv, "GIT_CONFIG_VALUE_0=")
 		}
 	}
-	if !found {
-		t.Errorf("GitAuthArgs token mode: no Authorization header arg in %v", args)
+	if count != "1" {
+		t.Errorf("GIT_CONFIG_COUNT = %q, want \"1\"", count)
+	}
+	if key != "http.extraHeader" {
+		t.Errorf("GIT_CONFIG_KEY_0 = %q, want \"http.extraHeader\"", key)
+	}
+	if value != "Authorization: Basic "+want {
+		t.Errorf("GIT_CONFIG_VALUE_0 = %q, want the Basic credential", value)
+	}
+
+	// The base environment must survive: a credential added by dropping PATH
+	// would break the very command it is meant to authenticate.
+	for _, want := range testBaseEnv {
+		found := false
+		for _, kv := range env {
+			if kv == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("GitAuthEnv dropped %q from the environment", want)
+		}
 	}
 }
 
 // authHeaderPayload extracts and base64-decodes the Basic Authorization value
-// from a GitAuthArgs result, for asserting which username:token was sent.
-func authHeaderPayload(t *testing.T, args []string) string {
+// from a GitAuthEnv result, for asserting which username:token was sent.
+func authHeaderPayload(t *testing.T, env []string) string {
 	t.Helper()
-	const prefix = "http.extraHeader=Authorization: Basic "
-	for _, a := range args {
-		if strings.HasPrefix(a, prefix) {
-			decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(a, prefix))
+	const prefix = "GIT_CONFIG_VALUE_0=Authorization: Basic "
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(kv, prefix))
 			if err != nil {
-				t.Fatalf("authHeaderPayload: decode %q: %v", a, err)
+				t.Fatalf("authHeaderPayload: decode %q: %v", kv, err)
 			}
 			return string(decoded)
 		}
 	}
-	t.Fatalf("authHeaderPayload: no Authorization header in %v", args)
+	t.Fatalf("authHeaderPayload: no Authorization config entry in %v", env)
 	return ""
 }
 
-// TestGitAuthArgs_TokenMode_UsesForgeToken is the regression test for the bug
+// TestGitAuthEnv_TokenMode_UsesForgeToken is the regression test for the bug
 // where token mode always sent GitLabToken regardless of the configured forge.
-func TestGitAuthArgs_TokenMode_UsesForgeToken(t *testing.T) {
+func TestGitAuthEnv_TokenMode_UsesForgeToken(t *testing.T) {
 	cases := []struct {
 		name     string
 		forge    string
@@ -292,30 +325,31 @@ func TestGitAuthArgs_TokenMode_UsesForgeToken(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.cfg.ForgeType = tc.forge
-			args := GitAuthArgs(tc.cfg, tc.repoURL)
-			got := authHeaderPayload(t, args)
+			env := GitAuthEnv(tc.cfg, tc.repoURL, testBaseEnv)
+			got := authHeaderPayload(t, env)
 			want := tc.wantUser + ":" + tc.wantTok
 			if got != want {
-				t.Errorf("GitAuthArgs payload = %q, want %q", got, want)
+				t.Errorf("GitAuthEnv payload = %q, want %q", got, want)
 			}
 		})
 	}
 }
 
-// TestGitAuthArgs_TokenMode_NoForgeToken_Nil verifies that with no token
+// TestGitAuthEnv_TokenMode_NoForgeToken_Unchanged verifies that with no token
 // configured for the selected forge, no Authorization header is emitted — a
 // public repo still clones and a private one gets git's real auth error.
-func TestGitAuthArgs_TokenMode_NoForgeToken_Nil(t *testing.T) {
+func TestGitAuthEnv_TokenMode_NoForgeToken_Unchanged(t *testing.T) {
 	cfg := Config{AuthMode: AuthModeToken, ForgeType: "github"}
-	if args := GitAuthArgs(cfg, "https://github.com/owner/repo.git"); args != nil {
-		t.Errorf("GitAuthArgs with no token: expected nil, got %v", args)
+	env := GitAuthEnv(cfg, "https://github.com/owner/repo.git", testBaseEnv)
+	if len(env) != len(testBaseEnv) {
+		t.Errorf("GitAuthEnv with no token: expected env unchanged, got %v", env)
 	}
 }
 
-// TestGitAuthArgs_TokenMode_RejectsCrossHostRepoURL is the regression test for
+// TestGitAuthEnv_TokenMode_RejectsCrossHostRepoURL is the regression test for
 // credential exfiltration: a request-controlled repo_url on a host other than
 // the configured forge must never receive the daemon's token.
-func TestGitAuthArgs_TokenMode_RejectsCrossHostRepoURL(t *testing.T) {
+func TestGitAuthEnv_TokenMode_RejectsCrossHostRepoURL(t *testing.T) {
 	cfg := Config{
 		AuthMode:      AuthModeToken,
 		ForgeType:     "gitlab",
@@ -331,8 +365,77 @@ func TestGitAuthArgs_TokenMode_RejectsCrossHostRepoURL(t *testing.T) {
 		"http://gitlab.example.com/group/repo.git",
 	}
 	for _, repoURL := range cases {
-		if args := GitAuthArgs(cfg, repoURL); args != nil {
-			t.Errorf("GitAuthArgs(%q) = %v, want nil (token must not leave the configured host)", repoURL, args)
+		env := GitAuthEnv(cfg, repoURL, testBaseEnv)
+		for _, kv := range env {
+			if strings.Contains(kv, "Authorization") {
+				t.Errorf("GitAuthEnv(%q) carried a credential (%q); it must not leave the configured host", repoURL, kv)
+			}
+		}
+	}
+}
+
+// TestGitAuthEnv_ExtendsExistingConfigCount checks the environment-config
+// merge: if the daemon's own environment already sets GIT_CONFIG_*, the
+// credential is appended at the next index instead of overwriting it (git
+// reads exactly one value per index, so a clobbered count would silently drop
+// either our header or the operator's setting).
+func TestGitAuthEnv_ExtendsExistingConfigCount(t *testing.T) {
+	cfg := Config{
+		AuthMode:      AuthModeToken,
+		ForgeType:     "gitlab",
+		GitLabToken:   "glpat-token",
+		GitLabAPIBase: "https://gitlab.example.com/api/v4",
+	}
+	env := []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=core.hooksPath",
+		"GIT_CONFIG_VALUE_0=/dev/null",
+	}
+	env = GitAuthEnv(cfg, "https://gitlab.example.com/group/repo.git", env)
+
+	want := map[string]string{
+		"GIT_CONFIG_COUNT":   "2",
+		"GIT_CONFIG_KEY_0":   "core.hooksPath",
+		"GIT_CONFIG_VALUE_0": "/dev/null",
+		"GIT_CONFIG_KEY_1":   "http.extraHeader",
+	}
+	for key, wantValue := range want {
+		found := false
+		for _, kv := range env {
+			if kv == key+"="+wantValue {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%s = %q missing from %v", key, wantValue, env)
+		}
+	}
+	if !strings.HasPrefix(env[len(env)-1], "GIT_CONFIG_VALUE_1=Authorization: Basic ") {
+		t.Errorf("last env entry = %q, want the credential at index 1", env[len(env)-1])
+	}
+}
+
+// TestGitAuthEnv_KeepsCredentialOutOfArgv is the regression test for M5: the
+// credential reaches git through the environment, never through a command
+// line, because argv is world-readable in /proc/<pid>/cmdline for the lifetime
+// of git clone/ls-remote/push. This scans the package's own sources so a future
+// `-c http.extraHeader=...` cannot quietly come back.
+func TestGitAuthEnv_KeepsCredentialOutOfArgv(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if strings.Contains(string(data), `"-c", "http.extraHeader`) {
+			t.Errorf("%s builds a -c http.extraHeader argument: the token would be visible in argv", name)
 		}
 	}
 }

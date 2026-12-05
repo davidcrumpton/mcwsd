@@ -2,6 +2,7 @@ package detect
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -34,41 +35,72 @@ func (d *Detector) Detect(repoPath string) (*internal.EnvironmentProfile, error)
 		return d.detectBlank(repoPath)
 	}
 
-	// Priority 1: .devcontainer/devcontainer.json
-	if profile, err := d.detectDevcontainer(repoPath); err == nil && profile != nil {
-		return profile, nil
+	// In priority order. A detector returns (nil, nil) when its marker file is
+	// absent, and any other error when the marker is present but unusable —
+	// in which case the next detector gets a chance. The one exception is an
+	// unsafe-value error (see errUnsafeRepoValue): that is propagated instead
+	// of falling through, because it means the repository carries a value we
+	// must never use, and quietly guessing a different environment would hide
+	// it.
+	detectors := []func(string) (*internal.EnvironmentProfile, error){
+		d.detectDevcontainer,    // 1: .devcontainer/devcontainer.json
+		d.detectGo,              // 2: go.mod
+		d.detectRust,            // 3: Cargo.toml + optional rust-toolchain.toml
+		d.detectPython,          // 4: pyproject.toml
+		d.detectPipRequirements, // 5: requirements.txt (no pyproject.toml)
+		d.detectNode,            // 6: package.json
+		d.detectUnknown,         // 7: none matched
 	}
-
-	// Priority 2: go.mod
-	if profile, err := d.detectGo(repoPath); err == nil && profile != nil {
-		return profile, nil
-	}
-
-	// Priority 3: Cargo.toml + optional rust-toolchain.toml
-	if profile, err := d.detectRust(repoPath); err == nil && profile != nil {
-		return profile, nil
-	}
-
-	// Priority 4: pyproject.toml
-	if profile, err := d.detectPython(repoPath); err == nil && profile != nil {
-		return profile, nil
-	}
-
-	// Priority 5: requirements.txt (no pyproject.toml)
-	if profile, err := d.detectPipRequirements(repoPath); err == nil && profile != nil {
-		return profile, nil
-	}
-
-	// Priority 6: package.json
-	if profile, err := d.detectNode(repoPath); err == nil && profile != nil {
-		return profile, nil
-	}
-
-	// Priority 7: none matched
-	if profile, err := d.detectUnknown(repoPath); err == nil && profile != nil {
-		return profile, nil
+	for _, detect := range detectors {
+		profile, err := detect(repoPath)
+		if errors.Is(err, errUnsafeRepoValue) {
+			return nil, err
+		}
+		if err == nil && profile != nil {
+			return profile, nil
+		}
 	}
 	return nil, nil
+}
+
+// errUnsafeRepoValue marks a detection failure caused by a value read out of
+// the repository that must not be used: it would be interpolated into a shell
+// command or an image reference, and both are repo-controlled inputs.
+var errUnsafeRepoValue = errors.New("repository contains an unusable value")
+
+// versionTokenRe is the shape a version-like token must have before it may be
+// interpolated into a shell command line or a container image tag. It accepts
+// what rustup channels and Python versions actually look like ("stable",
+// "1.79.0", "nightly-2024-05-01", "3.11-slim") and nothing that a shell, a
+// URL, or an image reference would treat as more than a word.
+var versionTokenRe = regexp.MustCompile(`^[0-9A-Za-z._-]{1,32}$`)
+
+// validateVersionToken checks a repo-derived version string, returning an
+// error that wraps errUnsafeRepoValue so Detect can propagate it.
+func validateVersionToken(what, value string) error {
+	if versionTokenRe.MatchString(value) {
+		return nil
+	}
+	// The value is quoted back only after it has failed the character check,
+	// so it cannot carry a newline or a terminal escape into a log line.
+	return fmt.Errorf("%w: %s %q is not a plain version string", errUnsafeRepoValue, what, sanitizeForError(value))
+}
+
+// sanitizeForError renders an arbitrary repo-derived string safely for an
+// error message: control characters become '?', and the result is truncated.
+func sanitizeForError(s string) string {
+	const max = 40
+	out := make([]rune, 0, max)
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			r = '?'
+		}
+		out = append(out, r)
+		if len(out) == max {
+			return string(out) + "..."
+		}
+	}
+	return string(out)
 }
 
 // DevcontainerConfig represents devcontainer.json structure.
@@ -178,10 +210,17 @@ func (d *Detector) detectRust(repoPath string) (*internal.EnvironmentProfile, er
 	version := "stable"
 	toolchainPath := filepath.Join(repoPath, "rust-toolchain.toml")
 	if data, err := os.ReadFile(toolchainPath); err == nil {
-		// Parse rust-toolchain.toml for channel
+		// Parse rust-toolchain.toml for channel. The value is interpolated into
+		// the install command that provisioning runs through `sh -c` with the
+		// network attached, so it is validated first: the regexp stops at the
+		// closing quote, which still leaves ";", "|", "$( )" and backticks
+		// available to a hostile toolchain file.
 		re := regexp.MustCompile(`channel\s*=\s*"([^"]+)"`)
 		if matches := re.FindStringSubmatch(string(data)); len(matches) > 1 {
 			version = matches[1]
+			if err := validateVersionToken("rust-toolchain.toml channel", version); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -205,9 +244,9 @@ func (d *Detector) detectPython(repoPath string) (*internal.EnvironmentProfile, 
 	_, hasPoetryLock := os.Stat(poetryLockPath)
 
 	// Check for .python-version
-	pythonVersion := "3.11" // default
-	if verData, err := os.ReadFile(filepath.Join(repoPath, ".python-version")); err == nil {
-		pythonVersion = strings.TrimSpace(string(verData))
+	pythonVersion, err := pythonVersionFromFile(repoPath)
+	if err != nil {
+		return nil, err
 	}
 
 	if hasPoetryLock == nil {
@@ -243,9 +282,9 @@ func (d *Detector) detectPipRequirements(repoPath string) (*internal.Environment
 		return nil, fmt.Errorf("pyproject.toml exists, should use detectPython instead")
 	}
 
-	pythonVersion := "3.11"
-	if verData, err := os.ReadFile(filepath.Join(repoPath, ".python-version")); err == nil {
-		pythonVersion = strings.TrimSpace(string(verData))
+	pythonVersion, err := pythonVersionFromFile(repoPath)
+	if err != nil {
+		return nil, err
 	}
 
 	return &internal.EnvironmentProfile{
@@ -255,6 +294,26 @@ func (d *Detector) detectPipRequirements(repoPath string) (*internal.Environment
 		InstallCommand: "python -m venv .venv && .venv/bin/pip install -r requirements.txt",
 		BaseImage:      fmt.Sprintf("%spython:%s", dockerHubLibrary, pythonVersion),
 	}, nil
+}
+
+// pythonVersionFromFile reads the repo's .python-version, falling back to the
+// default when the file is absent or empty. The value becomes a container
+// image tag (docker.io/library/python:<version>), so it is validated: a repo
+// must not be able to name an arbitrary image reference through it.
+func pythonVersionFromFile(repoPath string) (string, error) {
+	const fallback = "3.11"
+	verData, err := os.ReadFile(filepath.Join(repoPath, ".python-version"))
+	if err != nil {
+		return fallback, nil
+	}
+	version := strings.TrimSpace(string(verData))
+	if version == "" {
+		return fallback, nil
+	}
+	if err := validateVersionToken(".python-version", version); err != nil {
+		return "", err
+	}
+	return version, nil
 }
 
 func (d *Detector) detectNode(repoPath string) (*internal.EnvironmentProfile, error) {

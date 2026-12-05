@@ -123,7 +123,7 @@ functions via `host.options`):
 | `host.env(name)` | Read a host environment variable. |
 | `host.options` | Resolved plugin options, keyed by flag name. |
 | `host.ipam` | `allocate/release/reserve/gateway/network` — the shared IP pool (core-owned). |
-| `host.fetch(url, { sha256, username, password_env, header, header_env, public_key })` | Download to a scratch file, returning its path. Options add a checksum, HTTP Basic/header auth (env-var names, never values), and detached OpenPGP signature verification of `url+".sig"`. |
+| `host.fetch(url, { sha256, username, password_env, header, header_env, public_key })` | Download to a scratch file, returning its path. Options add a checksum, HTTP Basic/header auth (env-var names, never values), and detached OpenPGP signature verification of `url+".sig"`. Gated by the plugin's `http_domains` (see below), capped at 2 GiB. |
 | `host.fs.write/read` | File I/O confined to a per-call scratch root. |
 | `host.http.request({ url, method, headers, body, timeout_seconds, insecure_tls })` | In-process HTTP, returning `{ status, headers, body }`. Gated by the plugin's `http_domains` (see below). |
 | `host.http.get/post/put/patch/delete/head/options` | Convenience wrappers. `headers` is a flat `{ "Name": "value" }` object; an object or array `body` is JSON-encoded. |
@@ -178,6 +178,15 @@ Two consequences worth knowing:
 `host.fetch` remains the right call for *downloading a file* (it verifies a
 checksum and an OpenPGP signature and returns a path); `host.http` is for
 *asking a question* and reading the response.
+
+`host.fetch` is gated by the same `http_domains` allow-list as `host.http`,
+including the port and every redirect hop — a plugin that declares one host
+cannot fetch from a metadata endpoint or the daemon's own loopback API. A
+plugin that downloads from an operator-configured directory therefore declares
+that option, which is exactly what `freebsd-jail` does with
+`http_domains: ["$base-template-url"]`. With no `http_domains`, `host.fetch`
+fails closed. One download is capped at 2 GiB, and the detached `.sig` file at
+1 MiB.
 
 ### Waiting for a guest: `host.net.tcpProbe`, not `nc`
 

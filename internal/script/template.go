@@ -48,13 +48,27 @@ func parseFetchOpts(opts map[string]interface{}) fetchOpts {
 	}
 }
 
+// fetchMaxBytes bounds one host.fetch download. Jail and zone template
+// archives are large — a FreeBSD base.txz is a few hundred MiB — but not
+// unbounded: the limit used to be "no limit", so a hostile or misconfigured URL
+// could fill the daemon's disk through a single fetch.
+const fetchMaxBytes int64 = 2 << 30 // 2 GiB
+
 // download retrieves source to dest, applying optional HTTP Basic or header
-// authentication. Redirects are pinned to the original origin and capped,
-// matching the native template downloader's safety posture. A download that
-// yields an empty body — or exceeds limit when limit > 0 — is an error.
-func download(ctx context.Context, source, dest string, opts fetchOpts, limit int64) error {
+// authentication. The URL and every redirect hop must pass the plugin's
+// allow-list (allow may not be nil: fetch fails closed without one), and
+// redirects are additionally pinned to the original origin and capped. A
+// download that yields an empty body — or exceeds limit when limit > 0 — is an
+// error.
+func download(ctx context.Context, source, dest string, opts fetchOpts, limit int64, allow *httpAllow) error {
+	if !allow.enabled() {
+		return errors.New("fetch: no network allow-list is configured for this plugin")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
+		return fmt.Errorf("fetch: %w", err)
+	}
+	if err := allow.checkURL(req.URL); err != nil {
 		return fmt.Errorf("fetch: %w", err)
 	}
 	if opts.username != "" {
@@ -68,6 +82,9 @@ func download(ctx context.Context, source, dest string, opts fetchOpts, limit in
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {
 			if len(via) >= 10 || next.URL.Scheme != req.URL.Scheme || next.URL.Host != req.URL.Host {
 				return errors.New("redirects must stay on the same origin and use fewer than ten hops")
+			}
+			if err := allow.checkURL(next.URL); err != nil {
+				return fmt.Errorf("redirect to %q is not allowed: %w", next.URL.Host, err)
 			}
 			return nil
 		},

@@ -970,3 +970,155 @@ no workspace registered).
 `go build ./...`, `go vet ./...`, `gofmt -l`, `go test ./...` and
 `go test -race ./internal/backend ./internal/jobs ./internal/secrets ./internal/api`
 all pass.
+
+---
+
+## Remediation — M1–M7
+
+Applied after the H1–H5 round, same rule: a code change plus a regression test
+that fails on the old code.
+
+### M1 — a probe error kills the foreground job instead of abandoning it
+
+`execAsJob` now calls `cancelProcess(wsState, proc, internal.ProcessFailed)`
+when `reconcileProcess` returns an error and the caller's context is still
+alive, so a transient transport failure (`docker exec`/`jexec`/`ssh` hiccup, a
+non-zero probe exit) tears the job down before the error is returned. Caller
+cancellation keeps going through the deferred kill, which is why the new call
+is skipped when `ctx.Err() != nil`.
+
+`cancelProcess` probes before overriding state, so this cannot destroy a job
+that finished in the window between the failed probe and the kill.
+
+Test: `TestExecProbeErrorKillsForegroundJob` (a transport wrapper that fails the
+state probe; asserts `Exec` returns an error *and* the job is terminal — on the
+old code it stayed `queued` with `sleep 30` still running).
+
+### M2 — repo-controlled values are validated before use
+
+`internal/detect` now has `versionTokenRe` (`^[0-9A-Za-z._-]{1,32}$`),
+`validateVersionToken` and a sentinel `errUnsafeRepoValue`. `Detect`'s
+priority chain became a table so the sentinel is **propagated** instead of being
+swallowed by the "try the next detector" rule: silently guessing a different
+environment would hide a malformed or hostile repository.
+
+- `rust-toolchain.toml` `channel` is validated before it is interpolated into
+  the `rustup install … && cargo build` string that provisioning runs through
+  `sh -c` with the network attached. The old regexp stopped at the closing
+  quote, which still left `;`, `|`, `$()` and backticks available.
+- `.python-version` is validated through the same helper (both the pyproject and
+  the requirements.txt path), because it becomes a container image tag.
+
+Tests: `TestDetect_Rust_RejectsShellMetacharactersInChannel`,
+`TestDetect_Rust_AcceptsRealChannelNames`,
+`TestDetect_Python_RejectsUnsafeVersion`,
+`TestDetect_PipRequirements_RejectsUnsafeVersion`.
+
+### M3 — `host.fetch` is on the same allow-list as `host.http`
+
+`callState.fetch` consults `c.http` (`http_domains`) before creating a temp file
+and fails closed when the plugin declares none; `download` re-checks the URL and
+every redirect hop through `httpAllow.checkURL`, so the invariant in the
+`host_http.go` header is true again: there is one policy object and one
+`checkURL`. The artifact download is capped at 2 GiB (`fetchMaxBytes`) instead
+of `0`, and the detached signature at 1 MiB.
+
+`plugins/freebsd-jail.js` (and its `plugin-devel` source) now declares
+`http_domains: ["$base-template-url"]` — the only URL it fetches — so an unset
+`--base-template-url` grants nothing, and the built-in `download.freebsd.org`
+path is untouched (it goes through `host.run(["fetch", …])`, which the
+`binaries` list governs).
+
+Tests: `internal/script/host_fetch_test.go` (no allow-list, host outside the
+list, unlisted port, allowed download, redirect off the list, size limit,
+`download` called directly with a nil policy).
+
+### M4 — an unreadable or unparsable lock is held, not stale
+
+`AcquirePIDLock` fails closed:
+
+- read error → `ErrLocked` (the lock is the entire single-instance story; a
+  permission mismatch or transient I/O error must not read as "the owner is
+  gone", or `cleanup --orphans` destroys a live daemon's workspaces);
+- non-empty content that is not a positive pid → `ErrLocked` (unknown owner);
+- empty content → still reclaimed, because a crash between the `O_EXCL` create
+  and the pid write leaves exactly that, and refusing it would make the daemon
+  permanently unstartable;
+- dead pid → still reclaimed, as before.
+
+Tests: `TestPIDLockFailsClosedOnUnreadableLock`,
+`TestPIDLockFailsClosedOnUnparsablePid`, `TestPIDLockReclaimsEmptyFile`.
+
+### M5 — the forge token is no longer in git's argv
+
+`gitpush.GitAuthArgs` (which returned `-c http.extraHeader=Authorization: …`)
+is gone. `gitpush.GitAuthEnv(cfg, repoURL, env)` returns the environment with
+git's environment-based config set
+(`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`), which keeps
+the credential out of `/proc/<pid>/cmdline` while preserving the old
+properties: host-scoped to the configured forge, refused for cleartext HTTP,
+per-invocation only (never written to `.git/config`), and absent when no token
+is configured. A pre-existing `GIT_CONFIG_COUNT` in the daemon's environment is
+extended rather than clobbered. Both call sites — `PushAndOpenMR` and
+`backend.cloneRepo` — pass the resulting env to the three remote-touching git
+invocations.
+
+Caveat: environment-based config needs git ≥ 2.31. On anything older the
+credential is simply not applied and the push fails with git's own auth error,
+which is the fail-closed direction.
+
+Tests: the `GitAuthEnv` suite in `internal/gitpush/gitpush_test.go` (forge token
+selection, cross-host refusal, cleartext refusal, no token, `GIT_CONFIG_COUNT`
+merge) plus `TestGitAuthEnv_KeepsCredentialOutOfArgv`, which scans the package's
+sources so a `-c http.extraHeader=…` argument cannot quietly come back.
+
+### M6 — `safe.directory` is scoped to the workspace
+
+`CommitAndPR` now runs `safeDirectoryCmd(workDir)` —
+`git config --global --replace-all safe.directory <workdir>` — instead of
+`git config --system --add safe.directory "*"`. That stops disabling git's
+dubious-ownership check for every repository in the runtime, stops growing one
+duplicate entry per call, and stops a jail/zone whose system gitconfig is the
+host's from mutating host-wide state. `--global` rather than `--local` because
+git refuses to open the repository at all — including to write local config —
+while it considers the ownership dubious.
+
+Test: `TestSafeDirectoryCmdIsScopedToTheWorkspace` (no `--system`, no `*`,
+`--replace-all`, the workspace path as the value).
+
+**Known residual, not fixed here:** the plugin bootstrap scripts
+(`docker`, `apple-container`, `freebsd-jail`, `zones`, `proxmox-lxc`) still run
+`git config --system --add safe.directory '*'` inside the runtime at provision
+time. That is the same issue one layer down, it is in the plugin sources rather
+than the core, and the right scope differs per runtime (the agent's own `git`
+use inside the workspace depends on it). It belongs with the plugin review, and
+is left visible rather than silently fixed.
+
+### M7 — `host.run` cannot outlive its call or exhaust the heap
+
+`runHostCommand` now:
+
+- puts the child in its own process group and kills the **group** on
+  cancellation (`run_unix.go`, `//go:build unix`; a no-op build-tagged
+  counterpart covers windows), so a `sh -c`/`su -c`/`zlogin` wrapper's
+  grandchildren cannot survive the call or hold the output pipes open;
+- sets `cmd.WaitDelay = 2s`, so even where a group kill is unavailable the pipe
+  copy cannot block the provision goroutine indefinitely;
+- caps stdout and stderr at 8 MiB each (`cappedBuffer`), appends an explicit
+  truncation marker, and reports `truncated` in the `host.run` result and in the
+  plugin type definitions — a plugin parsing half an output without knowing it
+  would be worse off than one that gets a clear signal.
+
+Behaviour note: cancellation now surfaces as `ctx.Err()` rather than as an exit
+code of -1. A killed process is not a command that "ran and failed", and a
+plugin should not continue a lifecycle inside a call that has already been torn
+down.
+
+Tests: `TestRunHostCommandKillsProcessGroup` (a grandchild that writes a marker
+one second later; the marker must never appear, and cancellation returns in
+milliseconds rather than waiting out the grandchild),
+`TestRunHostCommandCapsOutput`, `TestRunHostCommandNonZeroExitStillReported`.
+
+### Verification
+
+`go build ./...`, `go vet ./...`, `gofmt -l .` and `go test ./...` pass.

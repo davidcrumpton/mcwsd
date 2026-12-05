@@ -764,6 +764,22 @@ func (b *Backend) Artifacts(ctx context.Context, ws *internal.Workspace, paths [
 	return artifacts, nil
 }
 
+// safeDirectoryCmd returns the git command that marks one workspace checkout as
+// a safe directory.
+//
+// It deliberately names that directory (never "*") and writes to --global,
+// never --system: a "*" entry in the system config switches git's
+// dubious-ownership protection (the CVE-2022-24765 mitigation) off for every
+// repository in the runtime, and for a jail or zone whose
+// /usr/local/etc/gitconfig is the host's, for the host too. --replace-all keeps
+// the entry idempotent instead of accumulating a duplicate per call, and
+// --global is used rather than --local because git refuses to open the repo at
+// all — including to write local config — while it considers the ownership
+// dubious.
+func safeDirectoryCmd(workDir string) []string {
+	return []string{"git", "config", "--global", "--replace-all", "safe.directory", workDir}
+}
+
 // CommitAndPR commits the working tree inside the container to a
 // server-chosen branch, bundles that branch, and hands the bundle off to
 // the host-side gitpush package to push and open a merge request. The
@@ -807,8 +823,18 @@ func (b *Backend) CommitAndPR(ctx context.Context, ws *internal.Workspace, req i
 	// non-fatal: on runtimes where the check does not apply (for example a
 	// checkout owned by the invoking user) this is unnecessary and may be
 	// unwritable, and the git steps below will still work.
+	//
+	// The entry names this one workspace's directory and is written to the
+	// runtime's global config (--global, not --system). A "*" value in the
+	// system config would switch git's dubious-ownership protection off for
+	// every repository in that runtime — and, for a jail/zone whose
+	// /usr/local/etc/gitconfig is the host's, for the host as well.
+	// --replace-all keeps it idempotent instead of accumulating one duplicate
+	// entry per CommitAndPR call. --global is used rather than --local because
+	// git refuses to open the repo at all (including to write --local config)
+	// while it considers the ownership dubious.
 	if res, err := wsState.handle.Transport.Exec(ctx,
-		[]string{"git", "config", "--system", "--add", "safe.directory", "*"}, wsState.handle.WorkDir, nil); err != nil {
+		safeDirectoryCmd(wsState.handle.WorkDir), wsState.handle.WorkDir, nil); err != nil {
 		logger.Warn("safe_directory_config_failed", "workspace_id", ws.ID, "error", err)
 	} else if res != nil && res.ExitCode != 0 {
 		logger.Warn("safe_directory_config_failed", "workspace_id", ws.ID, "exit_code", res.ExitCode, "stderr", strings.TrimSpace(res.Stderr))
@@ -1132,8 +1158,7 @@ func cloneRepo(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config)
 	if err := gitpush.ValidateRepoURL(url); err != nil {
 		return err
 	}
-	args := append([]string{}, gitpush.GitAuthArgs(gitCfg, url)...)
-	args = append(args, "clone", "--depth", "1")
+	args := []string{"clone", "--depth", "1"}
 	if ref != "" {
 		args = append(args, "--branch", ref)
 	}
@@ -1142,7 +1167,9 @@ func cloneRepo(ctx context.Context, dir, url, ref string, gitCfg gitpush.Config)
 	args = append(args, "--", url, dir)
 
 	cmd := execCommandContext(ctx, "git", args...)
-	cmd.Env = gitpush.GitEnv(gitCfg)
+	// The forge credential is delivered through git's environment-based config,
+	// so it never appears in argv (see gitpush.GitAuthEnv).
+	cmd.Env = gitpush.GitAuthEnv(gitCfg, url, gitpush.GitEnv(gitCfg))
 	// Capture stdout and stderr so a failed clone reports git's own
 	// diagnostics (auth failure, bad ref, unreachable host, ...) instead of a
 	// bare "exit status 128". The argv is echoed too, with any token-mode
