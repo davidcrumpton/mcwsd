@@ -22,7 +22,9 @@ copy by hand and no second place for the token to drift:
 
 Values are layered the same way LLMCF layers them, lowest precedence first:
 
-    1. ~/.llmcf/plugins/<plugin>.json   options.<key>.default
+    1. <plugins dir>/<plugin>.json    options.<key>.default
+                                      (LLMCF_PLUGINS_DIR, then ~/.llmcf/plugins,
+                                      then the XDG data dir)
     2. ~/.config/llmcf/config.json      plugin_options.<key>     (global)
     3. ~/.config/llmcf/plugins.json     plugins.<p>.instances.<i>.options.<key>
 
@@ -230,20 +232,54 @@ def describe(candidate, values, provenance):
     }
 
 
+def manifest_dirs():
+    """Directories that may hold installed plugin manifests.
+
+    The manifest only supplies option *defaults*; every value this script cares
+    about normally comes from the instance or global options. So a miss here is
+    survivable, which is why the search is broad and quiet rather than strict.
+    """
+    override = os.environ.get("LLMCF_PLUGINS_DIR")
+    if override:
+        yield Path(override).expanduser()
+    yield Path.home() / ".llmcf" / "plugins"
+    data_home = os.environ.get("XDG_DATA_HOME")
+    if data_home:
+        yield Path(data_home).expanduser() / "llmcf" / "plugins"
+    yield Path.home() / ".local" / "share" / "llmcf" / "plugins"
+
+
+def find_manifest(plugin):
+    """The first manifest for `plugin` that exists, or None."""
+    for directory in manifest_dirs():
+        path = directory / f"{plugin}.json"
+        if path.exists():
+            return load_json(path) or {}
+    return None
+
+
 def load_environment(instance_filter=None):
     """Find the config, pick one instance, and resolve it into an environment."""
+    # Both files belong to one installation, so the first directory that holds
+    # either of them wins outright. Mixing plugins.json from one place with
+    # config.json from another would quietly combine two machines' settings —
+    # an override dir that has only config.json would inherit the real
+    # instance list, and the run would target the wrong daemon.
+    config_dir = None
+    for directory in config_dirs():
+        if (directory / "plugins.json").exists() or (directory / "config.json").exists():
+            config_dir = directory
+            break
+
     plugins_path = global_path = None
     plugins_doc = global_doc = None
-
-    for directory in config_dirs():
-        candidate_plugins = directory / "plugins.json"
-        candidate_global = directory / "config.json"
-        if plugins_path is None and candidate_plugins.exists():
-            plugins_path, plugins_doc = candidate_plugins, load_json(candidate_plugins)
-        if global_path is None and candidate_global.exists():
-            global_path, global_doc = candidate_global, load_json(candidate_global)
-        if plugins_path and global_path:
-            break
+    if config_dir is not None:
+        if (config_dir / "plugins.json").exists():
+            plugins_path = config_dir / "plugins.json"
+            plugins_doc = load_json(plugins_path)
+        if (config_dir / "config.json").exists():
+            global_path = config_dir / "config.json"
+            global_doc = load_json(global_path)
 
     if plugins_doc is None and global_doc is None:
         searched = ", ".join(str(d) for d in config_dirs())
@@ -280,10 +316,9 @@ def load_environment(instance_filter=None):
             )
         candidates = matches
 
-    manifest_dir = Path.home() / ".llmcf" / "plugins"
     resolved = []
     for candidate in candidates:
-        manifest = load_json(manifest_dir / f"{candidate.plugin}.json") or {}
+        manifest = find_manifest(candidate.plugin) or {}
         values, provenance = resolve_values(candidate, manifest, global_options)
         resolved.append(describe(candidate, values, provenance))
 
@@ -349,27 +384,49 @@ def build_env(env, repo="", ref="", workspace_token="", extra=None):
 
 
 def pick_python(explicit=""):
-    """Prefer an interpreter that can import the tools' dependencies."""
+    """Prefer an interpreter that can import the tools' dependencies.
+
+    A repo checked out on one machine and run on another can carry a venv whose
+    ``bin/python`` is a symlink into a prefix that does not exist here, or a
+    binary for the wrong OS. Both raise OSError on exec rather than returning a
+    non-zero status, so each candidate is tried defensively: a venv that cannot
+    start is a reason to fall through, not a crash.
+    """
     candidates = []
     if explicit:
         candidates.append(explicit)
     if os.environ.get("MCWSD_PYTHON"):
         candidates.append(os.environ["MCWSD_PYTHON"])
-    venv = REPO_ROOT / "venv" / "bin" / "python"
-    if venv.exists():
-        candidates.append(str(venv))
+    for venv in (
+        REPO_ROOT / "venv" / "bin" / "python",
+        REPO_ROOT / ".venv" / "bin" / "python",
+    ):
+        if venv.exists():
+            candidates.append(str(venv))
     candidates.append(sys.executable)
 
+    # The same interpreter can arrive by more than one route (MCWSD_PYTHON and
+    # sys.executable are often identical); try each distinct one once.
+    candidates = list(dict.fromkeys(candidates))
+
     probe = "import requests, pydantic"
+    tried = []
     for python in candidates:
-        result = subprocess.run(
-            [python, "-c", probe], capture_output=True, text=True
-        )
+        try:
+            result = subprocess.run(
+                [python, "-c", probe], capture_output=True, text=True
+            )
+        except OSError as exc:
+            tried.append(f"{python} ({exc.strerror or exc})")
+            continue
         if result.returncode == 0:
             return python
+        tried.append(python)
 
+    detail = "\n".join(f"       tried {entry}" for entry in tried)
     raise ConfigError(
         "no interpreter could import requests and pydantic.\n"
+        f"{detail}\n"
         "       Install tools/openwebui/mcwsd/requirements.txt, or point at one\n"
         "       with --python / MCWSD_PYTHON."
     )
