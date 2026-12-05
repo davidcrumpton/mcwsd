@@ -105,7 +105,7 @@ function validateWorkspaceID(id: string): void {
 const appleContainerPlugin: RuntimePlugin = {
   name: "apple-container",
   description: "Apple OCI containers on macOS, driven through the container CLI",
-  version: "1.0.1",
+  version: "1.0.2",
   os: "linux",
   isolation: "container",
   binaries: ["container", "mkdir"],
