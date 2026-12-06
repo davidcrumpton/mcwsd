@@ -326,7 +326,7 @@ release:
   footer: |
     **Full changelog**: https://github.com/davidcrumpton/mcwsd/compare/{{ .PreviousTag }}...{{ .Tag }}
 
-    Artifacts also carry SPDX SBOMs (`*.spdx.json`) and SLSA build provenance
+    Artifacts also carry SPDX SBOMs (`*.sbom.json`) and SLSA build provenance
     attestations (`gh attestation verify <file> --repo davidcrumpton/mcwsd`).
 
 # Snapshot builds (make snapshot) get a dev version and no publish.
