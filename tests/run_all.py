@@ -58,6 +58,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -73,6 +74,28 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI_SCRIPT = REPO_ROOT / "tools" / "openwebui" / "mcwsd" / "test_mcwsd_cli.py"
+
+# Client-side HTTP timeout for every daemon request a stage makes. It must stay
+# comfortably ABOVE the daemon's destroy budget, because Destroy deliberately
+# waits for an in-flight provision to unwind: --destroy-provision-grace defaults
+# to 90s (provisionRollbackBudget 60s + a 30s margin, see
+# internal/backend/provision.go). The client's own default is 60s, which is
+# shorter than the grace it is waiting on, so a healthy but slow teardown on a
+# loaded host was scored as a failure while the daemon was still inside its
+# window -- exactly what happened on openwsd (2026-12-06): the CLI gave up with
+# "Read timed out (read timeout=60)" and the step was marked failed, though a
+# rerun on the same host destroyed the workspace in 11.5s. 180s leaves room for
+# the grace plus the plugin's own teardown polls (openbsd-vmd polls up to 30s).
+# The cost is that a genuinely hung daemon takes longer to surface; that is the
+# right trade for a harness whose job is to report real defects, not timing.
+CLIENT_TIMEOUT_SECONDS = 180
+
+# Where each stage's full client output is kept. A stage's verdict is reported
+# as one line (see failure_detail), and that line cannot distinguish a teardown
+# timeout from a provisioning error -- the file can. Each run gets its own
+# subdirectory so a second run never overwrites the evidence from the first,
+# which is what makes "the matrix failed overnight" answerable after the fact.
+DEFAULT_LOG_DIR = REPO_ROOT / "test-logs"
 
 # The public forgejo repo used for the "with a forge URL" runs: bear/
 # prime-finder-lite, migrated to the current Forgejo (forge.crumpton.org; the
@@ -336,14 +359,17 @@ class Result:
     status: str
     detail: str = ""
     seconds: float = 0.0
+    # Path to this stage's full output, so a failure recorded in the JSON can
+    # be traced back to the evidence rather than only to its one-line verdict.
+    log: str = ""
 
 
 @dataclass
 class Report:
     results: list = field(default_factory=list)
 
-    def add(self, tier, target, stage, status, detail="", seconds=0.0):
-        self.results.append(Result(tier, target, stage, status, detail, seconds))
+    def add(self, tier, target, stage, status, detail="", seconds=0.0, log=""):
+        self.results.append(Result(tier, target, stage, status, detail, seconds, log))
         icon = {PASS: "PASS", FAIL: "FAIL", SKIP: "skip"}[status]
         line = f"  [{icon}] {tier}/{target} :: {stage}"
         if detail and status != PASS:
@@ -362,6 +388,8 @@ class Report:
               f"({len(self.results)} stages)")
         for r in self.failed():
             print(f"    FAIL {r.tier}/{r.target} :: {r.stage}  {r.detail}".rstrip())
+            if r.log:
+                print(f"         full output: {r.log}")
         print("=" * 68)
         return EXIT_OK if not self.failed() else EXIT_FAILED
 
@@ -538,6 +566,11 @@ def env_for(python, base_url, token, *, repo="", ref="", provision_timeout=1800)
     env["MCWSD_LIVE_BASE_URL"] = base_url
     env["MCWSD_TOKEN"] = token
     env["MCWSD_LIVE_TOKEN"] = token
+    # Per-request HTTP timeout. Without this the client falls back to its own
+    # 60s default, which is shorter than the daemon's 90s destroy grace -- see
+    # CLIENT_TIMEOUT_SECONDS. This is the knob that decides whether a slow
+    # teardown is reported as a defect or as the success it is.
+    env["MCWSD_TIMEOUT"] = str(CLIENT_TIMEOUT_SECONDS)
     env["MCWSD_PROVISION_TIMEOUT"] = str(provision_timeout)
     env["MCWSD_LIVE_TIMEOUT"] = str(provision_timeout)
     if repo:
@@ -546,17 +579,71 @@ def env_for(python, base_url, token, *, repo="", ref="", provision_timeout=1800)
     return env
 
 
-def stage_offline(report, python):
+def failure_detail(out):
+    """The most informative one-liner from a failed stage's output.
+
+    The CLI's _summarise prints "  failed: <step>, <step>", which names the
+    steps that actually broke. That line matches none of the ✗/FAIL/Error
+    markers the old filter looked for, so it was dropped and a run that failed
+    at destroy was reported as the bare tally "10/11 steps passed" -- the one
+    fact that does not help. Prefer it, then the ✗ marker lines, then the tail.
+    """
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    for line in reversed(lines):
+        if line.startswith("failed:"):
+            return line
+    for line in reversed(lines):
+        if "✗" in line or "FAIL" in line or "Error" in line:
+            return line
+    return lines[-1] if lines else "no output"
+
+
+def stage_log_path(log_dir, tier, target, label):
+    """Where one stage's full output goes, or None when logging is disabled."""
+    if not log_dir:
+        return None
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", f"{tier}-{target}-{label}").strip("-")
+    return Path(log_dir) / f"{name}.log"
+
+
+def write_stage_log(path, *, cmd, base_url, rc, seconds, out):
+    """Keep a stage's full output so a failure stays diagnosable afterwards.
+
+    The token is deliberately not recorded: it lives only in the subprocess
+    environment, and the header carries what an operator needs -- the command,
+    the target, the exit code and the duration -- without it.
+    """
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        header = (
+            f"# command: {' '.join(str(part) for part in cmd)}\n"
+            f"# base_url: {base_url}\n"
+            f"# exit: {rc}\n"
+            f"# duration: {seconds:.1f}s\n"
+            f"{'-' * 68}\n"
+        )
+        path.write_text(header + out, encoding="utf-8")
+    except OSError as exc:  # never let a logging problem change a verdict
+        print(f"    (could not write stage log {path}: {exc})", flush=True)
+
+
+def stage_offline(report, python, *, log_dir=None):
     print("\n### tier: offline (python -m tests)")
     t0 = time.time()
-    rc, out = sh([python, "-m", "tests"], cwd=str(REPO_ROOT), timeout=600)
+    cmd = [python, "-m", "tests"]
+    rc, out = sh(cmd, cwd=str(REPO_ROOT), timeout=600)
     took = time.time() - t0
+    log = stage_log_path(log_dir, "offline", "suite", "python -m tests")
+    write_stage_log(log, cmd=cmd, base_url="(local)", rc=rc, seconds=took, out=out)
     tail = out.strip().splitlines()[-1] if out.strip() else ""
     report.add("offline", "suite", "python -m tests", PASS if rc == 0 else FAIL,
-               "" if rc == 0 else tail, took)
+               "" if rc == 0 else tail, took, log=str(log or ""))
 
 
-def stage_full_test(report, tier, target, python, base_url, token, *, repo="", ref="", keep=False):
+def stage_full_test(report, tier, target, python, base_url, token, *, repo="", ref="",
+                    keep=False, log_dir=None):
     label = "full-test (forge)" if repo else "full-test (blank)"
     t0 = time.time()
     cmd = [python, str(CLI_SCRIPT), "full-test"]
@@ -567,28 +654,35 @@ def stage_full_test(report, tier, target, python, base_url, token, *, repo="", r
     rc, out = sh(cmd, env=env_for(python, base_url, token, repo=repo, ref=ref),
                  cwd=str(REPO_ROOT), timeout=1800)
     took = time.time() - t0
+    log = stage_log_path(log_dir, tier, target, label)
+    write_stage_log(log, cmd=cmd, base_url=base_url, rc=rc, seconds=took, out=out)
     passed = rc == 0 and "FULL TEST PASSED" in out
-    detail = ""
-    if not passed:
-        lines = [ln for ln in out.splitlines() if "✗" in ln or "FAIL" in ln or "Error" in ln]
-        detail = (lines[-1] if lines else (out.strip().splitlines()[-1] if out.strip() else "no output"))
-    report.add(tier, target, label, PASS if passed else FAIL, detail, took)
+    detail = "" if passed else failure_detail(out)
+    if not passed and log is not None:
+        print(f"    full output: {log}", flush=True)
+    report.add(tier, target, label, PASS if passed else FAIL, detail, took,
+               log=str(log or ""))
 
 
-def stage_live_suite(report, tier, target, python, base_url, token, *, repo="", ref=""):
+def stage_live_suite(report, tier, target, python, base_url, token, *, repo="", ref="",
+                     log_dir=None):
     label = "tests.test_live (forge)" if repo else "tests.test_live (blank)"
     t0 = time.time()
-    rc, out = sh([python, "-m", "unittest", "tests.test_live", "-v"],
-                 env=env_for(python, base_url, token, repo=repo, ref=ref),
+    cmd = [python, "-m", "unittest", "tests.test_live", "-v"]
+    rc, out = sh(cmd, env=env_for(python, base_url, token, repo=repo, ref=ref),
                  cwd=str(REPO_ROOT), timeout=1800)
     took = time.time() - t0
+    log = stage_log_path(log_dir, tier, target, label)
+    write_stage_log(log, cmd=cmd, base_url=base_url, rc=rc, seconds=took, out=out)
     if "skipped" in out and rc == 0 and "ok" not in out.split("\n")[-2:]:
         # setUpModule skipped: something is not right, report it plainly.
-        report.add(tier, target, label, SKIP, "module skipped (see output)", took)
+        report.add(tier, target, label, SKIP, "module skipped (see output)", took,
+                   log=str(log or ""))
         return
     ok = rc == 0
     tail = out.strip().splitlines()[-1] if out.strip() else ""
-    report.add(tier, target, label, PASS if ok else FAIL, "" if ok else tail, took)
+    report.add(tier, target, label, PASS if ok else FAIL, "" if ok else tail, took,
+               log=str(log or ""))
 
 
 # ---------------------------------------------------------------------------
@@ -597,7 +691,7 @@ def stage_live_suite(report, tier, target, python, base_url, token, *, repo="", 
 
 
 def run_offline(report, args, python):
-    stage_offline(report, python)
+    stage_offline(report, python, log_dir=args.log_dir)
 
 
 def run_home(report, args, python):
@@ -621,10 +715,12 @@ def run_home(report, args, python):
                 report.add("home", daemon.name, "daemon ready", PASS, msg)
                 for repo in repos:
                     stage_full_test(report, "home", daemon.name, python,
-                                    daemon.tunnel.url, token, repo=repo)
+                                    daemon.tunnel.url, token, repo=repo,
+                                    log_dir=args.log_dir)
                     if args.deep:
                         stage_live_suite(report, "home", daemon.name, python,
-                                         daemon.tunnel.url, token, repo=repo)
+                                         daemon.tunnel.url, token, repo=repo,
+                                         log_dir=args.log_dir)
         except InfraError as exc:
             # __enter__ may have raised after start() but before the tunnel came
             # up, in which case __exit__ never ran; make sure nothing is left.
@@ -678,7 +774,8 @@ def run_fixed(report, args, python):
                     report.add("fixed", name, "daemon ready", SKIP, msg)
                     continue
                 report.add("fixed", name, "daemon ready", PASS, msg)
-                stage_full_test(report, "fixed", name, python, tunnel.url, token)
+                stage_full_test(report, "fixed", name, python, tunnel.url, token,
+                                log_dir=args.log_dir)
         except InfraError as exc:
             report.add("fixed", name, "infra", SKIP, str(exc))
 
@@ -1094,6 +1191,9 @@ examples:
                         help="commit tier: only exercise targets whose name contains this "
                              "substring (e.g. 'forgejo'); empty runs them all")
     parser.add_argument("--python", default="", help="Client interpreter (default: repo venv)")
+    parser.add_argument("--log-dir", default="",
+                        help="Keep each stage's full client output here, in a "
+                             f"per-run subdirectory (default: {DEFAULT_LOG_DIR})")
     parser.add_argument("--list", action="store_true", help="Show the plan and exit")
     parser.add_argument("--json", default="", help="Write a machine-readable results file")
     args = parser.parse_args(argv)
@@ -1103,6 +1203,11 @@ examples:
     except PreflightError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
+
+    # One directory per run: a stage's output is overwritten by the next run
+    # that exercises it, and the run that failed is the one worth keeping.
+    base = Path(args.log_dir) if args.log_dir else DEFAULT_LOG_DIR
+    args.log_dir = str(base / time.strftime("%Y%m%d-%H%M%S"))
 
     if args.list:
         describe_plan(args)
@@ -1118,6 +1223,7 @@ examples:
     print("run_all: mcwsd unified test harness")
     print(f"  jump host: {args.jump}   python: {python}")
     print(f"  tiers: {', '.join(args.tiers)}")
+    print(f"  logs: {args.log_dir}")
 
     # Preflight only matters when we actually touch the remote side.
     if {"home", "fixed", "commit"} & set(args.tiers):

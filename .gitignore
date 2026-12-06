@@ -5,6 +5,9 @@ plugin-devel/dist/
 # Built binaries
 /mcwsd
 
+# Per-stage output from tests/run_all.py
+/test-logs/
+
 __pycache__
 
 # GoReleaser output
