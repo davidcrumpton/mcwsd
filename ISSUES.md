@@ -148,7 +148,9 @@ The daemon disconnects networks when a task is done so a process can't communica
 - **FreeBSD jails, VNET mode** — unchanged and correct: `jexec <jail> ifconfig <vif> down` is inside the jail's own stack, so it is reversible from the host and drops live connections.
 - **FreeBSD jails, shared mode (the default)** — `jail -m ip4=disable` removes the jail's IPv4 address, which stops new IPv4 sockets, but a shared-IP jail shares the host's stack: **a connection that is already established keeps working**. No jail parameter can drop it, and the only real fix is a host firewall rule (`ipfw`/`pf`) keyed on the jail's address, which needs operator-provisioned anchors the daemon must not edit itself. So the daemon now (a) verifies the address is really gone after `ip4=disable` and reports a teardown failure if it is not, and (b) warns once at startup that shared mode cannot drop established connections and that `--freebsd-network-mode=vnet` gives a link that can be taken down.
 
-**Still open:** the `ipfw`/`pf` path for shared-mode jails, and a live per-platform test (the plugin tests cover the argv and the tap matching, not a real link). Use VNET mode where the isolation guarantee matters.
+**Still open:** the `ipfw`/`pf` path for shared-mode jails. Use VNET mode where the isolation guarantee matters.
+
+**Verified on hardware (2026-12-05, `tests/run_all.py --tiers all`):** the OpenBSD side now works end to end on openwsd (OpenBSD 7.9, vmd 7.9): the daemon takes `tap<n>` down and back up as `_wsd` (`ifconfig tap0 down; ifconfig tap0 up` via `doas`), the workspace's ssh transport survives because every operation re-attaches the network for its own duration, and `openwsd` runs the full test 11/11. Two host requirements were missing and are now documented in `OPENBSD-VMD-SETUP.md`: the `ifconfig` rule in `/etc/doas.conf` (see the entry above) and nothing else. The FreeBSD side is exercised in VNET mode on both `freebsd` and `vnetbsd`, where `jexec <jail> ifconfig <vif> down` is unchanged and the full test passes on both. The shared-mode warning path is still only covered by unit tests.
 
 ### Root Check
 
@@ -335,6 +337,73 @@ The clone is created under one uid (the provisioning/root context) while `git` e
 
 Verified by unit tests for the repair path (`repoowner_test.go`) and the plugin bootstrap argv; the jail-side ownership itself can only be confirmed on a real FreeBSD host, where `mcwsd full-test`'s git check (exit 128) is the signal.
 
+**Correction (found on openwsd, OpenBSD 7.9):** part 1 as first shipped used `tar -xf - --no-same-owner`, and that is a GNU long option. OpenBSD's base tar has no long options at all — it answers `tar: unknown option -- -`, prints usage and exits 1 — so the copy failed and **a blank workspace could not be provisioned on OpenBSD at all**:
+
+```text
+error: failed to copy repo: tar extraction failed (exit 1):
+tar: unknown option -- -
+usage: tar {crtux}[014578beFfHhjLmNOoPpqsvwXZz] ...
+```
+
+`-o` is not a portable substitute: for OpenBSD tar it means V7 directory headers on create, for bsdtar (FreeBSD, NetBSD) it is exactly `--no-same-owner`, and illumos tar does something else again. The ownership rule is now applied by core instead of by tar: extract as root, then `chown -R <handle username>` the tree (`chownCopyIn` in `internal/script/transport.go`), which is the user that runs git in it. Container runtimes name `root`, where the extraction already produces root-owned files, so they skip it. Covered by `copyin_test.go`: the extract argv may contain no long option, the chown decision is per-handle, and the chown reaches the vm runtime through ssh as an escalated command.
+
+---
+
+### OpenBSD vmd: readiness never matches the ARP table OpenBSD 7.6+ prints
+
+`waitForSSH` waits for the guest's address to appear in the host's ARP table before probing TCP and SSH, and matched it with `/\(([^)]+)\)/` — the classic shape:
+
+```text
+? (100.64.1.3) at 00:11:22:33:44:55 on vio0 expires in 1155 seconds
+```
+
+OpenBSD 7.6 and later print a table instead, with no parentheses anywhere:
+
+```text
+Host                                 Ethernet Address    Netif Expire    Flags
+100.64.1.3                           00:11:22:33:44:55   tap0 17m0s
+```
+
+So the address never matched, stage 1 always ran to the boot timeout, and **every** `openbsd-vmd` provision failed with
+
+```text
+provision_failed error=plugin provision: Error: timed out waiting for 100.64.6.3
+  to appear in the ARP table
+```
+
+while the guest was up, in the ARP table and answering ssh(1). The whole OpenBSD runtime was unprovisionable on 7.9.
+
+**Impact:** High — no OpenBSD workspace could be created at all. It went unnoticed because the harness could not read openwsd's admin token (`FIXED_VMS` had an empty token command) and therefore skipped the host on every run.
+
+**Chosen fix (implemented):** both shapes are parsed, still comparing the address field exactly, so `100.64.6.30` cannot satisfy a wait for `100.64.6.3` in either shape (`plugin.test.ts` covers the table shape and its neighbouring-address case). The harness now reads openwsd's token from the OpenBSD login class that supplies it (`/etc/login.conf.d/mcwsd`), so the host is exercised instead of skipped. With this and the `doas` rule below, `openwsd` runs the full test 11/11.
+
+---
+
+### OpenBSD vmd: teardown needs `ifconfig` in the daemon's `doas` rule
+
+The network teardown takes the VM's host-side `tap(4)` down with `ifconfig tap<n> down`, escalated with the host escalation command (`--openbsd-escalation-command doas`). A `doas.conf` that grants only `rm` and `vmctl` — which is what `OPENBSD-VMD-SETUP.md` documented — rejects it with `doas: Operation not permitted`. Because the transport *is* the network on this runtime (ssh to `100.64.<id>.3`), the failure is not confined to teardown: **every** exec, file operation and background job then returns 500, while provisioning still reports success:
+
+```text
+exec_failed error=failed to create job directory: plugin setNetwork: Error:
+  failed to set tap0 up for VM wsd-ac-50fb328a384f: doas: Operation not permitted
+```
+
+**Impact:** High — a workspace that provisions successfully is unusable.
+
+**Chosen fix (implemented):** `OPENBSD-VMD-SETUP.md` now requires `permit nopass keepenv _wsd as root cmd ifconfig` and explains why. `args tap*` does not narrow it — doas(1) matches the argument list literally — so the rule is per-command. Verified on openwsd: 4/8 full-test steps before the rule, 11/11 after.
+
+---
+
+### Destroy during an in-flight provision leaves the VM running
+
+`DELETE /workspaces/<id>` returns 2xx and drops the state entry while the workspace's provision job is still running, but nothing stops the runtime it started: the VM stays in `vmctl status` (and in the plugin's disk directory) until the provision job reaches its own boot timeout and fails, minutes later. `/admin/leftovers` reports nothing in the meantime, because the entry is gone.
+
+Observed on openwsd (2026-12-05) after the harness process was killed mid-provision: `DELETE` logged `destroy workspace_id=...` and returned 204, the workspace vanished from state, and `wsd-ac-2282d4ae65df` was still listed as running 15 minutes later.
+
+**Impact:** Medium — an abandoned workspace keeps holding a VM, its memory and its IP; the operator sees a clean destroy.
+
+**Proposed fix:** make destroy and provision mutually exclusive per workspace: either refuse the destroy while a provision job is in flight (409, with the job id), or cancel the job and wait for the plugin to report the runtime gone before dropping the state entry. Left open: it needs a decision on which of the two is the contract.
+
 ---
 
 ### GitHub commit/PR daemon (freebsd) has an invalid `GITHUB_TOKEN`
@@ -362,3 +431,5 @@ Consequently `commit_and_pr` clones over SSH, writes and commits, pushes the bra
 - `commit_and_pr` now checks the credential **before** it touches the remote. This matters because the failure used to be unrecoverable: the branch was pushed, the PR call failed, and the retry then refused with `branch "agent/..." already exists on remote — refusing to overwrite`. A rejected credential is now `refusing to push branch "..."` with the HTTP status and body, so nothing is left half-done; a transient failure (unreachable forge, 5xx) still only warns and pushes, as before.
 
 **Still open:** the token in `/etc/wsd/env` on the `freebsd` daemon. Once replaced, `forge_credentials_ok` at startup is the signal that PR creation will work, and the `commit` tier should pass.
+
+**Resolved on the host (2026-12-05):** the token in `/etc/wsd/env` is valid now. The restarted `freebsd` daemon logs `forge_credentials_ok forge_type=github`, and the harness's GitHub target reports `api 200; https read ok (public); https→ssh convert; write ok` — the repo is public (so the anonymous https clone works) and the ssh key still writes, which is exactly the "public read over https, authenticated write over ssh" arrangement the convert policy exists for. Nothing in the daemon needed changing beyond the probe already described; the entry is kept because it is the record of what the probe is for.
