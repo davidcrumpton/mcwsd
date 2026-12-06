@@ -1691,8 +1691,14 @@ func TestLongLineWithoutNewlineDoesNotStallCursor(t *testing.T) {
 	ctx := context.Background()
 
 	// 120000 bytes with no intervening newline: well past any single read.
+	//
+	// awk, not a 12000-iteration shell loop. The loop this test used to run
+	// takes 34 seconds on a 2-CPU OpenBSD runner and blew the deadline below,
+	// so a perfectly healthy implementation failed on a machine that was
+	// merely slow. The subject here is the cursor, not shell throughput; awk
+	// emits the same 120001 bytes at C speed.
 	info, err := b.StartProcess(ctx, ws, internal.StartProcessRequest{
-		Command: `i=0; while [ $i -lt 12000 ]; do printf '0123456789'; i=$((i+1)); done; printf '\n'`,
+		Command: `awk 'BEGIN{for(i=0;i<12000;i++)printf "0123456789"; printf "\n"}'`,
 	})
 	if err != nil {
 		t.Fatalf("StartProcess: %v", err)
