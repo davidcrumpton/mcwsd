@@ -162,15 +162,19 @@ bsd-test:
     # the *next* job cannot delete: `git clean -ffdx` fails with
     # "Permission denied" and the job dies in get_sources before running
     # anything. Keep it outside the project, where it also stays warm.
-    GOMODCACHE: "$HOME/go/pkg/mod"
     GIT_CLEAN_FLAGS: "-ffdx -e .cache"
   # No cache entry to restore: the module cache above persists by itself.
   cache: []
   script:
+    # Set here, not in `variables:` -- GitLab expands only CI variables there,
+    # so $HOME would expand to nothing and GOMODCACHE would become
+    # "/go/pkg/mod", failing with "mkdir /go: permission denied".
+    - export GOMODCACHE="$HOME/go/pkg/mod"
     # One-time migration for hosts already carrying a read-only .cache from an
     # earlier run of this pipeline.
     - chmod -R u+w .cache 2>/dev/null || true
     - rm -rf .cache 2>/dev/null || true
+    - echo "GOMODCACHE=$GOMODCACHE"
     - go version
     - go build ./...
     - go vet ./...
