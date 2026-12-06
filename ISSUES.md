@@ -212,6 +212,22 @@ has default branch "trunk"
 
 Note: `mcwsd.py` still defaults `ref` to `main`, so on a repository whose default branch is `master` the daemon now fails with git's own `Remote branch main not found in upstream origin` (and the retry proves the repository is not empty) instead of quietly checking out `master`.  Making the tool resolve the forge's `default_branch` would remove that last round trip.
 
+### Every Workspace Shared One Background-Job Directory
+
+Background-job state lived in a single `/tmp/.wsd-jobs` shared by every workspace in a runtime, with the supervisor script at the fixed path `/tmp/.wsd-jobs/supervisor.sh` inside it.  Where a runtime's workspaces are separate Unix accounts sharing one `/tmp` (`netbsd-account`), the first workspace to run a job created that directory owned 0755 by its own account, and every later workspace failed its first `start_process` with `permission denied` while installing the supervisor — reported by the fixed tier as `7/8 steps passed` at `start-process`, on a daemon that had been working a minute earlier in a different workspace.
+
+**Impact:** High — the second and every later workspace on such a runtime could not run background jobs at all, and the failure looked like a permission problem in the workspace rather than shared daemon state.  It was invisible on container and VM runtimes, where each workspace gets its own `/tmp`, and invisible on the first workspace everywhere, so a single-workspace smoke test always passed.
+
+**Chosen fix (implemented):** job state is now per workspace, `/tmp/.wsd-jobs-<workspace-id>`, and the supervisor script lives in the job's own directory (`<jobdir>/supervisor.sh`).  Each path is created by the account that uses it, and nothing is written into a directory another account owns.  The temp-file-then-rename that installed the shared script is gone with the shared script: it existed only so a concurrent reader would never see a half-written file, and a per-job copy has no other reader.  The workspace id is in the path rather than relying on a shared sticky directory, because a world-writable `/tmp/.wsd-jobs` would still fail: `mv -f` over a file owned by another uid is refused even with the sticky bit, which is exactly the error that was reported.
+
+`Destroy` now removes the workspace's job directory while the runtime can still run commands.  Where `/tmp` is the host's — the same runtimes this bug came from — that directory would otherwise outlive the account that owned it.  A failure there is logged and ignored: it is housekeeping, not a reason to keep a workspace alive.
+
+**Not fixed by this:** job directories of workspaces that were never destroyed (a daemon that died, a leftover) still sit in `/tmp` until the host cleans it.  They no longer affect any other workspace.
+
+Regression test: `TestJobStateIsPerWorkspace` runs a job in one workspace, makes that workspace's job directory read-only — what another account's directory looks like — and starts a job in a second workspace in the same runtime.  Against the shared path it fails with the reported error, `failed to install job supervisor: ... permission denied`; it also asserts the supervisor lives inside the job directory.
+
+Verified on the host that reported it: `tests/run_all.py --tiers all` against `v0.5.6-45-g495e809` on all six hosts, 21/21 stages passed with no workaround applied.
+
 ### Virtual Machine Provisioning
 
 We should add support for provisioning virtual machines for the purpose of agentic work.  The OpenBSD VMD provisioner already does this so we have an idea of how to do it on OpenBSD.  Perhaps support for any cross platform FOSS hypervisor is a good idea, e.g. QEMU/KVM.  This would allow us to have a BYO provisioner where you make a VM that does what you want.  Virtual machines bring more complexity:  FreeBSD machine with Jails in it??  That is possible but complex to do hence the reason for FreeBSD support for jails.
