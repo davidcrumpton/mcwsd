@@ -311,6 +311,11 @@ code, an `output` field of combined, timestamped JSON-lines records
 A finished job's record and a capped tail of its output are retained so the
 result can still be read after the workspace is destroyed.
 
+Each record's `ts` is when the daemon read the line, not when the job wrote it:
+the raw stream carries no timing information. While polling this is close to the
+write time, but records read back from a retained tail are all stamped when the
+tail was captured. Use `started_at`/`ended_at` for job timing, not `ts`.
+
 `exec` can also promote a slow command automatically: send `wait_seconds` (how
 long to block before promoting) or `async: true` (promote at once). A command
 that finishes within the wait returns output inline; otherwise the response

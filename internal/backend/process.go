@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -82,7 +83,10 @@ const maxRetainedLogTailBytes = 64 * 1024
 //
 // LOG_LIMIT is the maximum bytes written per stream (0 = unlimited). Output is
 // passed through a tiny reader that keeps draining the pipe after the limit so
-// a runaway job can neither fill the filesystem nor block on a full pipe.
+// a runaway job can neither fill the filesystem nor block on a full pipe. The
+// limit is a byte budget for the whole stream, not a line count: a line that
+// would cross it is truncated to the room left, so one very long line cannot
+// carry the file past the cap.
 const jobSupervisorScript = `#!/bin/sh
 # mcwsd background job supervisor. Runs COMMAND detached, capturing its stdout
 # and stderr, then records the exit code and terminal status. POSIX sh only.
@@ -115,15 +119,40 @@ outfifo="$jobdir/out.fifo"
 errfifo="$jobdir/err.fifo"
 mkfifo "$outfifo" "$errfifo" 2>/dev/null
 
+# cap copies one stream to DEST, writing at most $limit bytes, and keeps
+# reading until EOF so the writer never blocks on a full pipe. A line that fits
+# is written whole; the line that would cross the limit is truncated to the room
+# left and recording stops. Truncating rather than dropping that line matters
+# when the job's only output is a single line larger than the limit: the file
+# keeps a prefix of it instead of being empty. The file therefore always begins
+# at a line boundary (so a later tail read never starts mid-line) and may end
+# mid-line, which is what the final-fragment handling in tailToLog expects.
 cap () {
     dest=$1
-    n=0
-    while IFS= read -r line || [ -n "$line" ]; do
-        if [ "$limit" -le 0 ] || [ "$n" -lt "$limit" ]; then
-            printf '%s\n' "$line"
-            n=$(( n + ${#line} + 1 ))
-        fi
-    done > "$dest"
+    # The cap runs in awk rather than in the shell for one portability reason: a
+    # shell variable cannot hold a very long line and then print part of it. On
+    # OpenBSD, printf with an argument of roughly a megabyte fails with
+    # "Argument list too long" and writes nothing, so a job whose single line
+    # reached that size lost its entire stream -- verified on OpenBSD 7.9 with
+    # both the original whole-line printf and a precision-limited truncating
+    # printf. awk keeps the line in its own buffer, where no argv limit
+    # applies, and LC_ALL=C makes length()/substr() count bytes, not characters.
+    #
+    # Whole lines are written while they fit; the line that would cross the
+    # limit is truncated to the room left, so a job whose only output is one
+    # enormous line still keeps a readable prefix. Every record is read even
+    # after the cap, so a runaway job never blocks on a full pipe.
+    if [ "$limit" -le 0 ]; then
+        cat > "$dest"
+        return
+    fi
+    LC_ALL=C awk -v lim="$limit" '
+    {
+        if (n >= lim) next
+        need = lim - n
+        if (length($0) + 1 <= need) { print; n += length($0) + 1 }
+        else { printf "%s", substr($0, 1, need); n = lim }
+    }' > "$dest"
 }
 
 cap "$jobdir/stdout" < "$outfifo" &
@@ -185,16 +214,21 @@ fi
 // actual output lives inside the runtime (see jobRuntimeDir) and is read back
 // incrementally via a cursor; nothing here buffers unbounded output.
 type managedProcess struct {
-	mu             sync.Mutex
-	id             string
-	workspaceID    string
-	jobDir         string
-	command        string
-	status         internal.ProcessStatus
-	exitCode       int
-	startedAt      time.Time
-	endedAt        time.Time
-	allowNet       bool
+	mu          sync.Mutex
+	id          string
+	workspaceID string
+	jobDir      string
+	command     string
+	status      internal.ProcessStatus
+	exitCode    int
+	startedAt   time.Time
+	endedAt     time.Time
+	allowNet    bool
+	// netAcquired records that this job actually took a network reference.
+	// allowNet only says the request asked for one: a start can fail before the
+	// attach happens, and releasing a reference it never took would detach the
+	// network from under another caller that still holds one.
+	netAcquired    bool
 	timeoutSeconds int
 	// foreground marks a job promoted from a synchronous Exec. Foreground
 	// jobs are tracked and pollable like any other, but do not count against
@@ -253,13 +287,20 @@ func isTerminalProcessStatus(s internal.ProcessStatus) bool {
 func buildJobLaunchCommand(jobDir, command string, logLimit int64) string {
 	base := fmt.Sprintf("sh %s %s %s", shellQuote(supervisorPath), shellQuote(jobDir), shellQuote(command))
 	return fmt.Sprintf(`mkdir -p %s
+: > %s
 if command -v setsid >/dev/null 2>&1; then
   setsid %s 1 %d </dev/null >/dev/null 2>&1 &
 else
   nohup %s 0 %d </dev/null >/dev/null 2>&1 &
 fi
-exit 0`, shellQuote(jobRuntimeDir), base, logLimit, base, logLimit)
+exit 0`, shellQuote(jobRuntimeDir), shellQuote(jobDir+"/"+jobLaunchedMarker), base, logLimit, base, logLimit)
 }
+
+// jobLaunchedMarker is written by the launch command before it backgrounds the
+// supervisor. It is the only evidence that a launch whose reply was lost
+// actually ran: the supervisor identifies itself a moment later, so waiting for
+// its pid/pgid alone cannot tell "not started yet" from "never started".
+const jobLaunchedMarker = "launched"
 
 // buildKillCommand returns the shell snippet that terminates a job's process
 // group: SIGTERM, a bounded grace period, then SIGKILL. It is best-effort and
@@ -324,6 +365,12 @@ func (c processCursor) String() string {
 
 // processLogRecord is one line of a job's combined JSON log.
 type processLogRecord struct {
+	// TS is when the daemon read the line out of the runtime, not when the job
+	// wrote it: the raw stream carries no timing information. While polling,
+	// that is close to the write time. In a retained tail (captured once, after
+	// the job ended) every record is stamped as it is encoded, so records land
+	// microseconds apart however far apart the lines were actually written.
+	// Job timing must come from the record's started_at/ended_at, not from ts.
 	TS       string `json:"ts"`
 	Stream   string `json:"stream,omitempty"`
 	Line     string `json:"line,omitempty"`
@@ -558,6 +605,77 @@ func (b *Backend) reconcileProcess(ctx context.Context, wsState *workspaceState,
 	return terminal, nil
 }
 
+// jobIdentityWait bounds how long the daemon waits for a just-launched job's
+// supervisor to record its pid/pgid before signalling it.
+const jobIdentityWait = 2 * time.Second
+
+// jobLaunchConfirm bounds how long the daemon waits for a launch whose reply
+// was lost to show that it ran at all. It only has to cover the launcher
+// reaching its first line, so it is short: the alternative is stalling every
+// cancelled start for the full identity wait.
+const jobLaunchConfirm = 500 * time.Millisecond
+
+// jobStateFileExists reports whether a job's state file is present in the
+// runtime.
+func (b *Backend) jobStateFileExists(ctx context.Context, wsState *workspaceState, jobDir, name string) bool {
+	res, err := wsState.handle.Transport.Exec(ctx, []string{"sh", "-c",
+		"test -f " + shellQuote(jobDir+"/"+name)}, wsState.handle.WorkDir, nil)
+	return err == nil && res != nil && res.ExitCode == 0
+}
+
+// waitForJobStateFile polls for any of the named state files, giving up after
+// timeout or when the context ends.
+func (b *Backend) waitForJobStateFile(ctx context.Context, wsState *workspaceState, jobDir string, timeout time.Duration, names ...string) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		for _, name := range names {
+			if b.jobStateFileExists(ctx, wsState, jobDir, name) {
+				return true
+			}
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+// killJobProcessGroupAfterLaunch signals a job whose launch reply was lost, so
+// the daemon does not know whether the runtime started the supervisor.
+//
+// buildKillCommand signals whatever pid/pgid the job directory records, and the
+// launcher backgrounds the supervisor and exits at once — so at the moment the
+// reply is lost those files usually do not exist yet. Killing immediately reads
+// an empty directory, succeeds at nothing, and leaves the job running untracked
+// (holding the workspace network, if it asked for it). Waiting for the
+// supervisor to identify itself first is what makes the kill land.
+//
+// The launch marker separates "the supervisor has not written its pid yet" from
+// "the launch never ran", which matters because the two need opposite
+// responses: wait and then kill, versus give up at once.
+//
+// The pid/pgid files live in a directory created fresh for this job, so they
+// cannot be inherited from another one; the residual risk is a supervisor that
+// dies and whose group id is recycled before it is signalled, which is the same
+// exposure every other cancel in the daemon already has.
+func (b *Backend) killJobProcessGroupAfterLaunch(ctx context.Context, wsState *workspaceState, jobDir, processID string) {
+	if !b.waitForJobStateFile(ctx, wsState, jobDir, jobLaunchConfirm, jobLaunchedMarker) {
+		// The launch never took effect: nothing was started, so there is
+		// nothing to signal.
+		logger.Warn("process_launch_never_ran", "process_id", processID)
+		return
+	}
+	if !b.waitForJobStateFile(ctx, wsState, jobDir, jobIdentityWait, "shim", "pid", "pgid") {
+		logger.Warn("process_launch_identity_missing", "process_id", processID)
+		return
+	}
+	b.killJobProcessGroup(wsState, jobDir, processID)
+}
+
 // killJobProcessGroup signals a job's recorded process group (best-effort) on
 // a context detached from the caller, so cancellation of the triggering
 // request cannot skip it.
@@ -604,38 +722,67 @@ func (b *Backend) captureJobTail(ctx context.Context, wsState *workspaceState, p
 	// cancelled (client disconnect, timeout, workspace teardown).
 	tailCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	outTail := b.readStreamTail(tailCtx, wsState, jobDir, "stdout", limit)
-	errTail := b.readStreamTail(tailCtx, wsState, jobDir, "stderr", limit)
-	tail := tailToLog("stdout", outTail) + tailToLog("stderr", errTail)
+	outTail, outCut := b.readStreamTail(tailCtx, wsState, jobDir, "stdout", limit)
+	errTail, errCut := b.readStreamTail(tailCtx, wsState, jobDir, "stderr", limit)
+	tail := tailToLog("stdout", outTail, outCut) + tailToLog("stderr", errTail, errCut)
 
 	proc.mu.Lock()
 	proc.logTail = tail
 	proc.mu.Unlock()
 }
 
-// readStreamTail returns up to limit bytes from the end of a raw job stream.
-func (b *Backend) readStreamTail(ctx context.Context, wsState *workspaceState, jobDir, name string, limit int64) []byte {
+// readStreamTail returns up to limit bytes from the end of a raw job stream, and
+// reports whether the read was cut off at the start. A caller needs that to know
+// whether the first line it received is a whole line or the tail of one.
+func (b *Backend) readStreamTail(ctx context.Context, wsState *workspaceState, jobDir, name string, limit int64) ([]byte, bool) {
 	if limit <= 0 {
 		limit = maxProcessReadBytes
 	}
 	path := jobDir + "/" + name
 	// A positive -c count selects the last N bytes on both GNU and BSD tail.
-	script := fmt.Sprintf("tail -c %d %s 2>/dev/null", limit, shellQuote(path))
+	// The size is read in the same round trip so the caller can tell a
+	// whole-file read from a truncated one.
+	script := fmt.Sprintf("wc -c < %s 2>/dev/null; tail -c %d %s 2>/dev/null",
+		shellQuote(path), limit, shellQuote(path))
 	res, err := wsState.handle.Transport.Exec(ctx, []string{"sh", "-c", script}, wsState.handle.WorkDir, nil)
 	if err != nil || res == nil {
-		return nil
+		return nil, false
 	}
-	return []byte(res.Stdout)
+	// wc writes the size on its own line; everything after the first newline is
+	// the tail itself.
+	sizeField, data, _ := strings.Cut(res.Stdout, "\n")
+	size, _ := strconv.ParseInt(strings.TrimSpace(sizeField), 10, 64)
+	return []byte(data), size > limit
 }
 
-// tailToLog drops a leading partial line from a byte tail (which may have
-// started mid-line) and encodes the rest as JSON records.
-func tailToLog(stream string, chunk []byte) string {
-	i := bytes.IndexByte(chunk, '\n')
-	if i < 0 {
+// tailToLog encodes a byte tail of a job stream as JSON records.
+//
+// truncated says the read began part-way through the file, which is the only
+// case in which the first line received is a fragment. When the whole file was
+// read, its first line is a complete line like any other and must be kept: the
+// supervisor writes whole lines and only ever cuts a line at the *end* of the
+// file (see jobSupervisorScript's cap function), so a stream file never begins
+// mid-line.
+func tailToLog(stream string, chunk []byte, truncated bool) string {
+	if truncated {
+		// Drop the leading fragment. With no newline at all the fragment is the
+		// entire read; it is emitted below rather than discarded, since a
+		// partial last line is still more than nothing.
+		if i := bytes.IndexByte(chunk, '\n'); i >= 0 {
+			chunk = chunk[i+1:]
+		}
+	}
+	if len(chunk) == 0 {
 		return ""
 	}
-	out, _ := streamToLog(stream, chunk[i+1:])
+	out, consumed := streamToLog(stream, chunk)
+	// The job is terminal when this runs, so whatever follows the last newline
+	// is the final output there will ever be — a stream that ended without a
+	// trailing newline would otherwise lose its last line.
+	if rest := chunk[consumed:]; len(rest) > 0 {
+		forced, _ := streamToLogForced(stream, rest)
+		out += forced
+	}
 	return out
 }
 
@@ -693,7 +840,7 @@ func (p *managedProcess) markFinalizedLocked() bool {
 	if p.timer != nil {
 		p.timer.Stop()
 	}
-	return p.allowNet
+	return p.allowNet && p.netAcquired
 }
 
 // detachProcessNetwork returns a network-enabled workspace to its network-off
@@ -713,6 +860,27 @@ func detachProcessNetwork(ctx context.Context, wsState *workspaceState, proc *ma
 // back incrementally via GetProcessStatus.
 func (b *Backend) StartProcess(ctx context.Context, ws *internal.Workspace, req internal.StartProcessRequest) (*internal.ProcessInfo, error) {
 	return b.startJob(ctx, ws, req, false)
+}
+
+// terminalStatusForCause decides how a job is recorded when the error that
+// ended the call decides its fate. The cause decides, not the mere fact that a
+// context is done: the transport returns ctx.Err() unwrapped when it gives up
+// because the caller's context ended (see runHostCommand), so a cancellation is
+// identifiable from the cause alone and a genuine runtime failure is never
+// relabeled as one just because a cancellation happened to be in flight at the
+// same time.
+//
+// A deadline is not a cancellation: it is recorded as timed_out, which is what
+// the status means everywhere else in the daemon.
+func terminalStatusForCause(cause error) internal.ProcessStatus {
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded):
+		return internal.ProcessTimedOut
+	case errors.Is(cause, context.Canceled):
+		return internal.ProcessCancelled
+	default:
+		return internal.ProcessFailed
+	}
 }
 
 // startJob is the shared implementation behind StartProcess and Exec's
@@ -763,13 +931,48 @@ func (b *Backend) startJob(ctx context.Context, ws *internal.Workspace, req inte
 	b.processes[key] = proc
 	b.procMu.Unlock()
 
-	// abort unregisters a job that failed before it was launched, so a
-	// rejected start does not leave a phantom active job behind.
-	abort := func(err error) (*internal.ProcessInfo, error) {
-		b.procMu.Lock()
-		delete(b.processes, key)
-		b.procMu.Unlock()
-		return nil, err
+	// abort finalizes a start that failed before the job was running. The id
+	// is already visible once the job is registered — ListProcesses enumerates
+	// the registry and a concurrent poll or cancel can reach it — so the
+	// record is marked terminal and kept rather than deleted. A deleted record
+	// answers "not found", which is indistinguishable from a bug to a client
+	// that has already seen the job; a terminal one reports what happened.
+	// Terminal records are exempt from the job limits (activeJobCountsLocked
+	// skips them) and are pruned by pruneProcesses like any finished job.
+	//
+	// launched reports that the runtime may already have started the
+	// supervisor, so its process group has to be signalled before the record
+	// is finalized: a launch whose reply was lost to cancellation is a running
+	// job, not a failed one.
+	abort := func(cause error, launched bool) (*internal.ProcessInfo, error) {
+		terminal := terminalStatusForCause(cause)
+
+		proc.mu.Lock()
+		if isTerminalProcessStatus(proc.status) {
+			// A concurrent cancel got here first and owns the kill, the
+			// persisted record and the network reference.
+			proc.mu.Unlock()
+			return nil, cause
+		}
+		proc.status = terminal
+		proc.exitCode = exitCodeForTerminal(terminal)
+		proc.endedAt = time.Now()
+		needDetach := proc.markFinalizedLocked()
+		proc.mu.Unlock()
+
+		// Cleanup runs on a context detached from the caller's: the record has
+		// to be written even though the request that started the job has gone
+		// away, which is exactly the case this path exists for.
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), jobKillGrace+30*time.Second)
+		defer cancelCleanup()
+		if launched {
+			b.killJobProcessGroupAfterLaunch(cleanupCtx, wsState, jobDir, pid)
+		}
+		b.finalizeJobRecord(cleanupCtx, wsState, proc)
+		if needDetach {
+			detachProcessNetwork(cleanupCtx, wsState, proc)
+		}
+		return nil, cause
 	}
 
 	// Create the job directory and install the supervisor script atomically
@@ -777,14 +980,14 @@ func (b *Backend) startJob(ctx context.Context, ws *internal.Workspace, req inte
 	// truncating in-place write could otherwise be observed half-written by a
 	// concurrent foreground exec in the same workspace.
 	if _, err := transport.Exec(ctx, []string{"sh", "-c", "mkdir -p " + shellQuote(jobDir)}, wsState.handle.WorkDir, nil); err != nil {
-		return abort(fmt.Errorf("failed to create job directory: %w", err))
+		return abort(fmt.Errorf("failed to create job directory: %w", err), false)
 	}
 	supervisorTmp := supervisorPath + "." + pid + ".tmp"
 	if err := transport.WriteFile(ctx, supervisorTmp, []byte(jobSupervisorScript), 0755); err != nil {
-		return abort(fmt.Errorf("failed to install job supervisor: %w", err))
+		return abort(fmt.Errorf("failed to install job supervisor: %w", err), false)
 	}
 	if _, err := transport.Exec(ctx, []string{"sh", "-c", "mv -f " + shellQuote(supervisorTmp) + " " + shellQuote(supervisorPath)}, wsState.handle.WorkDir, nil); err != nil {
-		return abort(fmt.Errorf("failed to install job supervisor: %w", err))
+		return abort(fmt.Errorf("failed to install job supervisor: %w", err), false)
 	}
 
 	// A network-enabled job needs the workspace attached for its whole
@@ -793,7 +996,23 @@ func (b *Backend) startJob(ctx context.Context, ws *internal.Workspace, req inte
 	// concurrent Exec can't detach it early.
 	if req.AllowNetwork {
 		if err := wsState.acquireNetwork(ctx, transport, ws.ID); err != nil {
-			return abort(fmt.Errorf("failed to attach network for job: %w", err))
+			return abort(fmt.Errorf("failed to attach network for job: %w", err), false)
+		}
+		// Record the reference under proc.mu and re-check the flags: a cancel
+		// may have finalized the job while the attach was in flight, in which
+		// case the reference just taken belongs to nobody and must be dropped
+		// here rather than leaked.
+		proc.mu.Lock()
+		raced := proc.finalized || isTerminalProcessStatus(proc.status)
+		if !raced {
+			proc.netAcquired = true
+		}
+		proc.mu.Unlock()
+		if raced {
+			releaseCtx, cancelRelease := context.WithTimeout(context.Background(), jobKillGrace+30*time.Second)
+			wsState.releaseNetwork(releaseCtx, transport, ws.ID)
+			cancelRelease()
+			return nil, fmt.Errorf("job %s was cancelled while its network was being attached", pid)
 		}
 	}
 
@@ -802,12 +1021,15 @@ func (b *Backend) startJob(ctx context.Context, ws *internal.Workspace, req inte
 		"foreground", foreground, "command", fmt.Sprintf("%q", req.Command))
 
 	launch := buildJobLaunchCommand(jobDir, req.Command, b.jobLimits.MaxLogBytes)
+	// If the caller's context was already done before the launch was issued,
+	// the runtime never started the supervisor, so there is nothing to signal
+	// and no reason to wait for it to identify itself. This keeps a cancel that
+	// lands during the earlier setup steps from paying the identity wait.
+	ctxDoneBeforeLaunch := ctx.Err() != nil
 	if _, err := transport.Exec(ctx, []string{"sh", "-c", launch}, wsState.handle.WorkDir, nil); err != nil {
 		logger.Warn("process_start_failed", "workspace_id", ws.ID, "process_id", pid, "error", err)
-		if req.AllowNetwork {
-			wsState.releaseNetwork(ctx, transport, ws.ID)
-		}
-		return abort(fmt.Errorf("failed to launch job: %w", err))
+		// abort releases the network reference it took above, exactly once.
+		return abort(fmt.Errorf("failed to launch job: %w", err), !ctxDoneBeforeLaunch)
 	}
 
 	logger.Info("process_started", "workspace_id", ws.ID, "process_id", pid)
@@ -942,9 +1164,13 @@ func (b *Backend) execAsJob(ctx context.Context, wsState *workspaceState, ws *in
 	// where the caller's context has gone away — not just the select below —
 	// because a cancelled ctx also makes the probe inside reconcileProcess
 	// fail, which otherwise returned without killing anything.
+	//
+	// The recorded status comes from the cause, so a caller whose deadline
+	// expired is recorded timed_out rather than cancelled: the two are
+	// different outcomes and the caller is told which one it got.
 	defer func() {
-		if ctx.Err() != nil {
-			b.cancelProcess(wsState, proc, internal.ProcessCancelled)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			b.cancelProcess(wsState, proc, terminalStatusForCause(ctxErr))
 		}
 	}()
 
@@ -1235,18 +1461,78 @@ func (b *Backend) KillProcess(ctx context.Context, ws *internal.Workspace, proce
 
 // cancelProcess signals a job's process group and marks it with the given
 // terminal status. It is safe to call more than once; the first caller wins.
+//
+// The requested status is recorded only when the job's prior state is known. If
+// the runtime cannot be probed, the job is signalled first and re-probed, so the
+// record is still written from observation; only if it stays unreadable is the
+// outcome recorded as failed rather than guessed.
 func (b *Backend) cancelProcess(wsState *workspaceState, proc *managedProcess, terminal internal.ProcessStatus) {
+	proc.mu.Lock()
+	jobDir := proc.jobDir
+	proc.mu.Unlock()
+
 	// Probe before overriding: a job may have already finished (successfully)
 	// between the last status poll and this cancel/timeout. Recording it as
 	// cancelled or timed out would destroy a real result.
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), jobKillGrace+30*time.Second)
 	done, probeErr := b.reconcileProcess(probeCtx, wsState, proc)
 	probeCancel()
-	if probeErr != nil {
-		logger.Warn("process_cancel_probe_failed", "process_id", proc.id, "error", probeErr)
-	}
 	if done {
 		return
+	}
+	if probeErr != nil {
+		// The probe could not say whether the job had already finished, and a
+		// failed probe is not evidence that it is still running. Committing the
+		// requested status now would be permanent — a terminal record is never
+		// re-probed (reconcileProcess returns immediately for one) — so a job
+		// that had in fact already exited 0 would stay recorded as killed and
+		// its result would be lost, which is exactly what this probe exists to
+		// prevent.
+		//
+		// Signal the job first: that is the action the caller asked for and it
+		// needs no knowledge of the job's prior state. It also settles the
+		// question, because a job that had already finished keeps the exit code
+		// it wrote, so a second probe can read the result the first one missed.
+		logger.Warn("process_cancel_probe_failed", "process_id", proc.id, "error", probeErr,
+			"requested", string(terminal))
+		killCtx, killCancel := context.WithTimeout(context.Background(), jobKillGrace+30*time.Second)
+		if _, err := wsState.handle.Transport.Exec(killCtx, []string{"sh", "-c", buildKillCommand(jobDir)}, wsState.handle.WorkDir, nil); err != nil {
+			logger.Warn("process_cancel_kill_failed", "process_id", proc.id, "error", err)
+		}
+		killCancel()
+
+		retryCtx, retryCancel := context.WithTimeout(context.Background(), jobKillGrace+30*time.Second)
+		state, _, retryErr := b.probeProcess(retryCtx, wsState, jobDir)
+		retryCancel()
+		switch {
+		case retryErr != nil:
+			// Still unreadable. Record the outcome we cannot support as a
+			// verified kill: failed says "it did not succeed", which is all we
+			// know. The kill above has already been attempted, so the job is
+			// not left orphaned either way.
+			logger.Warn("process_cancel_unverified", "process_id", proc.id,
+				"requested", string(terminal), "recorded", string(internal.ProcessFailed))
+			terminal = internal.ProcessFailed
+		case state == processStateDone:
+			// The job wrote an exit code of its own, so it ended without
+			// needing our signal: fold in what it actually did and leave the
+			// requested kill status unrecorded. A job our signal did end
+			// reports the signal-derived code and is therefore recorded failed
+			// rather than cancelled — an imprecise label, but preferring the
+			// observed outcome is what stops a genuine success being
+			// overwritten, and that matters more than the label.
+			settleCtx, settleCancel := context.WithTimeout(context.Background(), jobKillGrace+30*time.Second)
+			settled, err := b.reconcileProcess(settleCtx, wsState, proc)
+			settleCancel()
+			if err == nil && settled {
+				return
+			}
+			terminal = internal.ProcessFailed
+		default:
+			// gone, running or starting: we signalled it and it left no exit
+			// code of its own, so the requested status is the accurate one.
+			// Fall through to record it and to retry the kill if it survived.
+		}
 	}
 
 	proc.mu.Lock()
@@ -1258,7 +1544,6 @@ func (b *Backend) cancelProcess(wsState *workspaceState, proc *managedProcess, t
 	proc.status = terminal
 	proc.exitCode = exitCodeForTerminal(terminal)
 	proc.endedAt = time.Now()
-	jobDir := proc.jobDir
 	needDetach := proc.markFinalizedLocked()
 	proc.mu.Unlock()
 
@@ -1370,14 +1655,18 @@ func (b *Backend) RecoverJobs(ctx context.Context) {
 		}
 
 		proc := &managedProcess{
-			id:             e.ID,
-			workspaceID:    e.WorkspaceID,
-			jobDir:         jobRuntimeDir + "/" + e.ID,
-			command:        e.Command,
-			status:         e.Status,
-			exitCode:       e.ExitCode,
-			startedAt:      e.StartedAt,
-			allowNet:       e.AllowNetwork,
+			id:          e.ID,
+			workspaceID: e.WorkspaceID,
+			jobDir:      jobRuntimeDir + "/" + e.ID,
+			command:     e.Command,
+			status:      e.Status,
+			exitCode:    e.ExitCode,
+			startedAt:   e.StartedAt,
+			allowNet:    e.AllowNetwork,
+			// A recovered network-enabled job that was still running kept the
+			// workspace attached across the restart (see adoptNetworkReference
+			// below), so it does hold a reference.
+			netAcquired:    e.AllowNetwork && !isTerminalProcessStatus(e.Status),
 			timeoutSeconds: e.TimeoutSeconds,
 			foreground:     e.Foreground,
 			logTail:        e.LogTail,

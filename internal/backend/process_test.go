@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +58,15 @@ func (t *localTransport) Exec(ctx context.Context, cmd []string, workDir string,
 	c.Stdout = &stdout
 	c.Stderr = &stderr
 	err := c.Run()
+	// Mirror the real transport contract (internal/script.runHostCommand):
+	// when the caller's context ended, report ctx.Err() itself rather than the
+	// signal-derived exit error the killed command happens to produce. The
+	// backend classifies a failed start from this error, so a test transport
+	// that reported something else would be testing a contract that does not
+	// exist in production.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	code := 0
 	if err != nil {
 		exitErr, ok := err.(*exec.ExitError)
@@ -148,6 +159,37 @@ func newJobTestBackendWithStore(t *testing.T, limits jobs.Limits) (*Backend, *in
 	b.jobStore = store
 	b.jobLimits = limits
 	return b, ws
+}
+
+// pollUntilDone polls until the daemon reports the stream finished (cursor
+// "done") and returns the final status, exit code and collected output.
+//
+// A terminal status alone is not the end of the stream: the poll that observes
+// it can also carry output the daemon had not read back yet, and then the exit
+// record and the "done" cursor arrive on the next poll. On OpenBSD this is the
+// normal case for a cancelled job, because its shell writes "Terminated " to
+// the job's stderr at the moment of the kill, so the data and the terminal
+// status land on the same poll. Asserting "done" straight after a terminal
+// status therefore passed on Linux/macOS/FreeBSD and failed on OpenBSD.
+func pollUntilDone(t *testing.T, b *Backend, ws *internal.Workspace, id, cursor string) (internal.ProcessStatus, int, string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	var out strings.Builder
+	for {
+		res, err := b.GetProcessStatus(context.Background(), ws, id, cursor)
+		if err != nil {
+			t.Fatalf("GetProcessStatus: %v", err)
+		}
+		out.WriteString(res.Output)
+		cursor = res.Cursor
+		if cursor == "done" {
+			return res.Status, res.ExitCode, out.String()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job did not finish; status=%s cursor=%s", res.Status, res.Cursor)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // pollProcess polls until the job is terminal or the deadline passes.
@@ -267,20 +309,14 @@ func TestBackgroundJobCancelKeepsRecord(t *testing.T) {
 		t.Fatalf("KillProcess: %v", err)
 	}
 
-	status, cursor, _ := pollProcess(t, b, ws, info.ID, "")
+	status, code, _ := pollUntilDone(t, b, ws, info.ID, "")
 	if status != internal.ProcessCancelled {
 		t.Fatalf("status after kill = %q, want cancelled", status)
 	}
-	if cursor != "done" {
-		t.Fatalf("cursor after terminal = %q, want done", cursor)
+	if code != exitCodeCancelled {
+		t.Fatalf("cancelled exit code = %d, want %d", code, exitCodeCancelled)
 	}
-	cancelled, err := b.GetProcessStatus(ctx, ws, info.ID, cursor)
-	if err != nil {
-		t.Fatalf("GetProcessStatus after cancel: %v", err)
-	}
-	if cancelled.ExitCode != exitCodeCancelled {
-		t.Fatalf("cancelled exit code = %d, want %d", cancelled.ExitCode, exitCodeCancelled)
-	}
+	cursor := "done"
 
 	// The record must remain queryable after cancellation.
 	res, err := b.GetProcessStatus(ctx, ws, info.ID, cursor)
@@ -1096,6 +1132,421 @@ func TestExecCancelKillsForegroundJob(t *testing.T) {
 	}
 }
 
+// launchGateTransport wraps localTransport and holds the first command that
+// creates a job directory until the test releases it. That pins the window
+// between a job being registered and its directory existing, so a test can
+// cancel inside it deterministically instead of waiting for CPU load to widen
+// the gap.
+type launchGateTransport struct {
+	*localTransport
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (t *launchGateTransport) Exec(ctx context.Context, cmd []string, workDir string, env []string) (*internal.ExecResult, error) {
+	if len(cmd) == 3 && strings.Contains(cmd[2], "mkdir -p") {
+		t.once.Do(func() {
+			close(t.entered)
+			<-t.release
+		})
+	}
+	return t.localTransport.Exec(ctx, cmd, workDir, env)
+}
+
+// A cancel that lands between registering a job and creating its directory
+// must still leave the job queryable as cancelled. The record is visible to
+// ListProcesses and to a concurrent poll from the moment it is registered, so
+// dropping it on the way out makes an id that a client can already see answer
+// "not found".
+func TestExecCancelDuringLaunchIsReportedAsCancelled(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	gate := &launchGateTransport{
+		localTransport: b.workspaces[ws.ID].handle.Transport.(*localTransport),
+		entered:        make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	b.workspaces[ws.ID].handle.Transport = gate
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := b.Exec(ctx, ws, internal.ExecRequest{
+			Command:     "sleep 30",
+			WaitSeconds: 60,
+		})
+		errCh <- err
+	}()
+
+	select {
+	case <-gate.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("job launch never reached the job-directory step")
+	}
+
+	// The job is registered before this point, so its id is already visible.
+	var id string
+	b.procMu.Lock()
+	for key := range b.processes {
+		id = strings.TrimPrefix(key, ws.ID+"/")
+	}
+	b.procMu.Unlock()
+	if id == "" {
+		t.Fatal("job was never registered")
+	}
+
+	cancel()
+	close(gate.release)
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("Exec returned success after the context was cancelled")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Exec did not return after cancellation")
+	}
+
+	status, _, _ := pollProcess(t, b, ws, id, "")
+	if status != internal.ProcessCancelled {
+		t.Fatalf("status after cancel during launch = %q, want cancelled", status)
+	}
+}
+
+// failLaunchTransport makes the job-directory step fail outright, without any
+// cancellation involved.
+type failLaunchTransport struct {
+	*localTransport
+}
+
+func (t *failLaunchTransport) Exec(ctx context.Context, cmd []string, workDir string, env []string) (*internal.ExecResult, error) {
+	if len(cmd) == 3 && strings.Contains(cmd[2], "mkdir -p") {
+		return nil, fmt.Errorf("simulated runtime failure")
+	}
+	return t.localTransport.Exec(ctx, cmd, workDir, env)
+}
+
+// A start that fails for its own reasons is recorded as failed, and stays
+// queryable, rather than being reported as cancelled or dropped.
+func TestStartProcessLaunchFailureIsRecordedAsFailed(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	ft := b.workspaces[ws.ID].handle.Transport.(*localTransport)
+	b.workspaces[ws.ID].handle.Transport = &failLaunchTransport{localTransport: ft}
+
+	info, err := b.StartProcess(context.Background(), ws, internal.StartProcessRequest{Command: "sleep 30"})
+	if err == nil {
+		t.Fatal("StartProcess should have failed")
+	}
+	if info != nil {
+		t.Fatalf("StartProcess returned info %+v alongside an error", info)
+	}
+
+	b.procMu.Lock()
+	var id string
+	for key := range b.processes {
+		id = strings.TrimPrefix(key, ws.ID+"/")
+	}
+	b.procMu.Unlock()
+	if id == "" {
+		t.Fatal("failed start left no record; the job is unqueryable")
+	}
+
+	status, _, _ := pollProcess(t, b, ws, id, "")
+	if status != internal.ProcessFailed {
+		t.Fatalf("status after launch failure = %q, want failed", status)
+	}
+
+	// A terminal record must not hold a job slot.
+	b.procMu.Lock()
+	total, perWorkspace := b.activeJobCountsLocked()
+	b.procMu.Unlock()
+	if total != 0 || perWorkspace[ws.ID] != 0 {
+		t.Fatalf("failed start still counts as active: total=%d workspace=%d", total, perWorkspace[ws.ID])
+	}
+}
+
+// gatedFailureTransport holds the job-directory step until the test releases
+// it, then reports the error the test chose. It pins the moment a start fails,
+// so the state recorded for it can be checked against a known cause.
+type gatedFailureTransport struct {
+	*localTransport
+	entered  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	failWith error
+}
+
+func (t *gatedFailureTransport) Exec(ctx context.Context, cmd []string, workDir string, env []string) (*internal.ExecResult, error) {
+	if len(cmd) == 3 && strings.Contains(cmd[2], "mkdir -p") {
+		first := false
+		t.once.Do(func() {
+			first = true
+			close(t.entered)
+			<-t.release
+		})
+		if first {
+			return nil, t.failWith
+		}
+	}
+	return t.localTransport.Exec(ctx, cmd, workDir, env)
+}
+
+// startWithGatedFailure runs a start whose job-directory step blocks until the
+// test releases it, then fails with failWith. beforeRelease runs while the
+// start is still in flight, so a test can cancel or expire the context at a
+// known point.
+func startWithGatedFailure(t *testing.T, failWith error, beforeRelease func(cancel context.CancelFunc)) (internal.ProcessStatus, string) {
+	t.Helper()
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	gate := &gatedFailureTransport{
+		localTransport: b.workspaces[ws.ID].handle.Transport.(*localTransport),
+		entered:        make(chan struct{}),
+		release:        make(chan struct{}),
+		failWith:       failWith,
+	}
+	b.workspaces[ws.ID].handle.Transport = gate
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := b.StartProcess(ctx, ws, internal.StartProcessRequest{Command: "sleep 30"})
+		errCh <- err
+	}()
+
+	select {
+	case <-gate.entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("start never reached the job-directory step")
+	}
+
+	b.procMu.Lock()
+	var id string
+	for key := range b.processes {
+		id = strings.TrimPrefix(key, ws.ID+"/")
+	}
+	b.procMu.Unlock()
+	if id == "" {
+		t.Fatal("job was never registered")
+	}
+
+	if beforeRelease != nil {
+		beforeRelease(cancel)
+	}
+	close(gate.release)
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("start should have failed")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("start did not return")
+	}
+
+	status, _, _ := pollProcess(t, b, ws, id, "")
+	return status, id
+}
+
+// A caller's deadline is not a cancellation: it is recorded as timed_out, the
+// same status the daemon uses for every other deadline.
+func TestStartProcessDeadlineIsRecordedAsTimedOut(t *testing.T) {
+	status, _ := startWithGatedFailure(t, context.DeadlineExceeded, nil)
+	if status != internal.ProcessTimedOut {
+		t.Fatalf("status after caller deadline = %q, want timed_out", status)
+	}
+}
+
+// A real runtime failure that happens to coincide with the caller going away is
+// still a failure. Recording it as cancelled would hide the cause the caller
+// was actually told about.
+func TestStartProcessRealFailureIsNotRelabeledAsCancelled(t *testing.T) {
+	status, _ := startWithGatedFailure(t, fs.ErrPermission, func(cancel context.CancelFunc) {
+		cancel()
+		// Give the cancellation time to be observable before the failure is
+		// reported, so the two genuinely coincide.
+		time.Sleep(50 * time.Millisecond)
+	})
+	if status != internal.ProcessFailed {
+		t.Fatalf("status after a permission failure during cancellation = %q, want failed", status)
+	}
+}
+
+// A launch whose reply was lost may still have started the supervisor. The
+// daemon must not leave it running untracked.
+func TestLostLaunchReplyKillsTheSupervisor(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	ft := b.workspaces[ws.ID].handle.Transport.(*localTransport)
+	b.workspaces[ws.ID].handle.Transport = &lostReplyTransport{localTransport: ft}
+
+	_, err := b.StartProcess(context.Background(), ws, internal.StartProcessRequest{Command: "sleep 30"})
+	if err == nil {
+		t.Fatal("StartProcess should have reported the lost reply")
+	}
+
+	b.procMu.Lock()
+	var id string
+	for key := range b.processes {
+		id = strings.TrimPrefix(key, ws.ID+"/")
+	}
+	b.procMu.Unlock()
+	if id == "" {
+		t.Fatal("lost launch left no record")
+	}
+
+	// The supervisor recorded the child's pid before it was signalled.
+	pidPath := filepath.Join(ft.root, id, "pid")
+	var pid string
+	for i := 0; i < 100; i++ {
+		if data, err := os.ReadFile(pidPath); err == nil {
+			pid = strings.TrimSpace(string(data))
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pid == "" {
+		t.Fatal("supervisor never recorded a pid; nothing could have been killed")
+	}
+
+	// The job must not survive the lost reply.
+	deadline := time.Now().Add(15 * time.Second)
+	for processAlive(pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("job pid %s is still running after a lost launch reply", pid)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	status, _, _ := pollProcess(t, b, ws, id, "")
+	if status != internal.ProcessCancelled {
+		t.Fatalf("status after lost launch reply = %q, want cancelled", status)
+	}
+}
+
+// The workspace network reference a start takes must be released exactly once
+// when the launch fails. Releasing it twice would detach the network from under
+// another job that still holds a reference.
+func TestFailedLaunchReleasesNetworkExactlyOnce(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	ft := b.workspaces[ws.ID].handle.Transport.(*localTransport)
+	b.workspaces[ws.ID].handle.Transport = &failLaunchTransport{localTransport: ft}
+	wsState := b.workspaces[ws.ID]
+
+	// Another caller holds a reference, as a concurrent Exec would.
+	if err := wsState.acquireNetwork(context.Background(), ft, ws.ID); err != nil {
+		t.Fatalf("acquireNetwork: %v", err)
+	}
+
+	_, err := b.StartProcess(context.Background(), ws, internal.StartProcessRequest{
+		Command: "sleep 30", AllowNetwork: true,
+	})
+	if err == nil {
+		t.Fatal("StartProcess should have failed")
+	}
+
+	wsState.netMu.Lock()
+	refs := wsState.netRefs
+	wsState.netMu.Unlock()
+	if refs != 1 {
+		t.Fatalf("network references after a failed launch = %d, want 1 (the other caller's)", refs)
+	}
+
+	// The workspace must still be attached for that other caller.
+	calls := ft.networkCalls()
+	if len(calls) == 0 || calls[0] != true {
+		t.Fatalf("expected the network to be attached, got %v", calls)
+	}
+	for _, c := range calls[1:] {
+		if !c {
+			t.Fatalf("failed launch detached the network still held by another caller: %v", calls)
+		}
+	}
+
+	// Dropping the last reference detaches it exactly once.
+	wsState.releaseNetwork(context.Background(), ft, ws.ID)
+	calls = ft.networkCalls()
+	if calls[len(calls)-1] != false {
+		t.Fatalf("expected a detach after the last release, got %v", calls)
+	}
+}
+
+// lostReplyTransport runs the launch command for real — so the supervisor
+// starts and records its identity — then reports the reply as lost, as a
+// cancelled or broken transport would.
+type lostReplyTransport struct {
+	*localTransport
+}
+
+func (t *lostReplyTransport) Exec(ctx context.Context, cmd []string, workDir string, env []string) (*internal.ExecResult, error) {
+	if len(cmd) == 3 && (strings.Contains(cmd[2], "setsid") || strings.Contains(cmd[2], "nohup")) {
+		if _, err := t.localTransport.Exec(context.Background(), cmd, workDir, env); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	return t.localTransport.Exec(ctx, cmd, workDir, env)
+}
+
+// processAlive reports whether a pid still exists.
+func processAlive(pid string) bool {
+	if pid == "" {
+		return false
+	}
+	return exec.Command("ps", "-p", pid).Run() == nil
+}
+
+// A foreground job killed because the caller's deadline expired is recorded
+// timed_out, not cancelled. The two are different outcomes and the record is
+// what a later poll reports, so collapsing them hides why the job died.
+func TestExecCallerDeadlineKillsForegroundJobAsTimedOut(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	// Long enough that the job is registered and running first, short enough
+	// that the test does not stall.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := b.Exec(ctx, ws, internal.ExecRequest{
+			Command:     "sleep 30",
+			WaitSeconds: 60,
+		})
+		errCh <- err
+	}()
+
+	// Wait until the promoted foreground job is registered.
+	var id string
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		b.procMu.Lock()
+		for key := range b.processes {
+			id = strings.TrimPrefix(key, ws.ID+"/")
+		}
+		b.procMu.Unlock()
+		if id != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job was never registered")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Exec error = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Exec did not return after the caller deadline")
+	}
+
+	status, _, _ := pollProcess(t, b, ws, id, "")
+	if status != internal.ProcessTimedOut {
+		t.Fatalf("status after caller deadline = %q, want timed_out", status)
+	}
+}
+
 func TestNetworkReferenceCounting(t *testing.T) {
 	b, ws := newJobTestBackend(t)
 	ft := b.workspaces["ws-test"].handle.Transport.(*localTransport)
@@ -1403,5 +1854,510 @@ func TestExecProbeErrorKillsForegroundJob(t *testing.T) {
 	proc.mu.Unlock()
 	if !isTerminalProcessStatus(status) {
 		t.Fatalf("job status = %q after a probe failure; want terminal (the job must be killed, not orphaned)", status)
+	}
+}
+
+// probeFailingTransport wraps localTransport and fails the probe script only,
+// leaving the kill, stream-read and launch paths working. That isolates "we
+// could not learn the job's state" from "the runtime is unreachable".
+type probeFailingTransport struct {
+	*localTransport
+	mu        sync.Mutex
+	remaining int // >0: fail this many more probes; <0: fail every probe; 0: pass
+}
+
+// failProbes sets how many subsequent probes fail: a positive count models a
+// transient blip, a negative one a runtime that stays unreadable.
+func (t *probeFailingTransport) failProbes(n int) {
+	t.mu.Lock()
+	t.remaining = n
+	t.mu.Unlock()
+}
+
+func (t *probeFailingTransport) Exec(ctx context.Context, cmd []string, workDir string, env []string) (*internal.ExecResult, error) {
+	isProbe := len(cmd) > 2 && strings.Contains(cmd[2], `printf 'done %s\n'`)
+	t.mu.Lock()
+	fail := false
+	if isProbe && t.remaining != 0 {
+		fail = true
+		if t.remaining > 0 {
+			t.remaining--
+		}
+	}
+	t.mu.Unlock()
+	if fail {
+		// A transport-level failure (connection reset, runtime unreachable) is
+		// an error, not a non-zero exit: the two are classified differently.
+		return nil, context.DeadlineExceeded
+	}
+	return t.localTransport.Exec(ctx, cmd, workDir, env)
+}
+
+// withProbeFailingTransport installs a probe-failing transport over the test
+// backend's local one and returns it.
+func withProbeFailingTransport(t *testing.T, b *Backend) *probeFailingTransport {
+	t.Helper()
+	base := b.workspaces["ws-test"].handle.Transport.(*localTransport)
+	ft := &probeFailingTransport{localTransport: base}
+	b.workspaces["ws-test"].handle.Transport = ft
+	return ft
+}
+
+// A cancel whose probe cannot reach the runtime must not record the requested
+// kill status. A terminal record is never re-probed, so a job that had already
+// exited successfully would stay recorded as killed forever and its result
+// would be lost — exactly what the pre-cancel probe exists to prevent.
+func TestCancelWithFailedProbeDoesNotDestroyCompletedResult(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	ft := withProbeFailingTransport(t, b)
+
+	// A job that succeeds with output, and that nothing polls — so the only
+	// thing that will touch its record is the timeout that fires below.
+	info, err := b.startJob(context.Background(), ws, internal.StartProcessRequest{
+		Command: `printf 'the real answer\n'`,
+	}, false)
+	if err != nil {
+		t.Fatalf("startJob: %v", err)
+	}
+
+	// Wait for the supervisor to record its exit code, without reconciling.
+	jobDir := jobRuntimeDir + "/" + info.ID
+	waitUntil(t, 15*time.Second, "job never finished", func() bool {
+		return b.jobStateFileExists(context.Background(), b.workspaces["ws-test"], jobDir, "exit_code")
+	})
+
+	proc := b.processes[processKey(ws.ID, info.ID)]
+	if proc == nil {
+		t.Fatal("job vanished")
+	}
+
+	// The timeout fires at a moment when the runtime cannot be probed once.
+	ft.failProbes(1)
+	b.cancelProcess(b.workspaces["ws-test"], proc, internal.ProcessTimedOut)
+	ft.failProbes(0)
+
+	proc.mu.Lock()
+	status, exitCode := proc.status, proc.exitCode
+	proc.mu.Unlock()
+	if status != internal.ProcessSucceeded || exitCode != 0 {
+		t.Fatalf("status=%q exit=%d after a probe-failed cancel, want succeeded/0", status, exitCode)
+	}
+
+	// The result the caller sees must survive too, not just the status.
+	res, err := b.GetProcessStatus(context.Background(), ws, info.ID, "")
+	if err != nil {
+		t.Fatalf("GetProcessStatus: %v", err)
+	}
+	if !strings.Contains(res.Output, "the real answer") {
+		t.Fatalf("job output lost after a probe-failed cancel; output=%q", res.Output)
+	}
+}
+
+// The other half: when the runtime stays unreadable the cancel is still carried
+// out — the caller asked for it and it needs no knowledge of the job's state —
+// but the record must not claim a verified cancellation. It says failed, which
+// is all that is known.
+func TestCancelWithUnreadableRuntimeStillKillsAndRecordsFailed(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	ft := withProbeFailingTransport(t, b)
+
+	info, err := b.startJob(context.Background(), ws, internal.StartProcessRequest{
+		Command: "sleep 30",
+	}, false)
+	if err != nil {
+		t.Fatalf("startJob: %v", err)
+	}
+	jobDir := jobRuntimeDir + "/" + info.ID
+	waitUntil(t, 15*time.Second, "job never recorded its pid", func() bool {
+		return b.jobStateFileExists(context.Background(), b.workspaces["ws-test"], jobDir, "pid")
+	})
+
+	proc := b.processes[processKey(ws.ID, info.ID)]
+	if proc == nil {
+		t.Fatal("job vanished")
+	}
+
+	ft.failProbes(-1)
+	b.cancelProcess(b.workspaces["ws-test"], proc, internal.ProcessCancelled)
+	ft.failProbes(0)
+
+	proc.mu.Lock()
+	status := proc.status
+	proc.mu.Unlock()
+	if status != internal.ProcessFailed {
+		t.Fatalf("status = %q after an unverified cancel, want failed", status)
+	}
+
+	// The cancel must actually cancel: no supervisor left running.
+	waitUntil(t, 15*time.Second, "cancelled job was not actually killed", func() bool {
+		state, _, perr := b.probeProcess(context.Background(), b.workspaces["ws-test"], jobDir)
+		return perr == nil && state != processStateRunning
+	})
+}
+
+// waitUntil polls cond until it holds, failing the test after timeout.
+func waitUntil(t *testing.T, timeout time.Duration, msg string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal(msg)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// linesOf extracts the "line" field of each JSON record in a captured log tail.
+func linesOf(t *testing.T, log string) []string {
+	t.Helper()
+	var out []string
+	for _, raw := range strings.Split(strings.TrimSuffix(log, "\n"), "\n") {
+		if raw == "" {
+			continue
+		}
+		var rec processLogRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			t.Fatalf("bad log record %q: %v", raw, err)
+		}
+		if rec.Event != "" {
+			continue // terminal/exit record, not output
+		}
+		out = append(out, rec.Line)
+	}
+	return out
+}
+
+// A whole-file read must keep its first line. The supervisor writes whole lines,
+// so a stream file never begins mid-line and there is nothing to discard.
+func TestTailToLogKeepsFirstLineOfWholeFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{"single line", "the real answer\n", []string{"the real answer"}},
+		{"single line no trailing newline", "the real answer", []string{"the real answer"}},
+		{"two lines", "a\nb\n", []string{"a", "b"}},
+		{"blank first line", "\nb\n", []string{"", "b"}},
+		{"crlf", "a\r\nb\r\n", []string{"a", "b"}},
+		{"empty", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := linesOf(t, tailToLog("stdout", []byte(tc.in), false))
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("lines = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A truncated read begins mid-line: that fragment is dropped, but every complete
+// line after it is kept, including the last one when it has no newline.
+func TestTailToLogDropsOnlyLeadingFragment(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{"cut mid-line", "rtial\na\nb\n", []string{"a", "b"}},
+		{"cut exactly at a line start", "\na\nb\n", []string{"a", "b"}},
+		{"cut mid-line, no trailing newline", "rtial\na\nb", []string{"a", "b"}},
+		{"cut mid-line, nothing complete", "rtial", []string{"rtial"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := linesOf(t, tailToLog("stdout", []byte(tc.in), true))
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("lines = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// End to end: a finished job's retained tail must contain all of its output.
+// This is what a client reads back after the workspace is gone.
+func TestRetainedTailKeepsWholeOutput(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+
+	info, err := b.StartProcess(context.Background(), ws, internal.StartProcessRequest{
+		Command: `printf 'first\n'; printf 'second\n'; printf 'third'`,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	pollProcess(t, b, ws, info.ID, "")
+
+	proc := b.processes[processKey(ws.ID, info.ID)]
+	if proc == nil {
+		t.Fatal("job vanished")
+	}
+	proc.mu.Lock()
+	tail := proc.logTail
+	proc.mu.Unlock()
+
+	got := linesOf(t, tail)
+	want := []string{"first", "second", "third"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("retained tail lines = %q, want %q", got, want)
+	}
+}
+
+// A tail larger than the read limit is truncated at the head, and the fragment
+// left by the cut must not be emitted as a line — but nothing else may be lost.
+func TestRetainedTailTruncationDropsOnlyTheFragment(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+
+	// 200 lines of a known shape, then a limit that lands mid-line.
+	info, err := b.StartProcess(context.Background(), ws, internal.StartProcessRequest{
+		Command: `i=0; while [ $i -lt 200 ]; do printf 'line-%03d\n' $i; i=$((i+1)); done`,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	pollProcess(t, b, ws, info.ID, "")
+
+	proc := b.processes[processKey(ws.ID, info.ID)]
+	if proc == nil {
+		t.Fatal("job vanished")
+	}
+	jobDir := proc.jobDir
+
+	// A limit that is not a multiple of the line length, so the read starts
+	// part-way through a line.
+	const limit = 95
+	data, truncated := b.readStreamTail(context.Background(), b.workspaces["ws-test"], jobDir, "stdout", limit)
+	if !truncated {
+		t.Fatalf("expected a truncated read at limit %d", limit)
+	}
+	if len(data) != limit {
+		t.Fatalf("read %d bytes, want %d", len(data), limit)
+	}
+
+	got := linesOf(t, tailToLog("stdout", data, truncated))
+	if len(got) == 0 {
+		t.Fatal("truncated tail produced no lines")
+	}
+	// The first line must be a whole line, never a fragment of one.
+	if !strings.HasPrefix(got[0], "line-") || len(got[0]) != len("line-000") {
+		t.Fatalf("first retained line = %q, want a whole line-XXX line", got[0])
+	}
+	// And the final line must be the job's real last line.
+	if last := got[len(got)-1]; last != "line-199" {
+		t.Fatalf("last retained line = %q, want line-199", last)
+	}
+}
+
+// A whole-file read must not be mistaken for a truncated one just because the
+// file happens to be exactly the limit in size.
+func TestReadStreamTailBoundaryIsNotTruncated(t *testing.T) {
+	b, _ := newJobTestBackendWithStore(t, jobs.Limits{})
+	base := b.workspaces["ws-test"].handle.Transport.(*localTransport)
+
+	// The transport rewrites the runtime job dir under its root, so write the
+	// file where the backend will look for it.
+	path := jobRuntimeDir + "/boundary/stdout"
+	if err := base.WriteFile(context.Background(), path, []byte("abcdefgh\n"), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	data, truncated := b.readStreamTail(context.Background(), b.workspaces["ws-test"], jobRuntimeDir+"/boundary", "stdout", 9)
+	if truncated {
+		t.Fatal("a file of exactly the limit was reported truncated")
+	}
+	if string(data) != "abcdefgh\n" {
+		t.Fatalf("data = %q, want the whole file", data)
+	}
+}
+
+// longLine returns a shell command that writes n bytes of ch with no trailing
+// newline, using only POSIX tools. It exists because the obvious spelling,
+// `head -c N /dev/zero | tr '\\0' x`, is not portable: OpenBSD's head has no -c
+// and prints its usage text instead. That mattered -- the usage text is short,
+// so a size-only assertion passed on OpenBSD while the job had produced no long
+// line at all. awk is in POSIX and produces the exact byte count.
+func longLine(n int, ch byte) string {
+	return fmt.Sprintf(`awk 'BEGIN{for(i=0;i<%d;i++) printf "%%c", %d}'`, n, ch)
+}
+
+// streamContent runs a job under the given limits and returns the raw bytes of
+// its on-disk stdout file.
+func streamContent(t *testing.T, limits jobs.Limits, command string) []byte {
+	t.Helper()
+	b, ws := newJobTestBackendWithStore(t, limits)
+	info, err := b.StartProcess(context.Background(), ws, internal.StartProcessRequest{Command: command})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	pollProcess(t, b, ws, info.ID, "")
+	proc := b.processes[processKey(ws.ID, info.ID)]
+	if proc == nil {
+		t.Fatal("job vanished")
+	}
+	ft := b.workspaces["ws-test"].handle.Transport.(*localTransport)
+	data, err := os.ReadFile(ft.rewrite(proc.jobDir + "/stdout"))
+	if err != nil {
+		t.Fatalf("read stdout: %v", err)
+	}
+	return data
+}
+
+// streamSize runs a job under the given limits and returns the on-disk size of
+// its raw stdout file.
+func streamSize(t *testing.T, limits jobs.Limits, command string) int64 {
+	t.Helper()
+	return int64(len(streamContent(t, limits, command)))
+}
+
+// MaxLogBytes is a byte budget for the stream, not a line count. A job whose
+// only output is one line far larger than the cap must not be able to carry the
+// file past it: the old cap wrote any line that started under the limit in full,
+// so a single 100 KB line produced a 100 KB file under a 1 KB cap.
+//
+// This asserts the *content* as well as the size. A size-only check is satisfied
+// by a short error message from the job's own generator, which is how this test
+// once passed on OpenBSD while producing no long line at all.
+func TestLogCapHoldsForOneVeryLongLine(t *testing.T) {
+	const limit = 1024
+	got := streamContent(t, jobs.Limits{MaxLogBytes: limit}, longLine(100000, 'x'))
+	if len(got) > limit {
+		t.Fatalf("stdout is %d bytes under a %d-byte cap", len(got), limit)
+	}
+	// The line is truncated, not dropped: a job whose only output is one long
+	// line must still leave a readable prefix.
+	if len(got) == 0 {
+		t.Fatal("stdout is empty: the oversized line was dropped rather than truncated")
+	}
+	if strings.Trim(string(got), "x") != "" {
+		t.Fatalf("stdout is not a prefix of the long line: %q", got)
+	}
+}
+
+// An unlimited cap must keep a very long single line intact.
+//
+// This is a platform regression test: on OpenBSD 7.9 the shell cap used to lose
+// the *entire* stream once one line reached about a megabyte, because printf
+// with an argument that large fails with "Argument list too long" and writes
+// nothing. Linux and macOS have no such argv limit, so this passes there either
+// way -- it only bites when the suite runs on OpenBSD, which is why it is worth
+// keeping. 2 MB is comfortably past the observed threshold.
+func TestLogCapUnlimitedKeepsAVeryLongLine(t *testing.T) {
+	const n = 2000000
+	got := streamContent(t, jobs.Limits{}, longLine(n, 'q'))
+	if len(got) != n {
+		t.Fatalf("stdout is %d bytes, want %d (a long line was lost entirely)", len(got), n)
+	}
+	if strings.Trim(string(got), "q") != "" {
+		t.Fatalf("stdout is not the long line: %q", got[:min(len(got), 80)])
+	}
+}
+
+// A job that writes far more than the cap must still finish. The cap has to
+// keep draining the pipe after it stops recording, or the writer blocks on a
+// full fifo and the job never terminates.
+func TestLogCapStillDrainsAfterLimit(t *testing.T) {
+	const limit = 1024
+	// ~2 MB, far beyond the cap and beyond any pipe buffer.
+	got := streamContent(t, jobs.Limits{MaxLogBytes: limit}, longLine(2000000, 'z'))
+	if len(got) > limit {
+		t.Fatalf("stdout is %d bytes under a %d-byte cap", len(got), limit)
+	}
+	if len(got) == 0 {
+		t.Fatal("stdout is empty")
+	}
+	if strings.Trim(string(got), "z") != "" {
+		t.Fatalf("stdout is not a prefix of the long line: %q", got)
+	}
+}
+
+// A cap of 0 means unlimited, and must keep every byte.
+func TestLogCapZeroWritesEverything(t *testing.T) {
+	got := streamSize(t, jobs.Limits{},
+		`i=0; while [ $i -lt 200 ]; do printf 'abcdefghij\n'; i=$((i+1)); done`)
+	if want := int64(200 * 11); got != want {
+		t.Fatalf("stdout is %d bytes, want %d (unlimited must not truncate)", got, want)
+	}
+}
+
+// A capped stream ends mid-line. Capturing its tail must still work: the
+// truncated last line is delivered as a final fragment rather than dropped, and
+// nothing is lost from the lines that did fit.
+func TestRetainedTailOfCappedStreamKeepsPrefix(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{MaxLogBytes: 1024})
+	info, err := b.StartProcess(context.Background(), ws, internal.StartProcessRequest{
+		Command: `printf 'keep-me\n'; ` + longLine(100000, 'x'),
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	pollProcess(t, b, ws, info.ID, "")
+
+	proc := b.processes[processKey(ws.ID, info.ID)]
+	proc.mu.Lock()
+	tail := proc.logTail
+	proc.mu.Unlock()
+
+	got := linesOf(t, tail)
+	if len(got) == 0 {
+		t.Fatal("capped stream produced no retained lines")
+	}
+	if got[0] != "keep-me" {
+		t.Fatalf("first retained line = %q, want keep-me", got[0])
+	}
+	// The long line was cut by the cap, so the final record is a fragment of
+	// 'x' — present, and not a whole 100 KB line.
+	last := got[len(got)-1]
+	if strings.Trim(last, "x") != "" {
+		t.Fatalf("final retained line = %q, want a fragment of x", last)
+	}
+}
+
+// Documented limitation: a job's raw stream carries no timing information, so
+// every retained-tail record is stamped with the instant the daemon captured
+// it. Two lines written a second apart share one timestamp. Callers that need
+// job timing must use the record's started_at/ended_at.
+func TestRetainedTailTimestampsAreCaptureInstantNotWriteTime(t *testing.T) {
+	b, ws := newJobTestBackendWithStore(t, jobs.Limits{})
+	info, err := b.StartProcess(context.Background(), ws, internal.StartProcessRequest{
+		Command: `printf 'early\n'; sleep 1; printf 'late\n'`,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	pollProcess(t, b, ws, info.ID, "")
+
+	proc := b.processes[processKey(ws.ID, info.ID)]
+	proc.mu.Lock()
+	tail := proc.logTail
+	proc.mu.Unlock()
+
+	var stamps []string
+	for _, raw := range strings.Split(strings.TrimSuffix(tail, "\n"), "\n") {
+		if raw == "" {
+			continue
+		}
+		var rec processLogRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			t.Fatalf("bad record %q: %v", raw, err)
+		}
+		if rec.Event != "" {
+			continue
+		}
+		stamps = append(stamps, rec.TS)
+	}
+	if len(stamps) != 2 {
+		t.Fatalf("got %d records, want 2: %q", len(stamps), stamps)
+	}
+	first, err := time.Parse(time.RFC3339Nano, stamps[0])
+	if err != nil {
+		t.Fatalf("parse %q: %v", stamps[0], err)
+	}
+	second, err := time.Parse(time.RFC3339Nano, stamps[1])
+	if err != nil {
+		t.Fatalf("parse %q: %v", stamps[1], err)
+	}
+	// The lines were written a second apart, but both are stamped when the
+	// daemon encoded them, so they sit microseconds apart. The sub-millisecond
+	// precision is fabricated: it looks like a write time and is not one.
+	if gap := second.Sub(first); gap > 100*time.Millisecond {
+		t.Fatalf("timestamps are %v apart; if per-line write times are now "+
+			"recorded, update this test and the documented limitation", gap)
 	}
 }

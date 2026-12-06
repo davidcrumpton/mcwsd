@@ -41,6 +41,157 @@ When the Workspace Daemon attempts to process a repository with no commits or fi
 
 ---
 
+### Cancel During Job Launch Made the Job ID Unqueryable
+
+`startJob` registered the job in the process registry *before* creating its job directory and installing the supervisor. A cancel — a client `Exec` whose context is cancelled, or a `KillProcess` — landing in that window made the directory step fail, and the start-failure path (`abort`) responded by **deleting the registry entry**. Nothing had been written to the host-side job store yet, so the id answered `process ... not found in workspace ...`: it was visible to `ListProcesses` and to a concurrent poll, then vanished. This surfaced as a flaky `TestExecCancelKillsForegroundJob` (5 failures in 40 runs under CPU load, green when idle) rather than as a reported bug.
+
+**Impact:** Medium — a job that disappears is indistinguishable from a bug to a client that has already seen its id, and a launch whose reply was lost to cancellation was abandoned while the runtime may already have started the supervisor, leaving an untracked running process.
+
+**Chosen fix (implemented):** `abort` finalizes the record instead of deleting it: it marks the job terminal, signals the process group when the launch had already been issued, and persists the record through `finalizeJobRecord` on a context detached from the caller's cancellation. The record stays queryable in memory and falls back to the job store once pruned, exactly like any other finished job — terminal records are exempt from the job limits, so a rejected start still holds no slot.
+
+**Why finalize rather than reorder registration after the directory step:** creating the job directory before registering the job does not remove the need for this path, it only moves the window. A cancel can still land between registration and the launch call, and a launch can still fail on its own (permission, full disk, a broken runtime), so an abort path has to exist either way. Registering *first* is the ordering that makes a cancel reliable: a job that is registered is always reachable by `KillProcess`, so a cancel either finds the record and takes it terminal, or finds nothing because the job genuinely does not exist yet. Registering last would let a cancel land on an unregistered job, return "not found", and then have the start proceed — a job that runs with nobody able to cancel it. Given that ordering, deleting the record on failure is the part that was wrong, because the id is visible from the moment it is registered.
+
+**Classification:** the terminal state comes from the error that caused the abort, not from `ctx.Err() != nil`. The transport returns `ctx.Err()` unwrapped when it gives up because the caller's context ended (`runHostCommand`), so the cause distinguishes `context.Canceled` (`cancelled`) from `context.DeadlineExceeded` (`timed_out`), and a genuine runtime failure is recorded `failed` even if a cancellation happened to be in flight at the same time. Checking `ctx.Err()` alone mislabeled a caller deadline as a cancellation and a real disk or permission failure as one too.
+
+The same `ctx.Err() != nil` test appeared in `execAsJob`'s deferred teardown of a foreground job, and it is the same defect: a caller whose deadline expired had its job recorded `cancelled`. Both sites now go through one `terminalStatusForCause` helper. The two are genuinely different outcomes — a caller deadline is not a request to cancel — and the record is what a later poll reports, so collapsing them hides why the job died. The other `ctx.Err()` checks in the daemon are not classifications and are correct as they stand: `prune`'s shutdown guard, `execAsJob`'s "was the probe failure caused by the caller leaving" guard, and the three transport sites that propagate `ctx.Err()` as the cause in the first place. `provision` already made this distinction.
+
+**Network reference:** the abort path releases the workspace network reference exactly once, and only if this job actually took one. `allowNet` records what the request asked for, which is not the same thing: a start that fails before the attach step holds no reference, and releasing one anyway decrements a reference belonging to another caller — detaching the network from under a running job. A new `netAcquired` flag records the reference when it is taken (re-checking for a concurrent finalize, which otherwise leaks the reference the attach just took).
+
+**Lost launch reply:** when the launch reply is lost, the runtime may already have started the supervisor. Killing immediately does not work — `buildKillCommand` signals whatever pid/pgid the job directory records, and the launcher backgrounds the supervisor and exits at once, so at that moment those files usually do not exist yet: the kill reads an empty directory and succeeds at nothing. The daemon now waits for the supervisor to identify itself (bounded by `jobIdentityWait`) before signalling it, using a `launched` marker written by the launch command to tell "not started yet" from "never ran" — the two need opposite responses, and without the marker every cancelled start would stall for the full identity wait.
+
+**Noise trade-off:** a start that fails now leaves a terminal record whose id the caller never received, visible in `ListProcesses` until pruning. That is the cost of making the cancel race correct, and it is bounded by the existing prune/retention policy. A retry loop against a broken runtime will accumulate such records until pruning; the alternative was a job id that disappears.
+
+Regression tests: `TestExecCancelDuringLaunchIsReportedAsCancelled` pins the window deterministically (a gate on the job-directory step) instead of relying on load; `TestStartProcessLaunchFailureIsRecordedAsFailed` covers the non-cancellation branch; `TestStartProcessDeadlineIsRecordedAsTimedOut`, `TestStartProcessRealFailureIsNotRelabeledAsCancelled` and `TestExecCallerDeadlineKillsForegroundJobAsTimedOut` cover the classification on both paths; `TestLostLaunchReplyKillsTheSupervisor` proves the process is actually dead rather than merely marked cancelled; `TestFailedLaunchReleasesNetworkExactlyOnce` asserts the reference count drops once and the network is never detached from another holder. Each fails against the previous logic.
+
+---
+
+### A Cancel That Could Not Probe the Runtime Recorded a Kill Over a Real Result
+
+`cancelProcess` probes the job before overriding its status, precisely so a job that finished successfully between the last poll and the cancel is not relabelled as killed. When the probe returned an *error* it logged a warning and then recorded the requested `cancelled`/`timed_out` anyway — reading "the probe failed" as "the job is still running", which it is not evidence for.
+
+**Impact:** Medium, and permanent. A terminal record is never re-probed — `reconcileProcess` returns immediately for one — so nothing could correct it. A job that had in fact exited 0 stayed recorded `timed_out`/124 (or `cancelled`/137) for the rest of its retention, even after the runtime became reachable again, and its output was never captured. It needs only one transient probe failure at the moment a timeout fires or a `KillProcess` arrives; a job with a timeout that nothing polls reaches that window on its own.
+
+**Chosen fix (implemented):** in the probe-failure branch, signal the job first and then re-probe. The kill is the action the caller asked for and needs no knowledge of the job's prior state, and it also settles the question: a job that had already finished keeps the exit code it wrote, so the second probe reads the result the first one missed and `reconcileProcess` folds it in. The record is then written from observation rather than from the request. Only if the runtime stays unreadable is the outcome recorded `failed` — which claims nothing that cannot be supported — and even then the kill has already been attempted, so the job is not orphaned. A job the probe observes as gone or still running after the kill records the requested status, which is accurate there.
+
+**Trade-off:** a job our own signal ends writes the signal-derived exit code, so in the probe-failure path it is recorded `failed`/137 rather than `cancelled`/137 — the two are indistinguishable from an OOM kill. The label is less precise, but preferring the observed outcome is what stops a genuine success being overwritten, and the client still sees a non-zero exit and its output. The normal path (probe succeeds) is unchanged and still records `cancelled`/`timed_out`.
+
+**Not the fix:** recording `failed` on the probe failure alone. It looks right — `failed` is what this daemon records when an outcome is unknown — but it does not help, because the early return on a terminal status means a `failed` record is never re-probed either. The truth has to be established *before* the record is committed, not after.
+
+Regression tests: `TestCancelWithFailedProbeDoesNotDestroyCompletedResult` fails one probe, then asserts a job that had exited 0 is still `succeeded`/0 and its output still readable; `TestCancelWithUnreadableRuntimeStillKillsAndRecordsFailed` keeps the runtime unreadable throughout, then asserts the record says `failed` and the job is genuinely dead rather than merely marked cancelled. Both fail against the previous logic (`timed_out`/124 and `cancelled` respectively).
+
+---
+
+### Every Retained Job Log Lost Its First Line
+
+`tailToLog` encoded a job's retained log tail by finding the **first** newline in the byte tail and dropping everything up to it, on the reasoning that a `tail -c N` read can begin part-way through a line and the leading fragment is not a real record. But it applied that unconditionally, so it discarded a whole line on every capture, not just the fragment of a truncated one:
+
+- `"a\nb\n"` → only `b`
+- `"the real answer\n"` → nothing at all
+
+**Impact:** Medium. `captureJobTail` is what persists output for a finished job, so this was the log a client reads back after the workspace is gone — the only copy. Every job silently lost its first line, and a job that printed a single line lost its entire output. Nothing failed and nothing was logged, so it looked like the job had produced no output.
+
+**Why the leading fragment is not a real case here:** the supervisor's `cap` function writes whole lines (`printf '%s\n' "$line"`), so a stream file never begins mid-line. A read can only start mid-line when it is truncated at the head, which is exactly the case where dropping the fragment is right.
+
+**Chosen fix (implemented):** `readStreamTail` now reads the file size with `wc -c` in the same round trip and returns whether the read was cut off at the start (`size > limit`). `tailToLog` takes that flag and drops the leading fragment only when it is true. Two further losses were fixed alongside it, since both were in the same function and neither is correct for a terminal job: a stream that ended without a trailing newline now keeps its last line instead of dropping it, and a truncated read that contains no newline at all now emits its fragment rather than returning nothing.
+
+`truncateLogTail`, which does the same job for provision logs the daemon accumulates itself, was already correct — it finds the newline *after* the cut point and starts there, and returns early when no truncation is needed. It is the contrast that shows what `tailToLog` got wrong.
+
+Regression tests: `TestTailToLogKeepsFirstLineOfWholeFile` and `TestTailToLogDropsOnlyLeadingFragment` table-test both halves of the decision (including blank first line, CRLF, no trailing newline, and a cut exactly on a line boundary); `TestRetainedTailKeepsWholeOutput` runs a real three-line job and asserts the persisted tail contains all three; `TestRetainedTailTruncationDropsOnlyTheFragment` forces a cut mid-line with a limit that is not a multiple of the line length and asserts the first retained line is whole and the last is the job's real last line; `TestReadStreamTailBoundaryIsNotTruncated` pins the boundary — a file of exactly the limit must not be treated as truncated. All fail against the previous logic.
+
+---
+
+### `MaxLogBytes` Did Not Bound a Stream That Wrote Long Lines
+
+The supervisor's `cap` loop decided per *line*: while the running total was under `limit`, it wrote the line **whole**, whatever its length, and only stopped at the next line that started past the limit. So the cap was really "stop at the first line boundary after the limit", and the file could exceed `MaxLogBytes` by the length of the longest single line — which is unbounded, not the small overshoot the shape of the code suggests.
+
+Measured with `MaxLogBytes: 1024`:
+
+| job output | stdout file | over cap |
+|---|---|---|
+| 200 short lines | 1034 bytes | 10 |
+| one 100 KB line | 100001 bytes | **98×** |
+| one 100 KB line, no newline | 100001 bytes | **98×** |
+
+**Impact:** Medium. `MaxLogBytes` is documented as the bound that stops "a runaway job filling the filesystem". A job that emits one very long line — `jq -c` on a large document, `base64 -w0`, `cat` of a minified bundle — defeats it entirely, and a runaway job needs only one huge line to write gigabytes under a 1 KB cap.
+
+There was a second, less obvious casualty. Because the supervisor kept the **first** `limit` bytes and `captureJobTail` then reads the **last** `min(limit, 32 KiB)` bytes of that file, a single long line could fill the whole retained window: the retained tail of a capped job came back **empty**, losing even the ordinary lines that preceded the long one. `TestRetainedTailOfCappedStreamKeepsPrefix` fails on the old code with "capped stream produced no retained lines".
+
+**Chosen fix (implemented):** treat the limit as a byte budget for the stream rather than a line count. Whole lines are written while they fit; the line that would cross the limit is truncated to the room left, and recording stops. Truncating rather than dropping that line is deliberate: a job whose only output is one long line keeps a readable prefix instead of an empty file. The file still always begins at a line boundary, so a later tail read never starts mid-line — the property `tailToLog` depends on — and may now end mid-line, which its final-fragment path already handles. Every record is read even after the cap, so a runaway job never blocks on a full pipe.
+
+### The cap runs in awk, because a shell cannot truncate a long line
+
+The first version of this fix truncated with the shell's `printf '%.*s'`, whose precision POSIX defines as the maximum number of *bytes* written for `%s`. That is correct on Linux and macOS and was wrong on OpenBSD. Running the suite on the real hosts (`tests/run_all.py` / `FULL_TEST_SUITE.md`) showed:
+
+```
+$ ./backend.test -test.run TestLogCapStillDrainsAfterLimit   # OpenBSD 7.9
+    process_test.go:2197: stdout is empty
+$ sh capfn.sh                                                # 2 MB single line, 1 KB cap
+    printf: Argument list too long
+    wrote 0 bytes
+```
+
+**The threshold is about 1 MB and the failure is total.** OpenBSD's shell `printf` fails with `E2BIG` when the string it must format reaches roughly a megabyte, because the line is passed as an argv entry. So a job whose single line was ≥1 MB wrote **nothing at all** — not a truncated prefix, the entire stream, silently.
+
+**This is pre-existing, not introduced by the byte-budget change.** The original supervisor formatted every fitting line with `printf '%s\n' "$line"`, which has the same argv limit. Verified on OpenBSD 7.9 against unmodified `HEAD`: with `limit=0` and a 2 MB line, `wrote 0 bytes`. So a job producing one long line on OpenBSD has always lost its output, and the `MaxLogBytes` bug above only made that path more reachable. Any fix that keeps the line in a shell variable cannot truncate it, so the cap now runs in `awk`, which holds the line in its own buffer where no argv limit applies:
+
+```sh
+LC_ALL=C awk -v lim="$limit" '
+{
+    if (n >= lim) next
+    need = lim - n
+    if (length($0) + 1 <= need) { print; n += length($0) + 1 }
+    else { printf "%s", substr($0, 1, need); n = lim }
+}' > "$dest"
+```
+
+`LC_ALL=C` is required, not cosmetic: in a UTF-8 locale `length()` and `substr()` count characters, so the cap would be a character budget and the file could exceed `MaxLogBytes` for multibyte output. Verified byte-exact on OpenBSD, FreeBSD, `sh`, `bash` and `dash`: a 3-byte cap on `héllo` (2-byte `é`) yields exactly 3 bytes, and a 2-byte cap cuts mid-character rather than rounding up to a character boundary.
+
+`awk` is a new external dependency for the supervisor, alongside the `mkfifo` and `cat` it already uses. It is POSIX-mandated and present on every target (busybox included), and it replaces a `printf` per line with one process per stream.
+
+**Also fixed: `cat` for the unlimited path.** `limit=0` now uses `cat > "$dest"` instead of the per-line `printf`, which had the same `E2BIG` failure. `TestLogCapUnlimitedKeepsAVeryLongLine` pins it.
+
+**Verified shells:** OpenBSD 7.9 (`/bin/sh`, a ksh derivative), FreeBSD 15.1 (`/bin/sh`), plus `sh`, `bash` and `dash` on Linux/macOS. The Go test binary is cross-compiled (`GOOS=openbsd|freebsd go test -c`) and run on the VMs, so the real `sh` and the real code are exercised, not a copied snippet. Not covered: NetBSD, illumos and busybox, none of which were reachable for this run.
+
+Regression tests: `TestLogCapHoldsForOneVeryLongLine` asserts the file is within the cap, non-empty, *and* all of it is the expected byte (a size-only check passed on OpenBSD while the job had produced nothing but an error message — see the next entry); `TestLogCapStillDrainsAfterLimit` pushes 2 MB through a 1 KB cap and fails if the job blocks or loses the stream; `TestLogCapUnlimitedKeepsAVeryLongLine` covers the unlimited path's `E2BIG`; `TestLogCapZeroWritesEverything` pins that 0 still means unlimited; `TestRetainedTailOfCappedStreamKeepsPrefix` asserts a capped stream's retained tail keeps the ordinary line before the long one and ends in the expected fragment. All fail against the previous cap; the unlimited one fails only on OpenBSD, where it is a genuine regression test.
+
+---
+
+### The New Cap Tests Used `head -c`, Which OpenBSD Does Not Have
+
+Worth recording because it is how the `E2BIG` bug hid for a run. The first version of the cap tests generated long lines with `head -c 100000 /dev/zero | tr '\0' 'x'`. `head -c` is a GNU and FreeBSD extension; OpenBSD's `head` has no `-c` and prints its usage text instead. So on OpenBSD the job produced 46 bytes of `usage: head [-count | -n count] [file ...]`, and `TestLogCapHoldsForOneVeryLongLine` **passed** — 46 bytes is under the 1024-byte cap and non-empty, which was all it asserted.
+
+That is the general lesson: a test that only bounds a value cannot tell "the feature worked" from "the generator failed quietly". Both cap tests now assert the *content* (every byte is the expected character), and long lines are generated with `awk` (`awk 'BEGIN{for(i=0;i<n;i++) printf "%c", 120}'`), which is POSIX and gives an exact byte count with no trailing newline. `TestLogCapStillDrainsAfterLimit` failed loudly on OpenBSD rather than passing vacuously, which is what exposed the whole problem.
+
+---
+
+### OpenBSD's Shell Writes "Terminated " to a Killed Job's stderr
+
+Pre-existing, found while running the full backend suite on OpenBSD, and unrelated to the cap: `TestBackgroundJobCancelKeepsRecord` failed 10/10 on unmodified `HEAD`, always with `cursor after terminal = "0:12", want done`. The 12 bytes are `"Terminated \n"`, which OpenBSD's `sh` writes to the job's stderr when its child is killed.
+
+The daemon is behaving as designed. `GetProcessStatus` deliberately does not emit the exit record, or set the cursor to `done`, on a poll that also returned output — one poll returns at most `maxProcessReadBytes`, and marking the stream finished there would drop the rest of a finished job's output. The next poll returns the exit record and `done`. On OpenBSD the kill message makes data and terminal status land on the same poll, which is the normal case there, so the test's assumption held only on platforms whose shell is silent on kill.
+
+**Fix:** the test now polls until the cursor is `done` (new `pollUntilDone` helper) instead of asserting `done` immediately after a terminal status, and reads the exit code from that final poll. This is a test fix, not a behaviour change.
+
+---
+
+### `TestDestroyReportsConflictWhenProvisionWillNotStop` Is Flaky on OpenBSD
+
+Pre-existing and still open. It fails about 2 runs in 3 on OpenBSD with `TempDir RemoveAll cleanup: unlinkat .../job-logs: directory not empty`, and it also fails on unmodified `HEAD`. A background goroutine is still writing job logs into the test's temp directory when the test returns, so `t.TempDir()`'s cleanup races it. Not addressed here: the fix is to make the test wait for that goroutine, which is a separate change from the cap work, and it is recorded so the OpenBSD run is not mistaken for a regression.
+
+---
+
+### A Retained Tail's `ts` Is the Capture Instant, Not the Write Time
+
+Each log record's `ts` is set by `time.Now()` when the daemon *encodes* the line, and the raw stream files carry no timing information at all. While polling that is close to the write time, but `captureJobTail` reads the whole retained tail at one moment, so every record is stamped as it is encoded — microseconds apart, however far apart the lines were really written. A job that printed `early`, slept a second, then printed `late` produces two retained records about **18 µs** apart. The sub-millisecond precision is fabricated: it reads as a write time and is not one.
+
+**Impact:** Low but misleading, and left in place deliberately. Nothing in the daemon consumes `ts` — it is client-facing only — and the stored job record already carries real `StartedAt`/`EndedAt`, which is the correct source for job timing. A consumer that computes durations from a retained tail's `ts` gets 0 and should be using `started_at`/`ended_at` instead.
+
+**Not fixed, and why:** the only way to get true per-line write times is for the supervisor to record them, and the script is deliberately POSIX across busybox, FreeBSD and OpenBSD, none of which give a portable sub-second clock (`date +%N` is a GNU extension). Per-line `date` calls would also fork once per line. The alternatives were all worse than the honest documentation: a parallel timestamped stream is a new on-disk format plus more supervisor complexity for a field no consumer reads, and synthesizing any value would be inventing precision rather than removing it. So the semantics are now documented at each definition (`processLogRecord.TS`, `ProcessStatusResult.Output`, README) and pinned by a test, rather than silently wrong.
+
+Regression test: `TestRetainedTailTimestampsAreCaptureInstantNotWriteTime` runs the `early`/`sleep 1`/`late` job and asserts the two records are less than 100 ms apart, with a message telling whoever adds real timestamps to update the test and the documented limitation. It does not fail against the previous code — the behaviour is unchanged; it exists so the limitation is a recorded decision rather than an accident, and so a future fix cannot pass without confronting it.
+
+---
+
 ### Empty `ref` Silently Clones the Remote's Default Branch
 
 A `prepare` request that named a repository but no ref was passed to `git clone --depth 1 -- <url> <dir>` with no `--branch`, so git checked out the remote's **default branch, whatever it is called** — `main`, `master`, `trunk`, anything.  The request never named that branch, the response never said which one it got, and the agent then committed and pushed from a base branch it had not chosen.  It also made the two "empty ref" meanings collide: "the caller did not care" and "the caller assumed `main`" looked identical to the daemon.

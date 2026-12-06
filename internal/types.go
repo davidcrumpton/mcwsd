@@ -260,7 +260,11 @@ type ProcessStatusResult struct {
 
 	// Output is the same output combined into timestamped JSON-lines
 	// records ({"ts",...,"stream":...,"line":...}), the format the
-	// AI-facing tools read.
+	// AI-facing tools read. Each record's "ts" is when the daemon read the
+	// line, not when the job wrote it — the raw stream carries no timing
+	// information — so records read back from a finished job's retained tail
+	// are all stamped at capture time. Use the job record's started_at and
+	// ended_at for job timing, not "ts".
 	Output string `json:"output,omitempty"`
 
 	// Cursor is an opaque token to pass back on the next status call to
