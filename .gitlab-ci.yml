@@ -13,6 +13,17 @@
 #     2 CPU. No container isolation, so treat it as a shared machine: only
 #     trusted refs run there.
 
+# One pipeline per push, not two. Without this, a push to a branch with an open
+# merge request creates both a branch pipeline and an MR pipeline for the same
+# commit, and the single concurrent runner makes them queue behind each other.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
 stages:
   - verify
   - bsd
