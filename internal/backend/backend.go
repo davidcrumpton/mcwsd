@@ -1211,6 +1211,10 @@ func (b *Backend) Destroy(ctx context.Context, ws *internal.Workspace) error {
 	// hands the tree back untouched.
 	hostDir := b.hostDirFor(wsState.handle, ws.ID)
 	previousOwner := b.adoptWorkspaceHostDir(ctx, wsState.handle, hostDir, ws.ID)
+	// The job directory lives in the runtime's /tmp, which is the host's /tmp
+	// on a process runtime. Drop it while the runtime can still run commands;
+	// a failure here is housekeeping, not a reason to keep the workspace.
+	b.removeWorkspaceJobDir(ctx, wsState.handle, ws.ID)
 	if err := b.provisioner.Destroy(ctx, wsState.handle); err != nil {
 		b.restoreWorkspaceHostDirOwner(ctx, wsState.handle, previousOwner, ws.ID)
 		return fmt.Errorf("failed to remove container: %w", err)

@@ -13,17 +13,41 @@ import (
 
 	"github.com/davidcrumpton/mcwsd/internal"
 	"github.com/davidcrumpton/mcwsd/internal/jobs"
+	"github.com/davidcrumpton/mcwsd/internal/runtime"
 )
 
-// jobRuntimeDir is where background-job state lives inside every runtime: the
-// supervisor script plus one directory per job. /tmp is writable on every
-// supported runtime (Linux containers, FreeBSD jails, OpenBSD VMs) and sits
-// outside the repo, so job files never appear in git status.
+// jobRuntimeDir prefixes the directory that holds one workspace's
+// background-job state: the supervisor script plus one directory per job. /tmp
+// is writable on every supported runtime (Linux containers, FreeBSD jails,
+// OpenBSD VMs) and sits outside the repo, so job files never appear in git
+// status.
 const jobRuntimeDir = "/tmp/.wsd-jobs"
 
-// supervisorPath is the absolute path of the supervisor script inside the
-// runtime.
-const supervisorPath = jobRuntimeDir + "/supervisor.sh"
+// workspaceJobDir returns the job directory for one workspace:
+// /tmp/.wsd-jobs-<workspace-id>.
+//
+// The workspace id is part of the path, not just the job id, because on a
+// runtime whose workspaces are separate Unix accounts (netbsd-account) /tmp is
+// shared between them while each one has its own uid. A single shared directory
+// is created by whichever workspace runs a job first, owned 0755 by that
+// account; the next workspace cannot write into it, and its first background
+// job fails with "permission denied" writing the supervisor script. Keeping one
+// directory per workspace means each is created and owned by the account that
+// uses it, and nothing is renamed over a file another account owns.
+func workspaceJobDir(workspaceID string) string {
+	return jobRuntimeDir + "-" + workspaceID
+}
+
+// supervisorPath returns the absolute path of the supervisor script for a job.
+//
+// It lives inside the job's own directory rather than in a path shared by every
+// job in the workspace: a shared script has to be rewritten on each launch, and
+// replacing a file owned by another account fails even in a world-writable
+// sticky directory. Per-job copies also make the launch's temp-file-then-rename
+// unnecessary, since no other process ever reads this one.
+func supervisorPath(jobDir string) string {
+	return jobDir + "/supervisor.sh"
+}
 
 // jobStartTimeout is how long a job may sit with no pid file before it is
 // treated as failed to start (e.g. the shim could not exec).
@@ -285,7 +309,7 @@ func isTerminalProcessStatus(s internal.ProcessStatus) bool {
 // returns at once instead of waiting for the job. logLimit is the per-stream
 // byte cap handed to the supervisor (0 = unlimited).
 func buildJobLaunchCommand(jobDir, command string, logLimit int64) string {
-	base := fmt.Sprintf("sh %s %s %s", shellQuote(supervisorPath), shellQuote(jobDir), shellQuote(command))
+	base := fmt.Sprintf("sh %s %s %s", shellQuote(supervisorPath(jobDir)), shellQuote(jobDir), shellQuote(command))
 	return fmt.Sprintf(`mkdir -p %s
 : > %s
 if command -v setsid >/dev/null 2>&1; then
@@ -293,7 +317,7 @@ if command -v setsid >/dev/null 2>&1; then
 else
   nohup %s 0 %d </dev/null >/dev/null 2>&1 &
 fi
-exit 0`, shellQuote(jobRuntimeDir), shellQuote(jobDir+"/"+jobLaunchedMarker), base, logLimit, base, logLimit)
+exit 0`, shellQuote(jobDir), shellQuote(jobDir+"/"+jobLaunchedMarker), base, logLimit, base, logLimit)
 }
 
 // jobLaunchedMarker is written by the launch command before it backgrounds the
@@ -901,7 +925,7 @@ func (b *Backend) startJob(ctx context.Context, ws *internal.Workspace, req inte
 	if err != nil {
 		return nil, err
 	}
-	jobDir := jobRuntimeDir + "/" + pid
+	jobDir := workspaceJobDir(ws.ID) + "/" + pid
 	key := processKey(ws.ID, pid)
 	transport := wsState.handle.Transport
 
@@ -975,18 +999,14 @@ func (b *Backend) startJob(ctx context.Context, ws *internal.Workspace, req inte
 		return nil, cause
 	}
 
-	// Create the job directory and install the supervisor script atomically
-	// (write a per-launch temp file, then rename over the shared path). A
-	// truncating in-place write could otherwise be observed half-written by a
-	// concurrent foreground exec in the same workspace.
+	// Create the job directory and write the supervisor script into it. Both
+	// paths are private to this job, so no other workspace (and no concurrent
+	// exec in this one) can observe a half-written script: nothing is shared,
+	// and nothing is renamed over a file another account owns.
 	if _, err := transport.Exec(ctx, []string{"sh", "-c", "mkdir -p " + shellQuote(jobDir)}, wsState.handle.WorkDir, nil); err != nil {
 		return abort(fmt.Errorf("failed to create job directory: %w", err), false)
 	}
-	supervisorTmp := supervisorPath + "." + pid + ".tmp"
-	if err := transport.WriteFile(ctx, supervisorTmp, []byte(jobSupervisorScript), 0755); err != nil {
-		return abort(fmt.Errorf("failed to install job supervisor: %w", err), false)
-	}
-	if _, err := transport.Exec(ctx, []string{"sh", "-c", "mv -f " + shellQuote(supervisorTmp) + " " + shellQuote(supervisorPath)}, wsState.handle.WorkDir, nil); err != nil {
+	if err := transport.WriteFile(ctx, supervisorPath(jobDir), []byte(jobSupervisorScript), 0755); err != nil {
 		return abort(fmt.Errorf("failed to install job supervisor: %w", err), false)
 	}
 
@@ -1657,7 +1677,7 @@ func (b *Backend) RecoverJobs(ctx context.Context) {
 		proc := &managedProcess{
 			id:          e.ID,
 			workspaceID: e.WorkspaceID,
-			jobDir:      jobRuntimeDir + "/" + e.ID,
+			jobDir:      workspaceJobDir(e.WorkspaceID) + "/" + e.ID,
 			command:     e.Command,
 			status:      e.Status,
 			exitCode:    e.ExitCode,
@@ -1835,6 +1855,34 @@ func (b *Backend) interruptJobsForWorkspace(workspaceID string, now time.Time) {
 		if err := b.jobStore.Put(e); err != nil {
 			logger.Warn("interrupt_job_failed", "job_id", e.ID, "error", err)
 		}
+	}
+}
+
+// removeWorkspaceJobDir deletes a workspace's background-job directory from
+// inside the runtime. Callers run it while the runtime is still alive, before
+// the teardown that makes exec impossible.
+//
+// It matters most where the workspace's /tmp is the host's: a process runtime
+// whose workspaces are Unix accounts (netbsd-account) leaves /tmp/.wsd-jobs-<id>
+// behind after the account is deleted, owned by a uid that no longer exists.
+// The next workspace is unaffected (its directory is its own), so this is
+// housekeeping rather than correctness — which is why a failure is logged and
+// ignored instead of failing the destroy.
+func (b *Backend) removeWorkspaceJobDir(ctx context.Context, handle *runtime.RuntimeHandle, workspaceID string) {
+	if handle == nil || handle.Transport == nil {
+		return
+	}
+	dir := workspaceJobDir(workspaceID)
+	rmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	res, err := handle.Transport.Exec(rmCtx, []string{"sh", "-c", "rm -rf " + shellQuote(dir)}, "", nil)
+	if err != nil {
+		logger.Warn("job_dir_remove_failed", "workspace_id", workspaceID, "dir", dir, "error", err)
+		return
+	}
+	if res.ExitCode != 0 {
+		logger.Warn("job_dir_remove_failed", "workspace_id", workspaceID, "dir", dir,
+			"exit_code", res.ExitCode, "stderr", strings.TrimSpace(res.Stderr))
 	}
 }
 

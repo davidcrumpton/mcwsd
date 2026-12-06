@@ -597,7 +597,8 @@ func TestExitLogRecord(t *testing.T) {
 }
 
 func TestBuildJobLaunchCommand(t *testing.T) {
-	cmd := buildJobLaunchCommand("/tmp/.wsd-jobs/proc-abc", `echo "hello; rm -rf /"`, 4096)
+	jobDir := "/tmp/.wsd-jobs-ws-abc/proc-abc"
+	cmd := buildJobLaunchCommand(jobDir, `echo "hello; rm -rf /"`, 4096)
 
 	// Must detach (setsid preferred, nohup fallback) and return immediately.
 	for _, want := range []string{"setsid", "nohup", "exit 0", "</dev/null", ">/dev/null", " 2>&1 &"} {
@@ -606,10 +607,10 @@ func TestBuildJobLaunchCommand(t *testing.T) {
 		}
 	}
 	// The job directory and supervisor path must be referenced.
-	if !strings.Contains(cmd, "/tmp/.wsd-jobs/proc-abc") {
+	if !strings.Contains(cmd, jobDir) {
 		t.Errorf("launch command missing job dir:\n%s", cmd)
 	}
-	if !strings.Contains(cmd, supervisorPath) {
+	if !strings.Contains(cmd, supervisorPath(jobDir)) {
 		t.Errorf("launch command missing supervisor path:\n%s", cmd)
 	}
 	// The user command and the detached flag must be passed through as
@@ -807,13 +808,82 @@ func TestJobLogCap(t *testing.T) {
 	// line of overshoot, since the reader stops after the line that crosses
 	// the limit).
 	ft := b.workspaces["ws-test"].handle.Transport.(*localTransport)
-	raw := filepath.Join(ft.root, info.ID, "stdout")
+	raw := filepath.Join(ft.rewrite(workspaceJobDir(ws.ID)), info.ID, "stdout")
 	st, err := os.Stat(raw)
 	if err != nil {
 		t.Fatalf("stat capped stdout: %v", err)
 	}
 	if st.Size() > limit+64 {
 		t.Fatalf("capped stdout is %d bytes, want <= %d", st.Size(), limit+64)
+	}
+}
+
+// One workspace's job state must not be reachable from another workspace's
+// writes. On netbsd-account each workspace is a separate Unix account sharing
+// one /tmp, so a directory created by workspace A is writable by A only: a
+// single shared job directory made every later workspace's first background job
+// fail with "permission denied" while it installed the supervisor script.
+//
+// The test models that by making workspace A's job directory read-only, which
+// is what another account's directory looks like, and then starting a job in
+// workspace B. It passes only while the two workspaces have separate paths.
+func TestJobStateIsPerWorkspace(t *testing.T) {
+	b, wsA := newJobTestBackendWithStore(t, jobs.Limits{})
+	ctx := context.Background()
+	ft := b.workspaces[wsA.ID].handle.Transport.(*localTransport)
+
+	// A second workspace in the same runtime: same transport, same /tmp.
+	wsB := &internal.Workspace{ID: "ws-other", WorkDir: wsA.WorkDir}
+	b.mu.Lock()
+	b.workspaces[wsB.ID] = &workspaceState{
+		workspace: wsB,
+		handle: &runtime.RuntimeHandle{
+			OS:        runtime.OSLinux,
+			Isolation: runtime.IsolationContainer,
+			WorkDir:   wsA.WorkDir,
+			Transport: ft,
+		},
+		secrets: map[string]int{},
+	}
+	b.mu.Unlock()
+
+	// Workspace A runs a job, leaving its directory behind owned by A.
+	infoA, err := b.StartProcess(ctx, wsA, internal.StartProcessRequest{Command: "printf 'a\\n'"})
+	if err != nil {
+		t.Fatalf("workspace A StartProcess: %v", err)
+	}
+	if status, _, out := pollUntilDone(t, b, wsA, infoA.ID, ""); status != internal.ProcessSucceeded {
+		t.Fatalf("workspace A job status = %q, want succeeded (output %q)", status, out)
+	}
+
+	// The supervisor must live in the job's own directory, not in a path the
+	// two workspaces would both rewrite.
+	dirA := ft.rewrite(workspaceJobDir(wsA.ID))
+	if _, err := os.Stat(filepath.Join(dirA, infoA.ID, "supervisor.sh")); err != nil {
+		t.Fatalf("supervisor not inside the job directory: %v", err)
+	}
+
+	// Make A's directory unwritable, as it is to a different uid, then run a
+	// job in B: it must not need to write anything inside A's tree.
+	if err := os.Chmod(dirA, 0o555); err != nil {
+		t.Fatalf("chmod %s: %v", dirA, err)
+	}
+	defer os.Chmod(dirA, 0o755)
+
+	infoB, err := b.StartProcess(ctx, wsB, internal.StartProcessRequest{Command: "printf 'b\\n'"})
+	if err != nil {
+		t.Fatalf("workspace B StartProcess: %v", err)
+	}
+	status, code, out := pollUntilDone(t, b, wsB, infoB.ID, "")
+	if status != internal.ProcessSucceeded || code != 0 || !strings.Contains(out, "b") {
+		t.Fatalf("workspace B job = %q exit %d output %q, want succeeded with %q",
+			status, code, out, "b")
+	}
+
+	// Stated directly as well, so a change that collapses the paths again
+	// fails on the invariant instead of on a confusing job error.
+	if workspaceJobDir(wsA.ID) == workspaceJobDir(wsB.ID) {
+		t.Fatalf("both workspaces share job dir %q", workspaceJobDir(wsA.ID))
 	}
 }
 
@@ -1060,7 +1130,7 @@ func TestUnpolledFinishedJobFinalizedSucceeded(t *testing.T) {
 	// in-memory status never leaves "queued"/"running".
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(ft.root, info.ID, "exit_code")); err == nil {
+		if _, err := os.Stat(filepath.Join(ft.rewrite(workspaceJobDir(ws.ID)), info.ID, "exit_code")); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -1395,7 +1465,7 @@ func TestLostLaunchReplyKillsTheSupervisor(t *testing.T) {
 	}
 
 	// The supervisor recorded the child's pid before it was signalled.
-	pidPath := filepath.Join(ft.root, id, "pid")
+	pidPath := filepath.Join(ft.rewrite(workspaceJobDir(ws.ID)), id, "pid")
 	var pid string
 	for i := 0; i < 100; i++ {
 		if data, err := os.ReadFile(pidPath); err == nil {
@@ -1921,7 +1991,7 @@ func TestCancelWithFailedProbeDoesNotDestroyCompletedResult(t *testing.T) {
 	}
 
 	// Wait for the supervisor to record its exit code, without reconciling.
-	jobDir := jobRuntimeDir + "/" + info.ID
+	jobDir := workspaceJobDir(ws.ID) + "/" + info.ID
 	waitUntil(t, 15*time.Second, "job never finished", func() bool {
 		return b.jobStateFileExists(context.Background(), b.workspaces["ws-test"], jobDir, "exit_code")
 	})
@@ -1967,7 +2037,7 @@ func TestCancelWithUnreadableRuntimeStillKillsAndRecordsFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startJob: %v", err)
 	}
-	jobDir := jobRuntimeDir + "/" + info.ID
+	jobDir := workspaceJobDir(ws.ID) + "/" + info.ID
 	waitUntil(t, 15*time.Second, "job never recorded its pid", func() bool {
 		return b.jobStateFileExists(context.Background(), b.workspaces["ws-test"], jobDir, "pid")
 	})
