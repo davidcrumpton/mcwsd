@@ -1,0 +1,274 @@
+# GitLab is the gate; GitHub is the shop window.
+#
+# A push to github.com/davidcrumpton/mcwsd is public and, in practice,
+# permanent -- history, tags and release assets are all hard to walk back. So
+# the decision to publish belongs behind a gate that runs *before* the push.
+# GitHub Actions cannot be that gate: it fires after the code is already
+# public. This file is the gate.
+#
+# Runner facts below were probed, not assumed (pipeline 1995):
+#   * Linux group runner  -- docker executor, bare alpine default image, 4 CPU.
+#     Every job must bring its own image; nothing is preinstalled.
+#   * OpenBSD runner      -- SHELL executor, go1.27.1, clang 22, python 3.14,
+#     2 CPU. No container isolation, so treat it as a shared machine: only
+#     trusted refs run there.
+
+# One pipeline per push, not two. Without this, a push to a branch with an open
+# merge request creates both a branch pipeline and an MR pipeline for the same
+# commit, and the single concurrent runner makes them queue behind each other.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - verify
+  - build
+  - release
+
+variables:
+  # Keep in step with the `go` directive in go.mod: that is the oldest
+  # toolchain we claim to support, so it is the one that must stay green.
+  GO_IMAGE: golang:1.25
+  GIT_DEPTH: "20"
+  # Both must be inside the project dir or the runner will not cache them.
+  GOMODCACHE: "$CI_PROJECT_DIR/.cache/gomod"
+  GOCACHE: "$CI_PROJECT_DIR/.cache/gobuild"
+
+default:
+  # Only the Linux runner carries this tag. OpenBSD jobs override it.
+  tags: [docker]
+  # Only the module cache. The build cache (.cache/gobuild) is ~12k files and
+  # cost two minutes to archive in each job; with one concurrent job and a
+  # different image per stage there is nothing for it to reuse.
+  cache:
+    - key:
+        files: [go.sum]
+      paths: [.cache/gomod]
+  interruptible: true
+
+# ---------------------------------------------------------------------------
+# verify -- fast, hermetic, runs on every branch and MR
+# ---------------------------------------------------------------------------
+
+fmt:
+  stage: verify
+  image: $GO_IMAGE
+  script:
+    - out="$(gofmt -l cmd internal pkg tools)"
+    - |
+      if [ -n "$out" ]; then
+        echo "These files are not gofmt'd:"
+        echo "$out"
+        exit 1
+      fi
+    - echo "gofmt clean"
+
+vet:
+  stage: verify
+  image: $GO_IMAGE
+  script:
+    - go vet ./...
+    # Type-check the whole tree -- test files included -- for every OS we ship
+    # or document. This is what catches a _freebsd.go that only breaks on
+    # freebsd, and it costs seconds instead of a VM per platform. GitHub's
+    # matrix only *builds* these targets; it never type-checks their tests.
+    - |
+      for os in linux darwin freebsd openbsd netbsd windows; do
+        echo "--- GOOS=$os ---"
+        GOOS=$os GOARCH=amd64 CGO_ENABLED=0 go vet ./... || exit 1
+      done
+
+test:
+  stage: verify
+  image: $GO_IMAGE
+  script:
+    - go test -race -covermode=atomic -coverprofile=coverage.out ./...
+    - go tool cover -func=coverage.out | tail -1
+  coverage: '/total:\s+\(statements\)\s+(\d+\.\d+)%/'
+  artifacts:
+    when: always
+    paths: [coverage.out]
+    expire_in: 1 week
+
+lint:
+  stage: verify
+  # Same pin as .github/workflows/ci.yml: .golangci.yml declares version "2",
+  # and a linter upgrade should not be able to break the build on its own
+  # schedule.
+  image: golangci/golangci-lint:v2.15.0
+  script:
+    - golangci-lint run --timeout=5m ./...
+
+govulncheck:
+  stage: verify
+  # Not $GO_IMAGE: golang.org/x/vuln needs Go >= 1.26, and the golang images set
+  # GOTOOLCHAIN=local so it cannot fetch a newer one for itself. The scanner
+  # version is pinned for the same reason golangci-lint is -- `@latest` broke
+  # this job on the first run by outgrowing the toolchain.
+  image: golang:1.27
+  script:
+    - go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+    - govulncheck ./...
+  # GitLab Free has no dependency scanning (that is Ultimate), so this stands
+  # in for it. Advisory, not blocking: a fresh CVE in the standard library
+  # must not stop an unrelated security fix from shipping. Tighten to blocking
+  # once the x/text bump below lands and the tree is known clean.
+  #
+  # As written this already earned its keep: it reports GO-2026-5970
+  # (golang.org/x/text infinite loop, reachable from internal/script via goja),
+  # fixed by bumping x/text v0.37.0 -> v0.39.0.
+  allow_failure: true
+
+python:
+  stage: verify
+  # Matches the interpreter on the OpenBSD runner (3.14.9) and the repo venv.
+  image: python:3.14-slim
+  script:
+    - pip install --quiet requests pydantic
+    # unittest writes its summary to *stderr*, so both streams must be
+    # captured or the skip check below reads a file with no summary in it.
+    # The exit code is kept rather than piped away: `| tee` would report tee's.
+    - rc=0; python -m tests > /tmp/tests.out 2>&1 || rc=$?; cat /tmp/tests.out; test $rc -eq 0
+    # The live tests skip themselves only while LIVE_BASE_URL and LIVE_TOKEN are
+    # unset. If someone adds them as CI variables, those tests would start
+    # driving a real daemon from a pipeline -- fail loudly instead.
+    - |
+      if ! grep -qE 'skipped=[1-9]' /tmp/tests.out; then
+        echo "Live tests did not skip. Refusing to run against a real daemon from CI."
+        exit 1
+      fi
+
+# ---------------------------------------------------------------------------
+# bsd -- native verification on a real BSD
+# ---------------------------------------------------------------------------
+# Not a shipped target (goreleaser builds linux/darwin/freebsd/windows), but it
+# is the only real BSD we have, and it exercises the _unix files -- signals,
+# tty, queue reader -- against BSD syscall semantics rather than Linux ones.
+
+bsd-test:
+  # Same stage as the Linux checks on purpose: it runs on a *different* runner,
+  # so putting it in its own later stage only made it wait for Linux to finish
+  # before starting.
+  stage: verify
+  tags: [openbsd] # shell executor: no image, no isolation
+  variables:
+    # This runner is a SHELL executor with a persistent build directory, unlike
+    # the Docker one which starts clean each job. Go marks module-cache
+    # directories read-only, so a GOMODCACHE under $CI_PROJECT_DIR leaves a tree
+    # the *next* job cannot delete: `git clean -ffdx` fails with
+    # "Permission denied" and the job dies in get_sources before running
+    # anything. Keep it outside the project, where it also stays warm.
+    GIT_CLEAN_FLAGS: "-ffdx -e .cache"
+  # No cache entry to restore: the module cache above persists by itself.
+  cache: []
+  script:
+    # Set here, not in `variables:` -- GitLab expands only CI variables there,
+    # so $HOME would expand to nothing and GOMODCACHE would become
+    # "/go/pkg/mod", failing with "mkdir /go: permission denied".
+    - export GOMODCACHE="$HOME/go/pkg/mod"
+    # One-time migration for hosts already carrying a read-only .cache from an
+    # earlier run of this pipeline.
+    - chmod -R u+w .cache 2>/dev/null || true
+    - rm -rf .cache 2>/dev/null || true
+    - echo "GOMODCACHE=$GOMODCACHE"
+    - go version
+    - go build ./...
+    - go vet ./...
+    - go test ./...
+  rules:
+    # This repo is private and merge requests come from its maintainers, so MRs
+    # are trusted refs. Keep it that way: a shell executor has no sandbox, and
+    # an MR from an untrusted fork would be running arbitrary code on that host.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# ---------------------------------------------------------------------------
+# build -- prove the release config before a tag exists
+# ---------------------------------------------------------------------------
+
+release-check:
+  stage: build
+  # Full history: the changelog is generated from it.
+  variables:
+    GIT_DEPTH: "0"
+  # The goreleaser image's ENTRYPOINT *is* goreleaser, so without this override
+  # GitLab's `sh -c '<script>'` becomes `goreleaser sh -c ...` and dies with
+  # "unknown shorthand flag: 'c' in -c".
+  image:
+    name: goreleaser/goreleaser:v2.20.5
+    entrypoint: [""]
+  script:
+    # Publishing, SBOMs and signing are disabled so this needs no credentials.
+    # It still parses every pipe and renders the archive, package, formula and
+    # manifest templates -- the failure mode that would otherwise surface only
+    # after a public tag.
+    - goreleaser release --snapshot --clean --skip=publish,sbom,sign
+  artifacts:
+    # NOT dist/ itself: the whole tree is ~40 binaries and the coordinator
+    # rejects the upload with 413 Request Entity Too Large, which fails a job
+    # whose build actually succeeded. These two files are the proof that every
+    # template rendered and every target built.
+    paths:
+      - dist/artifacts.json
+      - dist/checksums.txt
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Four minutes of snapshot building is only worth spending on an MR when
+    # the MR could actually have broken the release config.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - .goreleaser.yaml
+        - .gitlab-ci.yml
+        - go.mod
+        - go.sum
+
+# ---------------------------------------------------------------------------
+# release -- the one irreversible step, and it is manual
+# ---------------------------------------------------------------------------
+
+publish-github:
+  stage: release
+  image: alpine:3.21
+  variables:
+    # A shallow clone cannot be pushed to GitHub ("shallow update not
+    # allowed"), and we push a specific commit, so take the whole history.
+    GIT_DEPTH: "0"
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: manual
+  environment:
+    name: github/$CI_COMMIT_TAG
+  script:
+    - apk add --no-cache git openssh-client
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    - cp "$GITHUB_DEPLOY_KEY" ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+    - ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+    - git config user.name "GitLab CI"
+    - git config user.email "ci@crumpton.org"
+    - git remote add github git@github.com:davidcrumpton/mcwsd.git
+    # Push the exact commit this pipeline verified, not "whatever main is by
+    # now" -- otherwise the gate would be attesting to something else.
+    - git push github "$CI_COMMIT_SHA:refs/heads/main"
+    - git push github "refs/tags/$CI_COMMIT_TAG"
+    - echo "Published $CI_COMMIT_TAG. .github/workflows/release.yml now builds and signs the release."
+
+# ---------------------------------------------------------------------------
+# scheduled -- catches drift that a code change did not cause
+# ---------------------------------------------------------------------------
+
+nightly-newest-go:
+  stage: verify
+  image: golang:1.27
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - go version
+    - go vet ./...
+    - go test ./...
