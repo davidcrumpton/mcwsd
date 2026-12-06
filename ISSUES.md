@@ -225,6 +225,49 @@ This should probably run backgrounded like exec and provision so the user can co
 
 **Proposed fix:** Run commit and PR creation asynchronously with status updates and clear error reporting so users can continue working while the job completes.
 
+### `commit_and_pr` commits macOS AppleDouble files (`._*`)
+
+**Priority: Low.** Reported as Medium, downgraded on review: this is repository hygiene, not a daemon defect. A repository that carries a `.gitignore` covering macOS sidecars is unaffected, and supplying that ignore is the repo owner's job — mcwsd only clones repositories, it does not create them.
+
+Found on 2026-12-05 by the first end-to-end `commit_and_pr` smoke test on this host (Apple container runtime, `--git-auth-mode=ssh`, Gitea). The test wrote one file, `SMOKE.md`, and the resulting PR changed three:
+
+```text
+._.git       +0/-0      (Bin 0 -> 163 bytes)
+._README.md  +0/-0      (Bin 0 -> 163 bytes)
+SMOKE.md     +4/-0
+```
+
+The throwaway repo had no `.gitignore`, so nothing filtered them.
+
+**Cause, for the record.** The host-side clone is clean (**0** `._*` files) and so is the archive — `tar -cf` of that tree, exactly what `createTarArchive` runs (`internal/script/transport.go:399`), adds **0** `._` entries. What it carries is 47 pax xattr headers (`SCHILY.xattr.com.apple.provenance`), and extraction writes those back as sidecars. The commit step is a bare `git add -A` at `internal/backend/backend.go:1037`, with no filter anywhere in the tree.
+
+**Recommended fix: `.gitignore` in the repository.** The standard macOS block:
+
+```gitignore
+# macOS
+._*
+.DS_Store
+```
+
+That resolves the visible symptom completely. **Verified through the daemon**, not just reasoned about: a second workspace on the same repo added `.gitignore` and `NOTES.md`, and `commit_and_pr` produced PR #2 with exactly two files — `.gitignore` and `NOTES.md` — and no `._*` anywhere in the diff.
+
+One nuance: the sidecars are still *written* into the workspace (2 on disk in that run, `find . -name '._*'`); `.gitignore` only stops them being tracked. Harmless, since nothing else reads them.
+
+**One caveat, noted once and not argued.** A `.gitignore` cannot reach inside `.git/`, and the workspace showed the pack index getting a sidecar too:
+
+```text
+error: index file .git/objects/pack/._pack-*.idx is too small
+```
+
+Git printed this and carried on — exit status was 0 and the commit succeeded — so the practical effect appears to be a harmless warning. Worth remembering only if a pack index ever fails to read.
+
+**Optional, if defence in depth is ever wanted** (not planned):
+
+- Stage with exclusions: `git add -A -- . ':(exclude,glob)**/._*' ':(exclude,glob)._*'`. Both patterns are needed; the `glob` form misses root-level files. Verified on a tree with `._rootjunk`, `sub/._nestedjunk`, `real.txt`, `sub/real2.txt`: real files staged, sidecars not.
+- Drop the xattrs from the archive. `COPYFILE_DISABLE=1` is the obvious guess and is **not** sufficient — measured, it keeps all 47 keys and only strips their values. `tar --no-xattrs` gives 0, but it is a bsdtar long option that GNU tar rejects, and `transport.go:211` already notes "OpenBSD's base tar has no long options at all", so it would have to be selected per tar flavour.
+
+**Evidence left in place:** `https://git.crumpton.org/bear/mcwsd-smoke/pulls/1` (throwaway repo, safe to delete).
+
 ### Platform Features
 
 The daemon should probably compile in the options it needs specifically for the platform it is running on.  This would reduce the complexity of the codebase and make it easier to maintain.  For example, if the daemon is running on OpenBSD, it should only include the VMD provisioner and related features, while excluding FreeBSD-specific code.
@@ -448,7 +491,7 @@ Consequently `commit_and_pr` clones over SSH, writes and commits, pushes the bra
 
 ### `git.crumpton.org`: clone failure attributed to an inactive owner — retracted
 
-**Status: the diagnosis was wrong, and the symptom is no longer reproducible.** Kept as the record of a reasoning error, because the bad inference is the interesting part.
+**Status: closed — the diagnosis was wrong. Resolved 2026-12-05 by an authenticated read, which is the check the original analysis should have run first.** Kept as the record of a reasoning error, because the bad inference is the interesting part.
 
 The original claim was that `bear` had never been activated, on this evidence:
 
@@ -473,10 +516,51 @@ The curls were unauthenticated, so `active:false` was a serialization default, n
 
 **The account is in fact active.** `git ls-remote git@git.crumpton.org:bear/shapes.git` succeeds, and every git-over-SSH command passes `ServCommand`'s `if !user.IsActive || user.ProhibitLogin` (→ `Your account is disabled.`) before it reaches the owner check that produces `Repository cannot be accessed, the owner is inactive.` Both checks are in the same function, so a successful clone disproves inactivity. All 12 repos under `bear` clone over SSH from this host today.
 
-`serv.go` does contain the quoted check, at the wording given (`routers/private/serv.go:151`, and the same in `routers/web/repo/githttp.go:104`), so that part was right — but it is not the only thing that can produce a clone failure, and it is not firing now. What produced the original message is undetermined: either the account was inactive then and has since been activated, or the failing request resolved to a different owner (no organisations exist on the instance, so a deploy key or a since-deleted owner is the remaining candidate).
+`serv.go` does contain the quoted check, at the wording given (`routers/private/serv.go:151`, and the same in `routers/web/repo/githttp.go:104`), so that part was right — but it is not the only thing that can produce a clone failure, and it is not firing now.
 
-**Impact:** None at present — clones work.
+**The authenticated read settles it.** With a real credential (`gt auth login`, then `gt auth token`) the self record is:
 
-**If it recurs,** check these in order, none of which has been run: (1) the Gitea server log for the failing SSH attempt — it names the check that fired, the resolved user and the key; (2) `curl -H "Authorization: token $TOKEN" .../api/v1/user` with a **valid** token, which returns the real `active`/`last_login` because a user is `authed` against themselves; (3) `ssh -T git@git.crumpton.org`, which greets by the account the key maps to.
+```text
+SELF: {"login":"bear","is_admin":false,"active":true,
+       "last_login":"2026-12-06T00:46:14Z","prohibit_login":false,
+       "restricted":false,"email":"bear@crumpton.org"}
+```
 
-**Separate, verified finding:** `MCWSD_FORGEJO_TOKEN` in `~/.config/mcwsd/forge.env` is rejected — `HTTP 401 {"message":"invalid username, password or token"}`. This does not affect cloning (that path is SSH), but it would make `commit_and_pr` refuse to push, since the daemon checks the credential before touching the remote (see the `forge.CheckAccess` entry above). Replace the token, or delete the line if this host is not meant to push.
+`active: true`, `prohibit_login: false`, real email, and `last_login` set 29 seconds after the login that produced the token. The account is active and always was; nothing was ever waiting on an activation email.
+
+The two gates are visible in a single response — reading `dcrumpton` with the same credential, where `bear` is neither self nor admin:
+
+| field | `bear` as self | `dcrumpton` as `bear` | gate |
+|---|---|---|---|
+| `email` | `bear@crumpton.org` | `crumptondavid@icloud.com` (real) | `signed` |
+| `active` | `true` | `false` | `authed` |
+| `last_login` | `2026-12-06T00:46:14Z` | `0001-01-01` | `authed` |
+
+One response, some fields populated and others zeroed, because they sit behind different conditions. That is precisely the trap the original analysis fell into.
+
+**What actually produced the original message is still unknown** — no server log was ever read. Since the account was never inactive, the owner-inactivity check is not a candidate, and the remaining explanation is that the failing request resolved to a different owner than assumed (no organisations exist on the instance, so a deploy key or a since-deleted owner). If it recurs, read the Gitea server log: it names the check that fired, the resolved user and the key.
+
+**Impact:** None. Clones work; the account is active.
+
+**Lesson, recorded because it cost real time:** when an API field is the evidence, first establish that the caller is entitled to see it. `curl -H "Authorization: token $TOKEN" .../api/v1/user` with a valid credential is one command and returns the true `active`/`last_login`, because a user is `authed` against themselves. An unauthenticated response is not weaker evidence about a user — it is no evidence at all.
+
+**Separate finding — `forge.env` on this host, resolved.** Originally recorded as "`MCWSD_FORGEJO_TOKEN` is rejected (401), so the daemon cannot push". That conclusion was wrong as well, and for the same root cause: **there are two forge instances, and the file paired a token with the wrong one.**
+
+| instance | software | variable | authenticates as |
+|---|---|---|---|
+| `forge.crumpton.org` | Forgejo 17.0.2 | `MCWSD_FORGEJO_TOKEN` (`18ac7189…`) | `mcwsd` ✅ |
+| `git.crumpton.org` | Gitea 28.2.0 | `MCWSD_GITEA_TOKEN` (`05289139…`) | `bear` ✅ |
+
+Both tokens are valid — `GET /api/v1/user` returns 200 on their own instances, which is exactly the probe `forge.CheckAccess` makes. The 401 came from sending the **Forgejo** token to the **Gitea** host, whose token line was commented out in the copied file. Neither token was ever dead.
+
+Four distinct faults were stacked on top of each other, and fixing any one alone would not have helped:
+
+1. **Wrong pairing.** The active token belonged to `forge.crumpton.org`; the repos live on `git.crumpton.org`.
+2. **Missing API bases.** The copied file had no `MCWSD_FORGEJO_API_BASE` / `MCWSD_GITEA_API_BASE`, so even a correct token had nowhere to be sent (`CheckAccess` builds `<apiBase>/user`).
+3. **Nothing loaded the file.** `ps eww` on the running daemon showed no `MCWSD_GITEA_*` or `MCWSD_FORGEJO_*` variables at all. `forge.env` is not read by the daemon — it must be sourced by whatever starts it (`set -a; . ~/.config/mcwsd/forge.env; set +a`).
+4. **The daemon was forgeless.** It ran without `--git-auth-mode`, and `main.go:600` rejects any forge option supplied without it, so the token could not have been consulted. Separately, `--forge-type` defaults to **gitlab**, which is wrong for both instances.
+
+`forge.env` is now rewritten with both instances, their API bases, and `MCWSD_GIT_FORGE_TYPE=gitea`, and both pairings verified with the `/api/v1/user` probe. **Still required:** the daemon must be restarted with `--git-auth-mode=ssh` (SSH already authenticates as `bear`, and a PR still needs the API token) and with the file sourced. Until then the running daemon remains in forgeless mode.
+
+**Hygiene note:** while diagnosing this, both tokens were printed in full to the session transcript (`od -c` of the file, and a masked-`awk` that only masked values over 20 chars on the second pass). If that transcript is retained or shared, rotate both tokens.
+
