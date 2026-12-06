@@ -26,7 +26,6 @@ workflow:
 
 stages:
   - verify
-  - bsd
   - build
   - release
 
@@ -151,7 +150,10 @@ python:
 # tty, queue reader -- against BSD syscall semantics rather than Linux ones.
 
 bsd-test:
-  stage: bsd
+  # Same stage as the Linux checks on purpose: it runs on a *different* runner,
+  # so putting it in its own later stage only made it wait for Linux to finish
+  # before starting.
+  stage: verify
   tags: [openbsd] # shell executor: no image, no isolation
   script:
     - go version
@@ -159,8 +161,10 @@ bsd-test:
     - go vet ./...
     - go test ./...
   rules:
-    # Only trusted refs. A shell executor has no sandbox, so an arbitrary MR
-    # branch should not get to run code on that host.
+    # This repo is private and merge requests come from its maintainers, so MRs
+    # are trusted refs. Keep it that way: a shell executor has no sandbox, and
+    # an MR from an untrusted fork would be running arbitrary code on that host.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
 
