@@ -31,12 +31,13 @@ variables:
 default:
   # Only the Linux runner carries this tag. OpenBSD jobs override it.
   tags: [docker]
+  # Only the module cache. The build cache (.cache/gobuild) is ~12k files and
+  # cost two minutes to archive in each job; with one concurrent job and a
+  # different image per stage there is nothing for it to reuse.
   cache:
     - key:
         files: [go.sum]
       paths: [.cache/gomod]
-    - key: "$CI_JOB_NAME"
-      paths: [.cache/gobuild]
   interruptible: true
 
 # ---------------------------------------------------------------------------
@@ -174,8 +175,25 @@ release-check:
     # after a public tag.
     - goreleaser release --snapshot --clean --skip=publish,sbom,sign
   artifacts:
-    paths: [dist/]
+    # NOT dist/ itself: the whole tree is ~40 binaries and the coordinator
+    # rejects the upload with 413 Request Entity Too Large, which fails a job
+    # whose build actually succeeded. These two files are the proof that every
+    # template rendered and every target built.
+    paths:
+      - dist/artifacts.json
+      - dist/checksums.txt
     expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Four minutes of snapshot building is only worth spending on an MR when
+    # the MR could actually have broken the release config.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - .goreleaser.yaml
+        - .gitlab-ci.yml
+        - go.mod
+        - go.sum
 
 # ---------------------------------------------------------------------------
 # release -- the one irreversible step, and it is manual
