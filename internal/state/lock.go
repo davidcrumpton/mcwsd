@@ -66,8 +66,8 @@ func AcquirePIDLock(path string) (*PIDLock, error) {
 			return nil, fmt.Errorf("%w (lock %s is unreadable: %v)", ErrLocked, path, readErr)
 		}
 		content := strings.TrimSpace(string(data))
-		switch {
-		case content == "":
+		switch content {
+		case "":
 			// Created but never written: the previous owner crashed between
 			// the O_EXCL create above and its pid write. Safe to reclaim —
 			// otherwise a crash would leave the daemon permanently unstartable.

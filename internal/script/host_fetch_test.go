@@ -109,8 +109,7 @@ func TestFetchRejectsRedirectOffAllowList(t *testing.T) {
 	}))
 	defer other.Close()
 
-	var allowed *httptest.Server
-	allowed = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	allowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, other.URL+"/base.txz", http.StatusFound)
 	}))
 	defer allowed.Close()
