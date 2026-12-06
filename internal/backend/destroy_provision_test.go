@@ -351,3 +351,42 @@ func TestDestroyWithNoProvisionInFlightIsUnaffected(t *testing.T) {
 		t.Fatalf("workspaces left after destroy: %d", len(b.workspaces))
 	}
 }
+
+// TestDestroyProvisionGraceOutlastsRollback pins the sizing rule for the
+// destroy grace period. Cancelling a pipeline does not stop it instantly: the
+// interrupt has to reach the plugin and the plugin has to unwind, which
+// rollbackProvision budgets provisionRollbackBudget for. A grace shorter than
+// that budget would answer 409 during an ordinary, healthy rollback, so the
+// default must leave room beyond it. The original value (30s) violated this.
+func TestDestroyProvisionGraceOutlastsRollback(t *testing.T) {
+	if defaultDestroyProvisionGrace <= provisionRollbackBudget {
+		t.Fatalf("default destroy grace %v does not exceed the rollback budget %v: "+
+			"an ordinary rollback would be reported as a stop timeout",
+			defaultDestroyProvisionGrace, provisionRollbackBudget)
+	}
+	// The plugins set the real unwind cost: openbsd-vmd polls for up to 30s in
+	// destroy, so the default has to cover that too, not just the core budget.
+	if defaultDestroyProvisionGrace <= 30*time.Second {
+		t.Fatalf("default destroy grace %v does not exceed openbsd-vmd's 30s vm-stop timeout",
+			defaultDestroyProvisionGrace)
+	}
+}
+
+// TestDestroyProvisionGraceIsConfigurable checks that the operator override is
+// honoured and that a zero value falls back to the default rather than
+// disabling the bound.
+func TestDestroyProvisionGraceIsConfigurable(t *testing.T) {
+	b := &Backend{}
+	if got := b.provisionCancelGrace(); got != defaultDestroyProvisionGrace {
+		t.Fatalf("unset grace = %v, want default %v", got, defaultDestroyProvisionGrace)
+	}
+	b.WithDestroyProvisionGrace(4 * time.Minute)
+	if got := b.provisionCancelGrace(); got != 4*time.Minute {
+		t.Fatalf("configured grace = %v, want 4m", got)
+	}
+	// A negative value must not produce a negative (instantly expiring) wait.
+	b.WithDestroyProvisionGrace(-time.Second)
+	if got := b.provisionCancelGrace(); got != defaultDestroyProvisionGrace {
+		t.Fatalf("negative grace = %v, want fallback to default %v", got, defaultDestroyProvisionGrace)
+	}
+}

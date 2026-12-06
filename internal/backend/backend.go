@@ -417,6 +417,21 @@ func (b *Backend) WithProvisionTimeout(d time.Duration) *Backend {
 	return b
 }
 
+// WithDestroyProvisionGrace sets how long Destroy waits for an in-flight
+// provisioning pipeline to stop before answering 409
+// (--destroy-provision-grace). 0 (the default) uses
+// defaultDestroyProvisionGrace. It should exceed the time the plugin needs to
+// unwind, which is host-specific: proxmox bounds its stop and delete task waits
+// by a 5-minute boot timeout, so a proxmox host needs a larger value than the
+// default. Returns the receiver so it can be chained.
+func (b *Backend) WithDestroyProvisionGrace(d time.Duration) *Backend {
+	if d < 0 {
+		d = 0
+	}
+	b.destroyProvisionGrace = d
+	return b
+}
+
 // WithSecretEnvPrefix sets the daemon-environment prefix the secret broker
 // resolves references under (--secret-env-prefix). A request for reference
 // "FOO" resolves the variable <prefix>FOO; anything without the prefix is

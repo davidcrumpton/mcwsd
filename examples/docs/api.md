@@ -124,9 +124,14 @@ Destroy a workspace and clean up its runtime resources.
 
 If the workspace is still being provisioned, the daemon cancels that pipeline and
 waits for the runtime it created to be removed, so a 204 means the runtime is
-gone — never that it is still booting. The wait is bounded (30s). If the
-pipeline has not stopped by then, the response is 409 and the workspace is left
-alone; poll the provision job and retry.
+gone — never that it is still booting. The wait is bounded (90s by default,
+`--destroy-provision-grace`). The bound has to outlast the pipeline's own
+teardown, not the runtime's boot time: cancelling interrupts the plugin, and the
+plugin then unwinds on its own schedule. If the pipeline has not stopped by
+then, the response is 409 and the workspace is left alone; poll the provision
+job and retry. A host whose plugin needs longer to unwind (proxmox bounds its
+stop and delete task waits by a 5-minute boot timeout) should raise the grace,
+otherwise an ordinary rollback is reported as a stop timeout.
 
 Response:
 
@@ -135,7 +140,7 @@ Response:
 
 ```json
 {
-  "error": "workspace ws-123 is still being provisioned: provision job prov-456 did not stop within 30s; poll GET /workspaces/ws-123/jobs/prov-456 and retry the destroy",
+  "error": "workspace ws-123 is still being provisioned: provision job prov-456 did not stop within 90s; poll GET /workspaces/ws-123/jobs/prov-456 and retry the destroy",
   "workspace_id": "ws-123",
   "job_id": "prov-456"
 }

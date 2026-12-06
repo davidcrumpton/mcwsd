@@ -405,7 +405,7 @@ Observed on openwsd (2026-12-05) after the harness process was killed mid-provis
 **Chosen fix (implemented): cancel and wait.** Destroy is now ordered against provisioning per workspace, and a 204 means the runtime is gone rather than that a state entry was dropped.
 
 - Every running pipeline registers a cancellation handle by **workspace ID** (`provisionRuns` in `internal/backend/provision.go`), not by job ID: a destroy addresses a workspace, and a blocking `Provision` call has no job record at all. That registry is published under the same `provMu` critical section as the job record, so a destroy cannot land in a gap where the pipeline is running but unreachable.
-- `Destroy` cancels the run and waits for the pipeline to return (`stopProvisionForDestroy`). The wait is bounded at 30s (`destroyProvisionGrace`, a field so tests can exercise both sides without sleeping for seconds).
+- `Destroy` cancels the run and waits for the pipeline to return (`stopProvisionForDestroy`). The wait is bounded at 90s by default — `provisionRollbackBudget` (60s, the pipeline's own teardown budget) plus a margin, overridable with `--destroy-provision-grace`. The bound was first written as 30s, which is *shorter than the rollback budget it is waiting on*: it would have answered 409 during an ordinary, healthy rollback. A test now pins the invariant. The real unwind cost is host-specific and set by the plugins — openbsd-vmd polls up to 30s in destroy, proxmox bounds its stop/delete task waits by its 5-minute boot timeout — so a proxmox host needs a larger value.
 - The wait is meaningful because the teardown is now unconditional: `runProvision` installs one deferred rollback the moment the runtime exists, and every non-registering return — cancellation, deadline, copy error, ownership failure, interrupted step, panic — goes through it. Three failure paths (bootstrap, install and post-create "interrupted") previously returned with the runtime still up, so a timed-out provision leaked a VM as well; that is fixed by the same guard.
 - The cancelled pipeline is recorded as `cancelled` (exit 137), not `failed`, so a client can tell "the daemon stopped this on request" from "the pipeline broke". `interruptJobsForWorkspace` still marks leftovers `failed`; that path is unchanged.
 - If the grace period expires, the answer is 409 with the job to poll (`internal.ProvisionStopTimeoutError` → `writeBackendError`), and the workspace is left untouched for a retry — the daemon never claims a destroy it could not verify.
@@ -446,18 +446,37 @@ Consequently `commit_and_pr` clones over SSH, writes and commits, pushes the bra
 
 ---
 
-### `git.crumpton.org` clone fails with "the owner is inactive"
+### `git.crumpton.org`: clone failure attributed to an inactive owner — retracted
 
-Cloning from the Gitea host fails for every repo owned by `bear`, although the token is valid and the same token reads the repo fine over the API:
+**Status: the diagnosis was wrong, and the symptom is no longer reproducible.** Kept as the record of a reasoning error, because the bad inference is the interesting part.
+
+The original claim was that `bear` had never been activated, on this evidence:
 
 ```text
 $ curl -s https://git.crumpton.org/api/v1/users/bear
-{"id":2,"login":"bear","full_name":"David Crumpton","is_admin":false,
- "last_login":"0001-01-01T00:00:00Z","created":"2025-02-19T18:34:35Z","active":false, ...}
+{"login":"bear","is_admin":false,"last_login":"0001-01-01T00:00:00Z","active":false, ...}
 ```
 
-`active: false` with `last_login` never set means the account was created and **never activated** (Gitea sets the flag when the registration email is confirmed). The flag is what gates git-over-SSH and the web UI — `routers/private/serv.go` refuses with `Repository cannot be accessed, the owner is inactive` — while the REST API does not check it, which is why the two paths disagree and why this looks like a credential problem when it is not.
+**That output proves nothing.** Those fields are zero values for any caller who is neither the user nor a site admin — `services/convert/user.go`:
 
-**Impact:** Medium — no workspace can be provisioned from any `bear`-owned Gitea repo, and every diagnostic points at the token.
+```go
+// only site admin will get these information and possibly user himself
+if authed {                      // authed = doer.ID == user.ID || doer.IsAdmin
+    result.IsAdmin       = user.IsAdmin
+    result.LastLogin     = user.LastLoginUnix.AsTime()
+    result.IsActive      = user.IsActive
+    result.ProhibitLogin = user.ProhibitLogin
+}
+```
 
-**Proposed fix:** an operator action, not a code change: activate the account (complete the activation that was never finished — the registration email's link, or the equivalent admin action on the host) or move the repos under an organisation, which has no activation flag. The check is the same API call: `"active":true`, then a clone.
+The curls were unauthenticated, so `active:false` was a serialization default, not a fact about the account. The control that settles it: `dcrumpton`, the account that created the instance on 2025-02-19, returns byte-for-byte the same `active:false`, zero `last_login` and `is_admin:false` — an account that demonstrably logged in. (The email is the same tell: `2+bear@noreply.localhost` is `GetPlaceholderEmail()`.)
+
+**The account is in fact active.** `git ls-remote git@git.crumpton.org:bear/shapes.git` succeeds, and every git-over-SSH command passes `ServCommand`'s `if !user.IsActive || user.ProhibitLogin` (→ `Your account is disabled.`) before it reaches the owner check that produces `Repository cannot be accessed, the owner is inactive.` Both checks are in the same function, so a successful clone disproves inactivity. All 12 repos under `bear` clone over SSH from this host today.
+
+`serv.go` does contain the quoted check, at the wording given (`routers/private/serv.go:151`, and the same in `routers/web/repo/githttp.go:104`), so that part was right — but it is not the only thing that can produce a clone failure, and it is not firing now. What produced the original message is undetermined: either the account was inactive then and has since been activated, or the failing request resolved to a different owner (no organisations exist on the instance, so a deploy key or a since-deleted owner is the remaining candidate).
+
+**Impact:** None at present — clones work.
+
+**If it recurs,** check these in order, none of which has been run: (1) the Gitea server log for the failing SSH attempt — it names the check that fired, the resolved user and the key; (2) `curl -H "Authorization: token $TOKEN" .../api/v1/user` with a **valid** token, which returns the real `active`/`last_login` because a user is `authed` against themselves; (3) `ssh -T git@git.crumpton.org`, which greets by the account the key maps to.
+
+**Separate, verified finding:** `MCWSD_FORGEJO_TOKEN` in `~/.config/mcwsd/forge.env` is rejected — `HTTP 401 {"message":"invalid username, password or token"}`. This does not affect cloning (that path is SSH), but it would make `commit_and_pr` refuse to push, since the daemon checks the credential before touching the remote (see the `forge.CheckAccess` entry above). Replace the token, or delete the line if this host is not meant to push.

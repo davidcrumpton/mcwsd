@@ -240,15 +240,16 @@ func newDaemonCmd() *cobra.Command {
 
 	// ---- background job limits ----
 	var (
-		jobsFile             string
-		maxJobsPerWorkspace  int
-		maxJobsTotal         int
-		jobMaxRuntime        time.Duration
-		jobLogMaxBytes       int64
-		jobRetention         time.Duration
-		execWaitSeconds      int
-		provisionWaitSeconds int
-		provisionTimeout     time.Duration
+		jobsFile              string
+		maxJobsPerWorkspace   int
+		maxJobsTotal          int
+		jobMaxRuntime         time.Duration
+		jobLogMaxBytes        int64
+		jobRetention          time.Duration
+		execWaitSeconds       int
+		provisionWaitSeconds  int
+		provisionTimeout      time.Duration
+		destroyProvisionGrace time.Duration
 	)
 
 	// ---- forge / git auth flags ----
@@ -346,7 +347,7 @@ Flags are grouped into four concerns:
 				},
 				secretEnvPrefix,
 				execWaitSeconds,
-				provisionWaitSeconds, provisionTimeout,
+				provisionWaitSeconds, provisionTimeout, destroyProvisionGrace,
 				workspaceAuthMode,
 				trustedProxies,
 			)
@@ -400,6 +401,8 @@ Flags are grouped into four concerns:
 		"Default seconds a provision blocks before promoting the whole pipeline to a background job (0 = never promote; requests can override with wait_seconds/async)")
 	f.DurationVar(&provisionTimeout, "provision-timeout", 0,
 		"Daemon-wide cap on how long any provisioning pipeline may run (0 disables; requests can override with timeout_seconds)")
+	f.DurationVar(&destroyProvisionGrace, "destroy-provision-grace", 0,
+		"How long a DELETE waits for an in-flight provision to stop before answering 409 (0 = 90s). Must exceed the plugin's own teardown time: proxmox bounds its stop/delete task waits by the 5-minute boot timeout")
 	f.DurationVar(&workspaceTTL, "workspace-ttl", 24*time.Hour,
 		"Destroy workspaces that haven't been accessed within this long")
 	f.DurationVar(&pruneInterval, "prune-interval", 1*time.Hour,
@@ -502,7 +505,7 @@ func runDaemon(
 	jobsFile string, jobLimits jobs.Limits,
 	secretEnvPrefix string,
 	execWaitSeconds int,
-	provisionWaitSeconds int, provisionTimeout time.Duration,
+	provisionWaitSeconds int, provisionTimeout time.Duration, destroyProvisionGrace time.Duration,
 	workspaceAuthMode string,
 	trustedProxies []string,
 ) error {
@@ -735,7 +738,7 @@ func runDaemon(
 	}
 	backend.WithCapacityCheck(capacityCfg).WithMaxWorkspaces(capacityMaxWorkspaces).WithProvisioningHints(provisioningHints)
 	backend.WithExecWait(execWaitSeconds)
-	backend.WithProvisionWait(provisionWaitSeconds).WithProvisionTimeout(provisionTimeout)
+	backend.WithProvisionWait(provisionWaitSeconds).WithProvisionTimeout(provisionTimeout).WithDestroyProvisionGrace(destroyProvisionGrace)
 	backend.WithSecretEnvPrefix(secretEnvPrefix)
 	if _, err := backend.WithJobs(jobsFile, jobLimits); err != nil {
 		return fmt.Errorf("failed to configure background jobs: %w", err)

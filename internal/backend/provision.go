@@ -394,11 +394,28 @@ func (b *Backend) activeProvisionRun(workspaceID string) (*provisionRun, bool) {
 	return run, ok
 }
 
+// provisionRollbackBudget is how long a rolling-back pipeline may spend tearing
+// its runtime down (see rollbackProvision). It is the inner bound, not the
+// outer one: a destroy that waits for the pipeline must outlast it.
+const provisionRollbackBudget = 60 * time.Second
+
 // defaultDestroyProvisionGrace bounds how long a destroy waits for an in-flight
-// provisioning pipeline to stop. It is generous enough for the ordinary case
-// (interrupt the plugin, let it unwind, remove the runtime) and short enough
-// that a client is not left holding a request open.
-const defaultDestroyProvisionGrace = 30 * time.Second
+// provisioning pipeline to stop.
+//
+// It must exceed the pipeline's own teardown budget, not the runtime's boot
+// time. Cancelling a pipeline does not stop it instantly: the interrupt has to
+// propagate into the plugin, the plugin has to unwind, and rollbackProvision
+// gives that unwind provisionRollbackBudget to complete. A grace shorter than
+// that would return 409 during an ordinary, healthy rollback — the destroy
+// would report "would not stop" about a pipeline that was stopping exactly as
+// designed. The margin covers delivering the interrupt and the final bookkeeping.
+//
+// The plugins make this concrete: openbsd-vmd's destroy polls for up to its
+// openbsd-vm-stop-timeout (30s default), and proxmox-lxc bounds its stop and
+// delete task waits by its boot timeout (300s default). An operator on such a
+// host should raise --destroy-provision-grace accordingly; exceeding it yields a
+// 409 that names the job, not a false success.
+const defaultDestroyProvisionGrace = provisionRollbackBudget + 30*time.Second
 
 // provisionCancelGrace reports the destroy grace period, defaulting when the
 // backend was built without one.
@@ -648,7 +665,7 @@ func (b *Backend) Provision(ctx context.Context, req internal.ProvisionRequest) 
 // The returned error is the destroy failure, if any; the caller decides whether
 // to report it alongside its own.
 func (b *Backend) rollbackProvision(ctx context.Context, handle *runtime.RuntimeHandle, wsID string) error {
-	destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), provisionRollbackBudget)
 	defer cancel()
 	// Re-own the working copy while the runtime is still alive so the host
 	// directory can be removed below.
