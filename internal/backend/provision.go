@@ -45,6 +45,24 @@ type provisionJob struct {
 	finalized   bool
 }
 
+// provisionRun is the cancellation handle for a provisioning pipeline that is
+// currently running, whatever started it: a background job or a blocking
+// Provision call. Runs are registered by workspace ID — not by job ID — because
+// that is what a destroy addresses, and a blocking provision has no job record
+// for it to find. The registry is how Destroy reaches a pipeline's runtime.
+type provisionRun struct {
+	// job is the background job that owns this run, or nil for a blocking
+	// provision. It only feeds the error a failed stop reports.
+	job *provisionJob
+	// cancel stops the pipeline. The pipeline then removes the runtime it
+	// created on its way out (see the deferred teardown in runProvision).
+	cancel context.CancelFunc
+	// done is closed once the pipeline has returned, which is the moment its
+	// runtime is gone. Destroy waits on it so that a 204 never covers a VM that
+	// is still booting.
+	done chan struct{}
+}
+
 // command renders the job's command field for display and the jobs store.
 // repoURL is immutable after construction, so no lock is needed.
 func (j *provisionJob) command() string {
@@ -231,6 +249,19 @@ func (b *Backend) startProvisionJob(ctx context.Context, spec internal.Workspace
 		return nil, err
 	}
 
+	// The pipeline's context is created before the job is published, so a
+	// destroy that finds the job in the map always has a cancel function to
+	// call. WithoutCancel because a provision deliberately outlives the request
+	// that started it: only a timeout or an explicit destroy may stop it.
+	base := context.WithoutCancel(ctx)
+	var jobCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		jobCtx, cancel = context.WithTimeout(base, timeout)
+	} else {
+		jobCtx, cancel = context.WithCancel(base)
+	}
+
 	job := &provisionJob{
 		id:          jobID,
 		workspaceID: wsID,
@@ -239,6 +270,7 @@ func (b *Backend) startProvisionJob(ctx context.Context, spec internal.Workspace
 		startedAt:   time.Now(),
 		maxLogBytes: b.jobLimits.MaxLogBytes,
 	}
+	run := &provisionRun{job: job, cancel: cancel, done: make(chan struct{})}
 
 	// Provisioning pipelines count against the daemon-wide job limit (they did
 	// not before, so async provisions could spawn unbounded runtimes). Check
@@ -252,6 +284,8 @@ func (b *Backend) startProvisionJob(ctx context.Context, spec internal.Workspace
 		active := shellActive + provActive + b.inflightSync
 		if active >= b.jobLimits.MaxTotal {
 			b.provMu.Unlock()
+			// The job never started, so nothing else will ever cancel it.
+			cancel()
 			return nil, fmt.Errorf("daemon already has %d active job(s); limit is %d", active, b.jobLimits.MaxTotal)
 		}
 	}
@@ -259,20 +293,21 @@ func (b *Backend) startProvisionJob(ctx context.Context, spec internal.Workspace
 		b.provisionJobs = make(map[string]*provisionJob)
 	}
 	b.provisionJobs[jobID] = job
+	// Published under the same lock as the job, so a destroy cannot slip into
+	// the gap and find the job without its cancellation handle.
+	b.registerProvisionRunLocked(wsID, run)
 	b.provMu.Unlock()
 
 	b.saveProvisionEntry(job)
 
-	base := context.WithoutCancel(ctx)
-	var jobCtx context.Context
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		jobCtx, cancel = context.WithTimeout(base, timeout)
-	} else {
-		jobCtx, cancel = context.WithCancel(base)
-	}
-
 	go func() {
+		// Declared first so it runs last: done must not close until the
+		// terminal status has been recorded (the panic handler below is one of
+		// the recorders), because a destroy that waits on it then reports the
+		// workspace gone. Unregistering can come earlier: by the time any of
+		// these run, runProvision has returned and the runtime is already gone.
+		defer close(run.done)
+		defer b.unregisterProvisionRun(wsID, run)
 		defer cancel()
 		defer func() {
 			if r := recover(); r != nil {
@@ -297,8 +332,11 @@ func (b *Backend) startProvisionJob(ctx context.Context, spec internal.Workspace
 			logger.Warn("provision_timed_out", "workspace_id", job.workspaceID, "timeout", timeout)
 			job.finish(nil, fmt.Errorf("provisioning timed out after %s", timeout), internal.ProcessTimedOut)
 		case errors.Is(jobCtx.Err(), context.Canceled):
+			// Cancelled, not failed: a destroy (or a shutdown) asked for this,
+			// and a client must be able to tell the two apart. The exit code
+			// reported for it is the conventional 137 (see exitCodeLocked).
 			logger.Warn("provision_cancelled", "workspace_id", job.workspaceID)
-			job.finish(nil, fmt.Errorf("provisioning cancelled: %w", jobCtx.Err()), internal.ProcessFailed)
+			job.finish(nil, fmt.Errorf("provisioning cancelled: %w", jobCtx.Err()), internal.ProcessCancelled)
 		case err != nil:
 			logger.Warn("provision_failed", "workspace_id", job.workspaceID, "error", err)
 			job.finish(nil, err, internal.ProcessFailed)
@@ -324,6 +362,107 @@ func (b *Backend) activeProvisionJobsLocked() int {
 		}
 	}
 	return n
+}
+
+// registerProvisionRunLocked publishes a running pipeline under its workspace
+// ID. Caller must hold provMu.
+func (b *Backend) registerProvisionRunLocked(workspaceID string, run *provisionRun) {
+	if b.provisionRuns == nil {
+		b.provisionRuns = make(map[string]*provisionRun)
+	}
+	b.provisionRuns[workspaceID] = run
+}
+
+// unregisterProvisionRun withdraws a pipeline's cancellation handle. It only
+// removes the entry if it is still this run's, so a later run for the same
+// workspace ID cannot be unregistered by an earlier one.
+func (b *Backend) unregisterProvisionRun(workspaceID string, run *provisionRun) {
+	b.provMu.Lock()
+	if current, ok := b.provisionRuns[workspaceID]; ok && current == run {
+		delete(b.provisionRuns, workspaceID)
+	}
+	b.provMu.Unlock()
+}
+
+// activeProvisionRun returns the pipeline currently provisioning a workspace,
+// if any. A workspace whose pipeline is in flight is not in b.workspaces yet,
+// so this is the only handle anything has on its runtime.
+func (b *Backend) activeProvisionRun(workspaceID string) (*provisionRun, bool) {
+	b.provMu.Lock()
+	defer b.provMu.Unlock()
+	run, ok := b.provisionRuns[workspaceID]
+	return run, ok
+}
+
+// defaultDestroyProvisionGrace bounds how long a destroy waits for an in-flight
+// provisioning pipeline to stop. It is generous enough for the ordinary case
+// (interrupt the plugin, let it unwind, remove the runtime) and short enough
+// that a client is not left holding a request open.
+const defaultDestroyProvisionGrace = 30 * time.Second
+
+// provisionCancelGrace reports the destroy grace period, defaulting when the
+// backend was built without one.
+func (b *Backend) provisionCancelGrace() time.Duration {
+	if b.destroyProvisionGrace > 0 {
+		return b.destroyProvisionGrace
+	}
+	return defaultDestroyProvisionGrace
+}
+
+// stopProvisionForDestroy cancels the workspace's in-flight provisioning
+// pipeline and waits for it to finish, so that by the time Destroy returns the
+// runtime that pipeline created is gone.
+//
+// This is the destroy-during-provision case. Such a workspace has no entry in
+// b.workspaces — the pipeline only registers it once it is fully provisioned —
+// and its runtime is owned by the pipeline, which tears the runtime down itself
+// when it observes the cancellation (the deferred teardown in runProvision).
+// So the only correct destroy is: stop the pipeline, then wait for that
+// teardown. Reporting success without waiting is how a VM used to be left
+// running behind a 204.
+//
+// The wait is bounded. A plugin that ignores the interrupt must not hold the
+// DELETE open, so after the grace period the caller gets a
+// *internal.ProvisionStopTimeoutError — a 409 naming the job to poll — rather
+// than a success that is not yet true.
+func (b *Backend) stopProvisionForDestroy(ctx context.Context, workspaceID string) error {
+	run, ok := b.activeProvisionRun(workspaceID)
+	if !ok {
+		return nil
+	}
+
+	jobID := ""
+	if run.job != nil {
+		jobID = run.job.id
+	}
+
+	grace := b.provisionCancelGrace()
+	logger.Info("destroy_cancels_provision", "workspace_id", workspaceID, "job_id", jobID, "grace", grace)
+	run.cancel()
+
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+
+	select {
+	case <-run.done:
+	case <-timer.C:
+		logger.Warn("destroy_provision_stop_timeout", "workspace_id", workspaceID, "job_id", jobID, "grace", grace)
+		return &internal.ProvisionStopTimeoutError{WorkspaceID: workspaceID, JobID: jobID, Grace: grace}
+	case <-ctx.Done():
+		// The caller gave up. The cancellation has been delivered and the
+		// pipeline will finish on its own, but nobody waited to see it, so
+		// reporting a successful destroy would be a claim this call cannot
+		// make.
+		logger.Warn("destroy_provision_stop_abandoned", "workspace_id", workspaceID, "job_id", jobID, "error", ctx.Err())
+		return &internal.ProvisionStopTimeoutError{WorkspaceID: workspaceID, JobID: jobID, Grace: grace}
+	}
+
+	logger.Info("destroy_provision_stopped", "workspace_id", workspaceID, "job_id", jobID)
+	// The pipeline removed its own state entry and host directory while rolling
+	// back; drop the in-memory job record so it does not outlive the workspace.
+	// The persisted record follows the same retention rule as any other job.
+	b.forgetProvisionJobsForWorkspace(workspaceID)
+	return nil
 }
 
 // awaitProvisionJob blocks until a provision job finishes or waitSeconds
@@ -435,6 +574,11 @@ func (b *Backend) effectiveProvisionTimeout(requested int) time.Duration {
 // job_id. With async it returns a job_id immediately. In both backgrounded
 // cases the caller polls GetProcessStatus (the job API), whose terminal
 // response carries the finished workspace.
+//
+// Whatever the shape, the pipeline is registered as a run for its workspace ID,
+// so Destroy can cancel it and wait for the runtime to be removed (see
+// stopProvisionForDestroy). A provision that loses that race fails here and
+// returns no workspace.
 func (b *Backend) Provision(ctx context.Context, req internal.ProvisionRequest) (*internal.ProvisionResult, error) {
 	if err := b.validateProvision(req.WorkspaceSpec); err != nil {
 		return nil, err
@@ -458,7 +602,22 @@ func (b *Backend) Provision(ctx context.Context, req internal.ProvisionRequest) 
 		if err != nil {
 			return nil, err
 		}
-		ws, err := b.runProvision(ctx, wsID, req.WorkspaceSpec, nil)
+		// A blocking provision owns its runtime just as a background job does,
+		// but it has no job record for a destroy to find, so register the run
+		// before the pipeline starts. The context stays derived from the
+		// request's: a caller that hangs up still abandons the provision (and
+		// now gets the runtime rolled back rather than leaked), and a destroy
+		// can stop it early.
+		provCtx, cancel := context.WithCancel(ctx)
+		run := &provisionRun{cancel: cancel, done: make(chan struct{})}
+		b.provMu.Lock()
+		b.registerProvisionRunLocked(wsID, run)
+		b.provMu.Unlock()
+		defer b.unregisterProvisionRun(wsID, run)
+		defer close(run.done)
+		defer cancel()
+
+		ws, err := b.runProvision(provCtx, wsID, req.WorkspaceSpec, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -590,7 +749,7 @@ func (b *Backend) validateProvision(spec internal.WorkspaceSpec) error {
 // caller so a background job can report the eventual workspace ID before the
 // pipeline finishes. progress, when non-nil, receives human-readable stage
 // updates for a background job's log.
-func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.WorkspaceSpec, progress func(string)) (*internal.Workspace, error) {
+func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.WorkspaceSpec, progress func(string)) (ws *internal.Workspace, err error) {
 	emit := func(stage, format string, args ...interface{}) {
 		msg := fmt.Sprintf(format, args...)
 		logger.Info("provision_progress", "workspace_id", wsID, "stage", stage)
@@ -710,6 +869,33 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	handle.WorkspaceHostDir = hostDir
 	emit("runtime_ready", "runtime %s ready", handle.OS)
 
+	// From here on the runtime exists, so every return that does not end in a
+	// registered workspace must tear it down. Doing it in one place rather than
+	// at each failure site is what makes the guarantee unconditional: a
+	// cancelled pipeline, a deadline, a copy error and a panic all leave by the
+	// same door. Destroy relies on exactly this — it cancels the pipeline and
+	// waits for this function to return, then reports the workspace gone — so a
+	// failure path that skipped the teardown would make that report a lie.
+	//
+	// The teardown itself runs on a context detached from ctx
+	// (rollbackProvision), because cancellation is the case it has to work in.
+	registered := false
+	defer func() {
+		if registered {
+			return
+		}
+		// A destroy failure is reported alongside the pipeline's own error: the
+		// state entry is kept in that case, so the runtime stays discoverable as
+		// a leftover instead of leaking untracked.
+		if destroyErr := b.rollbackProvision(ctx, handle, wsID); destroyErr != nil {
+			if err != nil {
+				err = fmt.Errorf("%w (rollback destroy also failed: %v)", err, destroyErr)
+			} else {
+				err = fmt.Errorf("rollback destroy failed: %w", destroyErr)
+			}
+		}
+	}()
+
 	// The base image only means something to container runtimes. A jail,
 	// zone, VM, or process runtime populates its environment from its own
 	// source (release, template, disk image, or the host OS) and ignores
@@ -759,13 +945,6 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	// Copy repo into the runtime
 	emit("repository_copy", "copying repository into %s", handle.WorkDir)
 	if err := handle.Transport.CopyDirIn(ctx, tmpDir, handle.WorkDir); err != nil {
-		// Rollback is cleanup: it must run even though the request ctx that
-		// caused this failure is often already cancelled. If the destroy
-		// fails, the state entry is kept so the container stays discoverable as
-		// a leftover instead of leaking untracked.
-		if destroyErr := b.rollbackProvision(ctx, handle, wsID); destroyErr != nil {
-			return nil, fmt.Errorf("failed to copy repo: %w (rollback destroy also failed: %v)", err, destroyErr)
-		}
 		return nil, fmt.Errorf("failed to copy repo: %w", err)
 	}
 
@@ -794,9 +973,6 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 		if err := ensureRepoUsable(ctx, handle, wsID); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, fmt.Errorf("repository ownership check interrupted: %w", ctxErr)
-			}
-			if destroyErr := b.rollbackProvision(ctx, handle, wsID); destroyErr != nil {
-				return nil, fmt.Errorf("%w (rollback destroy also failed: %v)", err, destroyErr)
 			}
 			return nil, err
 		}
@@ -837,9 +1013,8 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	// fully provisioned, and tear down the runtime so a timed-out provision
 	// does not leave a running container behind.
 	if err := ctx.Err(); err != nil {
-		// The rollback logs a destroy failure itself; the deadline is the error
-		// worth reporting to the caller.
-		_ = b.rollbackProvision(ctx, handle, wsID)
+		// The deferred teardown above removes the runtime; the deadline is the
+		// error worth reporting to the caller.
 		return nil, fmt.Errorf("provisioning did not complete: %w", err)
 	}
 
@@ -850,7 +1025,7 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	// AllowNetwork.
 	detachNetwork(ctx, handle.Transport, wsID)
 
-	ws := &internal.Workspace{
+	ws = &internal.Workspace{
 		ID:        wsID,
 		Spec:      spec,
 		Profile:   profile,
@@ -873,6 +1048,7 @@ func (b *Backend) runProvision(ctx context.Context, wsID string, spec internal.W
 	handle.Transport = wrapTransportForNetwork(wsState, wsID)
 	b.workspaces[wsID] = wsState
 	b.mu.Unlock()
+	registered = true
 
 	logger.Info("provision_complete", "workspace_id", wsID, "cache_hit", cacheHit)
 	return ws, nil

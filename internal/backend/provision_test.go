@@ -74,6 +74,7 @@ func newProvisionTestBackend(t *testing.T) *Backend {
 		workspaces:    make(map[string]*workspaceState),
 		processes:     make(map[string]*managedProcess),
 		provisionJobs: make(map[string]*provisionJob),
+		provisionRuns: make(map[string]*provisionRun),
 		stateStore:    store,
 		// Forge auth set so a blank workspace is admitted regardless of URL.
 		gitPushConfig: gitpush.Config{AuthMode: "token"},
@@ -198,6 +199,7 @@ func TestProvisionBlanksBaseImageForNonContainerRuntime(t *testing.T) {
 		workspaces:    make(map[string]*workspaceState),
 		processes:     make(map[string]*managedProcess),
 		provisionJobs: make(map[string]*provisionJob),
+		provisionRuns: make(map[string]*provisionRun),
 		stateStore:    store,
 		gitPushConfig: gitpush.Config{AuthMode: "token"},
 		sessionID:     "test-session",

@@ -136,6 +136,32 @@ func redactURLCredentials(msg string) string {
 // also returned in the X-Correlation-ID header. An operator joins the two;
 // a caller cannot enumerate the host.
 func (s *Server) writeBackendError(w http.ResponseWriter, r *http.Request, err error) {
+	// A destroy that could not stop an in-flight provision is not a daemon
+	// failure: nothing has gone wrong, the workspace is simply not gone yet.
+	// Answer 409 and name the job to poll, so a client retries instead of
+	// concluding the daemon is broken — and, more importantly, so it is never
+	// told a destroy succeeded while the runtime is still up.
+	var stopErr *internal.ProvisionStopTimeoutError
+	if errors.As(err, &stopErr) {
+		internal.Log.Warn("destroy_provision_in_flight",
+			"correlation_id", requestCorrelationID(r),
+			"workspace_id", stopErr.WorkspaceID,
+			"job_id", stopErr.JobID)
+		body := map[string]interface{}{
+			"error":        redactURLCredentials(stopErr.Error()),
+			"workspace_id": stopErr.WorkspaceID,
+		}
+		// Only a backgrounded provision has a job to poll; a blocking one
+		// leaves the client nothing to do but retry.
+		if stopErr.JobID != "" {
+			body["job_id"] = stopErr.JobID
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, body)
+		return
+	}
+
 	internal.Log.Warn("api_backend_error",
 		"correlation_id", requestCorrelationID(r),
 		"method", r.Method,
@@ -701,7 +727,12 @@ func (s *Server) handleDestroy(w http.ResponseWriter, r *http.Request) {
 
 	ws := &internal.Workspace{ID: id}
 	if err := s.backend.Destroy(r.Context(), ws); err != nil {
-		internal.Log.Error("destroy_failed", "workspace_id", id, "error", err)
+		// A workspace that is still stopping is expected, not a failure: only
+		// log it as an error when it is one.
+		var stopErr *internal.ProvisionStopTimeoutError
+		if !errors.As(err, &stopErr) {
+			internal.Log.Error("destroy_failed", "workspace_id", id, "error", err)
+		}
 		s.writeBackendError(w, r, err)
 		return
 	}

@@ -402,7 +402,17 @@ Observed on openwsd (2026-12-05) after the harness process was killed mid-provis
 
 **Impact:** Medium — an abandoned workspace keeps holding a VM, its memory and its IP; the operator sees a clean destroy.
 
-**Proposed fix:** make destroy and provision mutually exclusive per workspace: either refuse the destroy while a provision job is in flight (409, with the job id), or cancel the job and wait for the plugin to report the runtime gone before dropping the state entry. Left open: it needs a decision on which of the two is the contract.
+**Chosen fix (implemented): cancel and wait.** Destroy is now ordered against provisioning per workspace, and a 204 means the runtime is gone rather than that a state entry was dropped.
+
+- Every running pipeline registers a cancellation handle by **workspace ID** (`provisionRuns` in `internal/backend/provision.go`), not by job ID: a destroy addresses a workspace, and a blocking `Provision` call has no job record at all. That registry is published under the same `provMu` critical section as the job record, so a destroy cannot land in a gap where the pipeline is running but unreachable.
+- `Destroy` cancels the run and waits for the pipeline to return (`stopProvisionForDestroy`). The wait is bounded at 30s (`destroyProvisionGrace`, a field so tests can exercise both sides without sleeping for seconds).
+- The wait is meaningful because the teardown is now unconditional: `runProvision` installs one deferred rollback the moment the runtime exists, and every non-registering return — cancellation, deadline, copy error, ownership failure, interrupted step, panic — goes through it. Three failure paths (bootstrap, install and post-create "interrupted") previously returned with the runtime still up, so a timed-out provision leaked a VM as well; that is fixed by the same guard.
+- The cancelled pipeline is recorded as `cancelled` (exit 137), not `failed`, so a client can tell "the daemon stopped this on request" from "the pipeline broke". `interruptJobsForWorkspace` still marks leftovers `failed`; that path is unchanged.
+- If the grace period expires, the answer is 409 with the job to poll (`internal.ProvisionStopTimeoutError` → `writeBackendError`), and the workspace is left untouched for a retry — the daemon never claims a destroy it could not verify.
+
+Verified by `TestDestroyStopsInFlightProvision`, `TestDestroyStopsBlockingProvision` (both assert the plugin's `Destroy` was called and the state entry is gone), `TestDestroyReportsConflictWhenProvisionWillNotStop` (a plugin that ignores the interrupt yields the 409, with nothing torn down behind the caller's back) and `TestWriteBackendErrorReportsDestroyConflict`.
+
+**Not covered:** a daemon that is killed outright still leaves a runtime behind with no process to cancel — that is the leftovers sweep's job (`/admin/leftovers`, `DestroyLeftover`), unchanged here.
 
 ---
 
@@ -433,3 +443,21 @@ Consequently `commit_and_pr` clones over SSH, writes and commits, pushes the bra
 **Still open:** the token in `/etc/wsd/env` on the `freebsd` daemon. Once replaced, `forge_credentials_ok` at startup is the signal that PR creation will work, and the `commit` tier should pass.
 
 **Resolved on the host (2026-12-05):** the token in `/etc/wsd/env` is valid now. The restarted `freebsd` daemon logs `forge_credentials_ok forge_type=github`, and the harness's GitHub target reports `api 200; https read ok (public); https→ssh convert; write ok` — the repo is public (so the anonymous https clone works) and the ssh key still writes, which is exactly the "public read over https, authenticated write over ssh" arrangement the convert policy exists for. Nothing in the daemon needed changing beyond the probe already described; the entry is kept because it is the record of what the probe is for.
+
+---
+
+### `git.crumpton.org` clone fails with "the owner is inactive"
+
+Cloning from the Gitea host fails for every repo owned by `bear`, although the token is valid and the same token reads the repo fine over the API:
+
+```text
+$ curl -s https://git.crumpton.org/api/v1/users/bear
+{"id":2,"login":"bear","full_name":"David Crumpton","is_admin":false,
+ "last_login":"0001-01-01T00:00:00Z","created":"2025-02-19T18:34:35Z","active":false, ...}
+```
+
+`active: false` with `last_login` never set means the account was created and **never activated** (Gitea sets the flag when the registration email is confirmed). The flag is what gates git-over-SSH and the web UI — `routers/private/serv.go` refuses with `Repository cannot be accessed, the owner is inactive` — while the REST API does not check it, which is why the two paths disagree and why this looks like a credential problem when it is not.
+
+**Impact:** Medium — no workspace can be provisioned from any `bear`-owned Gitea repo, and every diagnostic points at the token.
+
+**Proposed fix:** an operator action, not a code change: activate the account (complete the activation that was never finished — the registration email's link, or the equivalent admin action on the host) or move the repos under an organisation, which has no activation flag. The check is the same API call: `"active":true`, then a clone.

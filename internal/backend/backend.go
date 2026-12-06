@@ -99,6 +99,11 @@ type Backend struct {
 	// ID. They are daemon-side orchestration and share the host-side jobs
 	// store and the GetProcessStatus API with in-runtime shell jobs.
 	provisionJobs map[string]*provisionJob
+	// provisionRuns tracks the same pipelines by workspace ID, which is what a
+	// destroy addresses, plus any blocking Provision call (which has no job
+	// record at all). It is how Destroy reaches a runtime that is still being
+	// provisioned. Guarded by provMu.
+	provisionRuns map[string]*provisionRun
 	provMu        sync.Mutex
 	// inflightSync counts blocking Provision calls that are running right
 	// now. Backgrounded provisions are counted by provisionJobs; a blocking
@@ -113,6 +118,11 @@ type Backend struct {
 	// (--provision-timeout). 0 leaves it bounded only by per-step timeouts
 	// (e.g. a VM's boot timeout).
 	provisionTimeout time.Duration
+	// destroyProvisionGrace bounds how long Destroy waits for an in-flight
+	// provisioning pipeline to stop before answering 409 instead of 204. 0 uses
+	// defaultDestroyProvisionGrace; it is a field rather than a constant so
+	// tests can exercise both sides of the wait without sleeping for seconds.
+	destroyProvisionGrace time.Duration
 	// capacityChecker, when non-nil, gates provisioning on host resource
 	// usage. It is consulted at the top of Provision; a failed check
 	// refuses the workspace before any clone or container work begins. It
@@ -336,6 +346,7 @@ func NewBackend(provisioner runtime.Provisioner, gitCfg gitpush.Config, sessionI
 		stateStore:        stateStore,
 		processes:         make(map[string]*managedProcess),
 		provisionJobs:     make(map[string]*provisionJob),
+		provisionRuns:     make(map[string]*provisionRun),
 	}, nil
 }
 
@@ -1126,6 +1137,15 @@ func (b *Backend) gitStatusDetail(ctx context.Context, wsState *workspaceState) 
 // Destroy tears down a workspace.
 func (b *Backend) Destroy(ctx context.Context, ws *internal.Workspace) error {
 	logger.Info("destroy", "workspace_id", ws.ID)
+
+	// A workspace that is still being provisioned is not in b.workspaces yet:
+	// its runtime belongs to the provision pipeline. Destroying it therefore
+	// means stopping that pipeline and waiting for the runtime it created to be
+	// gone, which is what this does — and why a destroy during a provision is
+	// neither a no-op nor a 204 over a VM that is still booting.
+	if err := b.stopProvisionForDestroy(ctx, ws.ID); err != nil {
+		return err
+	}
 
 	b.mu.RLock()
 	wsState, ok := b.workspaces[ws.ID]

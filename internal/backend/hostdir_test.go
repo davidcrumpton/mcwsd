@@ -35,6 +35,7 @@ func newHostDirTestBackend(t *testing.T, provisioner runtime.Provisioner) (*Back
 		workspaces:        make(map[string]*workspaceState),
 		processes:         make(map[string]*managedProcess),
 		provisionJobs:     make(map[string]*provisionJob),
+		provisionRuns:     make(map[string]*provisionRun),
 		stateStore:        store,
 		workspaceBasePath: base,
 		gitPushConfig:     gitpush.Config{AuthMode: "token"},

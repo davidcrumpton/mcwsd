@@ -122,9 +122,27 @@ Response:
 
 Destroy a workspace and clean up its runtime resources.
 
+If the workspace is still being provisioned, the daemon cancels that pipeline and
+waits for the runtime it created to be removed, so a 204 means the runtime is
+gone — never that it is still booting. The wait is bounded (30s). If the
+pipeline has not stopped by then, the response is 409 and the workspace is left
+alone; poll the provision job and retry.
+
 Response:
 
 - HTTP 204 No Content on success.
+- HTTP 409 Conflict when an in-flight provision could not be stopped in time:
+
+```json
+{
+  "error": "workspace ws-123 is still being provisioned: provision job prov-456 did not stop within 30s; poll GET /workspaces/ws-123/jobs/prov-456 and retry the destroy",
+  "workspace_id": "ws-123",
+  "job_id": "prov-456"
+}
+```
+
+`job_id` is absent when the provision was started by a blocking request, which
+has no job to poll; retry the destroy instead.
 
 ### GET /workspaces/{id}/status
 
