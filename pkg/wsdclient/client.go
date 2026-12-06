@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -265,11 +266,14 @@ func (c *Client) Destroy(ctx context.Context, workspaceID string) error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
-	return nil
+	defer resp.Body.Close()
+	return checkStatus(resp, "destroy workspace "+workspaceID)
 }
 
-// Status checks the status of a workspace.
+// Status checks the status of a workspace. The returned "status" is "alive"
+// when the workspace is live and its runtime is still running (or its runtime
+// offers no liveness probe), and "stopped" when the runtime stopped outside
+// the daemon or only a leftover state-file record remains.
 func (c *Client) Status(ctx context.Context, workspaceID string) (map[string]interface{}, error) {
 	resp, err := c.doWorkspaceRequest(ctx, "GET", workspaceID, fmt.Sprintf("/workspaces/%s/status", workspaceID), nil)
 	if err != nil {
@@ -386,8 +390,8 @@ func (c *Client) CancelJob(ctx context.Context, workspaceID, jobID string) error
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
-	return nil
+	defer resp.Body.Close()
+	return checkStatus(resp, "cancel job "+jobID)
 }
 
 // LeftoverInfo describes one tracked container from a previous, not-
@@ -449,6 +453,23 @@ func (c *Client) doRequestWithToken(ctx context.Context, method, path string, bo
 	}
 
 	return c.httpClient.Do(req)
+}
+
+// checkStatus turns a non-2xx response into an error carrying the daemon's
+// message. Endpoints whose only success signal is the status code (Destroy,
+// CancelJob) would otherwise report a 401/404/500 as success.
+func checkStatus(resp *http.Response, action string) error {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	// Bounded read: an error body is a short message, and a huge or streaming
+	// body must not be slurped into memory here.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	msg := strings.TrimSpace(string(body))
+	if msg == "" {
+		return fmt.Errorf("%s: server returned %s", action, resp.Status)
+	}
+	return fmt.Errorf("%s: server returned %s: %s", action, resp.Status, msg)
 }
 
 // WorkspaceClient is a Client bound to one workspace. Its methods deliberately

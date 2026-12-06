@@ -118,6 +118,21 @@ const dockerPlugin = {
     }
     return { native_id: nativeID, work_dir: workDir, username: "root", privilege: "root" };
   },
+  // isRunning backs the status endpoint. A container stopped or removed outside
+  // the daemon must not be reported alive. A failed inspect is only "not
+  // running" when the container is genuinely gone; any other failure (daemon
+  // unreachable) throws so the caller treats liveness as unknown.
+  isRunning(handle) {
+    validateContainerRef(str(handle.native_id));
+    const res = host.run(["docker", "inspect", "-f", "{{.State.Running}}", handle.native_id]);
+    if (res.exit_code !== 0) {
+      if (/no such (object|container)/i.test(str(res.stderr))) {
+        return false;
+      }
+      throw new Error("docker inspect failed: " + str(res.stderr));
+    }
+    return str(res.stdout).trim() === "true";
+  },
   setNetwork(handle, enabled) {
     const net = networkName();
     if (enabled) {

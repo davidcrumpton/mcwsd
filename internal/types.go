@@ -289,6 +289,24 @@ type StartProcessRequest struct {
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
+// WorkspaceStatus is what a backend can actually vouch for about a workspace.
+// It exists so the status endpoint can distinguish a live workspace from one
+// whose runtime stopped outside the daemon, instead of reporting every tracked
+// workspace as "alive".
+type WorkspaceStatus struct {
+	// Known is true when the backend tracks the workspace at all — in memory
+	// or in its persistent state file.
+	Known bool
+	// Live is true when this daemon holds an in-memory handle for the
+	// workspace, as opposed to only a state-file record of a previous run.
+	Live bool
+	// Running reports whether the runtime behind a live workspace is still
+	// running. nil means liveness could not be determined (the runtime offers
+	// no probe, or the probe failed), so callers must not treat the workspace
+	// as dead on that basis.
+	Running *bool
+}
+
 // WorkspaceBackend interface for provisioning and managing workspaces.
 type WorkspaceBackend interface {
 	Provision(ctx context.Context, req ProvisionRequest) (*ProvisionResult, error)

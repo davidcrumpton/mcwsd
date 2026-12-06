@@ -14,6 +14,7 @@ const plugin = pluginModule as unknown as {
   provision: (spec: Record<string, unknown>) => { native_id: string };
   destroyByID: (id: string) => void;
   recover: (id: string, workDir: string) => { native_id: string; work_dir: string };
+  isRunning: (h: { native_id: string }) => boolean;
   execArgs: (h: unknown, cmd: string[], wd: string, env: string[], o: { stdin: boolean; root: boolean }) => string[];
   setNetwork: (h: { native_id: string }, enabled: boolean) => void;
   bootstrapCmd: () => string[] | null;
@@ -97,6 +98,39 @@ describe("docker plugin", () => {
       run: () => ({ stdout: "", stderr: "No such container", exit_code: 1 }),
     });
     expect(() => plugin.recover("gone", "/w")).toThrow(/not found/);
+  });
+
+  it("reports a running container as alive", () => {
+    const runs: string[][] = [];
+    installMockHost({
+      run: (argv: string[]) => {
+        runs.push(argv);
+        return { stdout: "true\n", stderr: "", exit_code: 0 };
+      },
+    });
+    expect(plugin.isRunning({ native_id: "abc" })).toBe(true);
+    expect(runs[0]).toEqual(["docker", "inspect", "-f", "{{.State.Running}}", "abc"]);
+  });
+
+  it("reports a stopped container as not running", () => {
+    installMockHost({
+      run: () => ({ stdout: "false\n", stderr: "", exit_code: 0 }),
+    });
+    expect(plugin.isRunning({ native_id: "abc" })).toBe(false);
+  });
+
+  it("treats a removed container as not running", () => {
+    installMockHost({
+      run: () => ({ stdout: "", stderr: "Error: No such object: abc", exit_code: 1 }),
+    });
+    expect(plugin.isRunning({ native_id: "abc" })).toBe(false);
+  });
+
+  it("throws (unknown) when the daemon is unreachable", () => {
+    installMockHost({
+      run: () => ({ stdout: "", stderr: "Cannot connect to the Docker daemon", exit_code: 1 }),
+    });
+    expect(() => plugin.isRunning({ native_id: "abc" })).toThrow(/inspect failed/);
   });
 
   it("rejects an image that starts with '-' (option injection)", () => {

@@ -138,6 +138,11 @@ func NewStore(path string) (*Store, error) {
 		internal.Log.Warn("jobs_file_corrupt", "path", path, "error", err)
 		return s, nil
 	}
+	if entries == nil {
+		// Valid JSON `null` unmarshals to a nil map, which would panic on the
+		// first Put. Keep the empty map the constructor installed.
+		return s, nil
+	}
 	s.entries = entries
 
 	// Migrate tails written by an older version, where they lived inside the

@@ -108,6 +108,19 @@ const podmanPlugin = {
     }
     return { native_id: nativeID, work_dir: workDir, username: "root", privilege: "root" };
   },
+  // isRunning backs the status endpoint; see docker/plugin.ts for the reasoning
+  // about treating only "no such container" as definitively stopped.
+  isRunning(handle) {
+    validateContainerRef(str(handle.native_id));
+    const res = host.run(["podman", "inspect", "-f", "{{.State.Running}}", handle.native_id]);
+    if (res.exit_code !== 0) {
+      if (/no such (object|container)/i.test(str(res.stderr))) {
+        return false;
+      }
+      throw new Error("podman inspect failed: " + str(res.stderr));
+    }
+    return str(res.stdout).trim() === "true";
+  },
   execArgs(handle, cmd, workDir, env, opts) {
     const args = ["podman", "exec"];
     if (opts.stdin) args.push("-i");

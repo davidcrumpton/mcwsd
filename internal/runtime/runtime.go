@@ -210,6 +210,21 @@ type WorkspaceRecoverer interface {
 	RecoverHandle(ctx context.Context, nativeID string, workDir string) (*RuntimeHandle, error)
 }
 
+// LivenessChecker is an optional interface a Provisioner may implement to
+// report whether a previously provisioned environment is still running. It
+// exists so the status endpoint can tell a live workspace from one whose
+// runtime stopped outside the daemon (a container that was stopped, a jail
+// that was killed, a VM that was halted). A provisioner that cannot answer
+// the question leaves the interface unimplemented, and callers must treat
+// that as "unknown" rather than "dead".
+type LivenessChecker interface {
+	// IsRunning reports whether the environment behind handle still exists
+	// and is running. It returns (false, nil) only when the environment is
+	// definitively gone or stopped; an error means liveness could not be
+	// determined and the caller must not treat the workspace as dead.
+	IsRunning(ctx context.Context, handle *RuntimeHandle) (bool, error)
+}
+
 // Bootstrapper is an optional interface an ExecTransport may implement to
 // perform one-time base setup inside a freshly provisioned runtime, before
 // any project install commands run. It exists for runtimes whose base

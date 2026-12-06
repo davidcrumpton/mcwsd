@@ -120,6 +120,11 @@ func NewStore(path string) (*Store, error) {
 		internal.Log.Warn("state_file_corrupt", "path", path, "error", err)
 		return s, nil
 	}
+	if entries == nil {
+		// Valid JSON `null` unmarshals to a nil map, which would panic on the
+		// first Add. Keep the empty map the constructor installed.
+		return s, nil
+	}
 	s.entries = entries
 	return s, nil
 }

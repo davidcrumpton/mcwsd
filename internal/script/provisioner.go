@@ -71,6 +71,7 @@ var (
 	_ runtime.WorkspaceRecoverer   = (*Provisioner)(nil)
 	_ runtime.WorkspaceIDDestroyer = (*Provisioner)(nil)
 	_ runtime.OrphanCleaner        = (*Provisioner)(nil)
+	_ runtime.LivenessChecker      = (*Provisioner)(nil)
 )
 
 func (p *Provisioner) Name() string { return p.runtime.Name }
@@ -133,6 +134,32 @@ func (p *Provisioner) RecoverHandle(ctx context.Context, nativeID string, workDi
 	}
 	rh.Transport = p.newTransport(rh.NativeID, hm)
 	return rh, nil
+}
+
+// IsRunning asks the plugin whether the environment behind handle is still
+// running. It calls the optional plugin function isRunning(handle); a plugin
+// that does not define it leaves liveness undeterminable, and the error says
+// so rather than guessing.
+func (p *Provisioner) IsRunning(ctx context.Context, handle *runtime.RuntimeHandle) (bool, error) {
+	if handle == nil {
+		return false, fmt.Errorf("plugin %s: IsRunning called with a nil handle", p.runtime.Name)
+	}
+	cs, err := p.newCall(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer cs.cleanup()
+
+	val, err := p.callValue(cs, "isRunning", handleToJS(handle))
+	if err != nil {
+		cs.unwind()
+		return false, err
+	}
+	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		// The plugin has no isRunning hook: liveness cannot be determined.
+		return false, fmt.Errorf("plugin %s does not implement isRunning", p.runtime.Name)
+	}
+	return val.ToBoolean(), nil
 }
 
 func (p *Provisioner) newTransport(nativeID string, handle map[string]interface{}) *ExecTransport {

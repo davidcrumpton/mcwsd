@@ -16,6 +16,7 @@ import (
 	"os/user"
 	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -526,9 +527,33 @@ func runDaemon(
 	// Install the signal handler before any recovery or pruning work. Without
 	// this a Ctrl-C during a slow startup kills the process before cleanup
 	// can run, potentially interrupting a workspace destroy midway.
-	shutdown := make(chan os.Signal, 1)
+	shutdown := make(chan os.Signal, 2)
 	signal.Notify(shutdown, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(shutdown)
+
+	// startupCtx bounds startup work. A termination signal cancels it so a
+	// slow Validate, Init or RecoverWorkspaces aborts instead of holding
+	// shutdown hostage until it returns on its own.
+	startupCtx, startupCancel := context.WithCancel(context.Background())
+	defer startupCancel()
+
+	// One goroutine owns the signal channel. On the first signal it cancels
+	// startup work and closes shutdownSeen, which the non-blocking checks
+	// below and the final wait observe. A second signal force-exits, so an
+	// operator is never stuck behind a shutdown that hangs; the channel is
+	// buffered twice so that second signal is not dropped.
+	watcherDone := make(chan struct{})
+	defer close(watcherDone)
+	shutdownSeen := watchShutdown(shutdown, watcherDone,
+		func(sig os.Signal) {
+			internal.Log.Info("shutdown_signal_received", "signal", sig.String())
+			startupCancel()
+		},
+		func(sig os.Signal) {
+			internal.Log.Warn("second_shutdown_signal_received", "signal", sig.String(),
+				"detail", "forcing immediate exit")
+			os.Exit(1)
+		})
 
 	// Hold a pid lock for the daemon's lifetime so cleanup/status can tell
 	// that the state file is owned by a live daemon and refuse to treat its
@@ -539,8 +564,7 @@ func runDaemon(
 	}
 	defer daemonLock.Close()
 
-	if receivedShutdown(shutdown) {
-		internal.Log.Info("shutdown_signal_received")
+	if receivedShutdown(shutdownSeen) {
 		return nil
 	}
 
@@ -714,12 +738,12 @@ func runDaemon(
 	// error the operator sees immediately.
 	runtimeName := provisioner.Name()
 	if v, ok := provisioner.(runtime.Validator); ok {
-		if err := v.Validate(context.Background()); err != nil {
+		if err := v.Validate(startupCtx); err != nil {
 			return fmt.Errorf("provisioner validation failed (runtime=%s): %w", runtimeName, err)
 		}
 		internal.Log.Info("provisioner_validated", "runtime", runtimeName)
 	}
-	if err := provisioner.Init(context.Background()); err != nil {
+	if err := provisioner.Init(startupCtx); err != nil {
 		return fmt.Errorf("provisioner initialization failed (runtime=%s): %w", runtimeName, err)
 	}
 	internal.Log.Info("provisioner_initialized", "runtime", runtimeName, "plugin_version", scriptPluginRuntime.Version)
@@ -757,7 +781,7 @@ func runDaemon(
 	// Only workspaces whose containers are still running will be recovered.
 	if _, ok := provisioner.(runtime.WorkspaceRecoverer); ok {
 		internal.Log.Info("workspace_recovery_started")
-		backend.RecoverWorkspaces(context.Background())
+		backend.RecoverWorkspaces(startupCtx)
 		internal.Log.Info("workspace_recovery_complete")
 
 		// After recovery, check if there are any remaining leftovers that couldn't be recovered
@@ -793,12 +817,12 @@ func runDaemon(
 	// Reconcile persisted jobs: adopt those whose workspace survived and mark
 	// the rest interrupted. Runs after workspace recovery so it can probe a
 	// live runtime for the truth rather than trusting the stored status.
-	backend.RecoverJobs(context.Background())
+	backend.RecoverJobs(startupCtx)
 
 	// Prune-on-startup: tidy up anything the previous run's agents forgot
 	// to destroy before serving new requests. Runs once, best-effort.
 	if pruneOnStartup {
-		removed, failed := backend.Prune(context.Background(), workspaceTTL)
+		removed, failed := backend.Prune(startupCtx, workspaceTTL)
 		internal.Log.Info("startup_prune_complete", "removed", removed, "failed", failed)
 		if n := backend.PruneJobs(time.Now()); n > 0 {
 			internal.Log.Info("startup_job_prune_complete", "removed", n)
@@ -807,8 +831,7 @@ func runDaemon(
 
 	// A signal received while recovery/pruning was running must stop the
 	// daemon before it starts serving requests.
-	if receivedShutdown(shutdown) {
-		internal.Log.Info("shutdown_signal_received")
+	if receivedShutdown(shutdownSeen) {
 		return nil
 	}
 
@@ -834,7 +857,7 @@ func runDaemon(
 
 	tlsEnabled := tlsCertFile != "" && tlsKeyFile != ""
 	httpServer := &http.Server{
-		Addr:              fmt.Sprintf("%s:%d", bindAddress, port),
+		Addr:              listenAddress(bindAddress, port),
 		Handler:           server,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -890,9 +913,8 @@ func runDaemon(
 		}
 	}()
 
-	// Wait for shutdown signal
-	<-shutdown
-	internal.Log.Info("shutdown_signal_received")
+	// Wait for shutdown signal (logged by the watcher goroutine above).
+	<-shutdownSeen
 	pruneCancel()
 
 	// Stop accepting new prepare calls, let in-flight execs finish with timeout
@@ -1210,9 +1232,6 @@ func newVersionCmd() *cobra.Command {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-// receivedShutdown reports whether a termination signal is already queued.
-// It never blocks, so startup can check between expensive phases without
-// waiting for the next signal.
 // announceGeneratedToken writes the one-shot banner for a token the daemon
 // generated itself because MCWSD_TOKEN was unset.
 //
@@ -1227,7 +1246,40 @@ func announceGeneratedToken(w io.Writer, token string) {
 		ApplicationName, token)
 }
 
-func receivedShutdown(ch <-chan os.Signal) bool {
+// watchShutdown owns the signal channel for the daemon's lifetime. On the
+// first signal it calls onSignal and closes the returned channel; on a second
+// it calls onSecond (a force-exit hook). Closing done releases the goroutine
+// so a caller that returns early does not leak it.
+func watchShutdown(signals <-chan os.Signal, done <-chan struct{}, onSignal, onSecond func(os.Signal)) <-chan struct{} {
+	seen := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-signals:
+			onSignal(sig)
+			close(seen)
+			select {
+			case sig2 := <-signals:
+				onSecond(sig2)
+			case <-done:
+			}
+		case <-done:
+		}
+	}()
+	return seen
+}
+
+// listenAddress builds the host:port the HTTP server binds to. It uses
+// net.JoinHostPort so an IPv6 literal is bracketed: a bare "::1:8080" is not a
+// valid listen address, so the daemon would accept --bind ::1 and then fail to
+// listen.
+func listenAddress(bindAddress string, port int) string {
+	return net.JoinHostPort(bindAddress, strconv.Itoa(port))
+}
+
+// receivedShutdown reports whether a termination signal has already arrived.
+// It never blocks, so startup can check between expensive phases without
+// waiting for the next signal.
+func receivedShutdown(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
 		return true

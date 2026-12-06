@@ -14,6 +14,7 @@ package capacity
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,15 +60,23 @@ func (c Config) Enabled() bool {
 	return c.MemoryPercent > 0 || c.SwapPercent > 0 || c.CPUPercent > 0 || len(c.Filesystems) > 0
 }
 
-// Validate rejects nonsensical thresholds (negative or above 100 percent)
-// and filesystem rules with no path.
+// validPercent reports whether p is a usable percentage. NaN compares false
+// against every bound, so a bare range check lets it through and the limit it
+// configures is then never met — a silently disabled check. Infinities are
+// rejected for the same reason: they are never a sane threshold.
+func validPercent(p float64) bool {
+	return !math.IsNaN(p) && !math.IsInf(p, 0) && p >= 0 && p <= 100
+}
+
+// Validate rejects nonsensical thresholds (negative, above 100 percent, NaN or
+// infinite) and filesystem rules with no path.
 func (c Config) Validate() error {
 	for name, pct := range map[string]float64{
 		"memory": c.MemoryPercent,
 		"swap":   c.SwapPercent,
 		"cpu":    c.CPUPercent,
 	} {
-		if pct < 0 || pct > 100 {
+		if !validPercent(pct) {
 			return fmt.Errorf("capacity %s percent must be between 0 and 100, got %g", name, pct)
 		}
 	}
@@ -75,7 +84,7 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(rule.Path) == "" {
 			return fmt.Errorf("capacity filesystem rule is missing a path")
 		}
-		if rule.MaxPercent < 0 || rule.MaxPercent > 100 {
+		if !validPercent(rule.MaxPercent) {
 			return fmt.Errorf("capacity filesystem %q percent must be between 0 and 100, got %g", rule.Path, rule.MaxPercent)
 		}
 	}
@@ -317,7 +326,7 @@ func ParseFilesystemRules(s string) ([]FilesystemRule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid capacity filesystem rule %q: bad percent %q", entry, pctStr)
 		}
-		if pct < 0 || pct > 100 {
+		if !validPercent(pct) {
 			return nil, fmt.Errorf("invalid capacity filesystem rule %q: percent must be between 0 and 100", entry)
 		}
 		rules = append(rules, FilesystemRule{Path: path, MaxPercent: pct})

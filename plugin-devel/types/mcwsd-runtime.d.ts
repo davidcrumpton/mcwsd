@@ -366,6 +366,12 @@ export interface RuntimePlugin {
    *  which a CLI would parse as an option). */
   destroyWorkspaceByID?(id: string): void;
   recover?(nativeID: string, workDir: string): Handle;
+  /** Report whether the environment behind `handle` is still running, for the
+   *  daemon's status endpoint. Return false only when it is definitively gone
+   *  or stopped; throw when liveness cannot be determined (e.g. the container
+   *  runtime is unreachable), so the daemon treats it as unknown rather than
+   *  dead. Omit the hook if the runtime offers no cheap probe. */
+  isRunning?(handle: Handle): boolean;
   /** Remove every resource this plugin owns whose native id is not in `keep`.
    *  `keep` holds NATIVE ids of live workspaces (not workspace ids), so compare
    *  it against native ids; anything else you own is an orphan. */

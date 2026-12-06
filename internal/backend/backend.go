@@ -507,6 +507,41 @@ func (b *Backend) Leftovers() []state.Entry {
 	return entries
 }
 
+// WorkspaceStatus reports what the daemon can vouch for about workspaceID.
+//
+// The old behaviour — "known to the map or the state file, therefore alive" —
+// could not tell a live workspace from one whose runtime stopped outside the
+// daemon. This distinguishes the two and, for a live workspace, asks the
+// provisioner whether the runtime is still running when it can answer. A
+// probe failure leaves Running nil (unknown) rather than declaring the
+// workspace dead: a transient docker-daemon hiccup must not look like a
+// destroyed workspace.
+func (b *Backend) WorkspaceStatus(ctx context.Context, workspaceID string) internal.WorkspaceStatus {
+	b.mu.RLock()
+	ws, live := b.workspaces[workspaceID]
+	b.mu.RUnlock()
+
+	if live {
+		st := internal.WorkspaceStatus{Known: true, Live: true}
+		if checker, ok := b.provisioner.(runtime.LivenessChecker); ok && ws != nil && ws.handle != nil {
+			running, err := checker.IsRunning(ctx, ws.handle)
+			if err != nil {
+				logger.Info("workspace_liveness_unknown", "workspace_id", workspaceID, "reason", err.Error())
+			} else {
+				st.Running = &running
+			}
+		}
+		return st
+	}
+
+	if b.stateStore != nil {
+		if _, tracked := b.stateStore.Get(workspaceID); tracked {
+			return internal.WorkspaceStatus{Known: true}
+		}
+	}
+	return internal.WorkspaceStatus{}
+}
+
 // WorkspaceExists reports whether a workspace is known to this daemon, either
 // as a live in-memory workspace or as a tracked leftover that has not been
 // destroyed yet. It is used by the status endpoint so a nonexistent or already

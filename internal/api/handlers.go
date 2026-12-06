@@ -740,9 +740,15 @@ func (s *Server) handleDestroy(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// workspaceExister is implemented by backends that can tell whether a
-// workspace is still known (live or tracked). Kept as a narrow optional
-// interface so existing test backends do not need a new method.
+// workspaceStatusReporter is implemented by backends that can report what they
+// actually know about a workspace. Kept as a narrow optional interface so
+// existing test backends do not need a new method.
+type workspaceStatusReporter interface {
+	WorkspaceStatus(ctx context.Context, workspaceID string) internal.WorkspaceStatus
+}
+
+// workspaceExister is the older, narrower capability, used as a fallback for
+// backends that only answer "known or not".
 type workspaceExister interface {
 	WorkspaceExists(workspaceID string) bool
 }
@@ -750,14 +756,31 @@ type workspaceExister interface {
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
-	if ex, ok := s.backend.(workspaceExister); ok && !ex.WorkspaceExists(id) {
+	status := "alive"
+	if reporter, ok := s.backend.(workspaceStatusReporter); ok {
+		st := reporter.WorkspaceStatus(r.Context(), id)
+		if !st.Known {
+			http.Error(w, "workspace not found", http.StatusNotFound)
+			return
+		}
+		switch {
+		case st.Running != nil && !*st.Running:
+			// The runtime stopped outside the daemon; it is tracked but not
+			// running, so it is not "alive".
+			status = "stopped"
+		case !st.Live:
+			// Only a state-file record from a previous run remains — a
+			// leftover, not a live workspace.
+			status = "stopped"
+		}
+	} else if ex, ok := s.backend.(workspaceExister); ok && !ex.WorkspaceExists(id) {
 		http.Error(w, "workspace not found", http.StatusNotFound)
 		return
 	}
 
 	resp := map[string]interface{}{
 		"workspace_id": id,
-		"status":       "alive",
+		"status":       status,
 		"timestamp":    time.Now().Unix(),
 	}
 

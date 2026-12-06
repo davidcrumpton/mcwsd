@@ -153,6 +153,12 @@ has no job to poll; retry the destroy instead.
 
 Liveness check for a workspace.
 
+`status` is `alive` when this daemon holds a live workspace whose runtime is
+still running (or whose runtime offers no liveness probe, so it cannot be
+shown to be dead). It is `stopped` when the runtime behind a known workspace
+has stopped outside the daemon, or when only a state-file record from a
+previous run remains. An unknown workspace returns `404`.
+
 Success response:
 
 ```json
