@@ -59,6 +59,20 @@ daemon is reached through an `ssh -L` tunnel forwarded by `bbgamer`.
 The matrix tests whatever binary each daemon is *running*, not the one in this
 checkout. Check `mcwsd version` against `HEAD` before trusting a green run.
 
+### Live targets that are not `run_all.py` tiers
+
+`run_all.py`'s tiers all reach their daemons through an `ssh -L` tunnel
+forwarded by `bbgamer`. A daemon that has to run on a host holding real
+infrastructure credentials is driven directly instead, with the same
+`run_live_full_test.py`:
+
+| target | needs | guide |
+|--------|-------|-------|
+| `proxmox-lxc` | a daemon on the Proxmox API host (`pve02`) + its admin token | [PROXMOX_TESTING.md](PROXMOX_TESTING.md) |
+
+That guide is also the answer to "can this plugin be validated at all?" — it
+can, at three levels, each one a command.
+
 ## Coverage
 
 99 recorded cases, each mapped to a test. `case_inventory.py` is the inventory
@@ -98,6 +112,7 @@ tests/                                   # repo root, next to internal/ and pkg/
   run_live_full_test.py      live stages, config from the wsd plugin (section 11)
   run_all.py                 the whole matrix: offline / home / fixed / commit
   COMMIT_PR_TESTING.md       operator guide for the commit tier
+  PROXMOX_TESTING.md         validating proxmox-lxc: the live run, 3 steps
   support/
     fake_daemon.py           in-process HTTP daemon speaking the real contract
     harness.py               subprocess runners + a Tools client factory
@@ -220,3 +235,10 @@ disagree about the daemon, the script refuses to guess and lists them; pick one
 with `--instance wsd.wsd`. Exit codes: `0` passed, `1` a stage failed, `2` the
 config could not be resolved, `3` the daemon is unreachable or rejected the
 token. It is not collected by `python -m tests` (the pattern is `test_*.py`).
+
+It speaks only the daemon's HTTP contract, so it validates **whichever plugin
+the daemon loaded** — podman, docker, apple-container, proxmox-lxc. For a
+backend whose daemon has to run on a host you would not hand to CI, this is not
+a fallback but the whole live procedure: [PROXMOX_TESTING.md](PROXMOX_TESTING.md)
+walks through it for `proxmox-lxc` in three steps, and records what that run
+proves and what it does not.

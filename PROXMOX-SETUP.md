@@ -11,8 +11,9 @@ The daemon drives two separate planes:
 
 1. **Lifecycle over the Proxmox REST API.** Create, start, stop, and delete of
    each workspace container happens through the Proxmox VE API (port `8006`)
-   using `curl` and a stateless **API token** (`PVEAPIToken=…`). The token is
-   read from an environment variable, never stored in the plugin.
+   using an in-process HTTPS client (`host.http`) and a stateless **API token**
+   (`PVEAPIToken=…`). The token is read from an environment variable, never
+   stored in the plugin and never placed on a command line.
 2. **Transport over SSH.** The Proxmox REST API has no "run a command inside a
    container" endpoint, so every command the agent runs is executed by SSHing
    into the container's IP address — the same remote model as the
@@ -165,7 +166,7 @@ mcwsd daemon \
 | `--proxmox-api-url` | *(required)* | Proxmox VE API base URL, e.g. `https://pve.example:8006` |
 | `--proxmox-node` | *(required)* | Node name containers are created on |
 | `--proxmox-token-env` | `PVE_API_TOKEN` | Env var holding the API token |
-| `--proxmox-insecure-tls` | `true` | Accept the self-signed PVE cert (`curl -k`) |
+| `--proxmox-insecure-tls` | `true` | Accept the self-signed PVE certificate |
 | `--proxmox-storage` | `local` | Storage for the rootfs volume |
 | `--proxmox-ostemplate` | *(required)* | Template/OCI volume, e.g. `local:vztmpl/debian-12-standard_….tar.zst` |
 | `--proxmox-ostype` | `debian` | `debian`, `ubuntu`, `alpine`, `unmanaged`, … |
@@ -200,8 +201,10 @@ containers are never touched.
 
 - **`proxmox API token not found`**: `PVE_API_TOKEN` is not exported on the
   daemon host, or `--proxmox-token-env` names the wrong variable.
-- **`curl … failed` / connection refused**: wrong `--proxmox-api-url`, the node
+- **API request fails / connection refused**: wrong `--proxmox-api-url`, the node
   is down, or the daemon host cannot reach port `8006`.
+- **every API call fails with a TLS error**: `--proxmox-insecure-tls false`
+  against the self-signed PVE certificate. It defaults to `true`.
 - **create task fails**: the token lacks `VM.Allocate`/`VM.Config.Disk`, the
   storage is full, or `--proxmox-ostemplate` is not present on that storage.
 - **timed out waiting for a task/container**: watch `mcwsd … 2>&1 | grep
@@ -224,3 +227,43 @@ container provides:
   "notes": "This Debian container has apt. git and ca-certificates are installed by the daemon; install additional packages with apt. Network is always available."
 }
 ```
+
+## 9. Validating the plugin
+
+The plugin is testable, at three levels — each one a command, not a
+click-through:
+
+```sh
+# 1. the plugin's own logic, offline, against a mock host (41 tests, ~0.3 s)
+cd plugin-devel && npx vitest run plugins/proxmox-lxc
+
+# 2. the deployed artifact is the current build of that source
+cd plugin-devel && node scripts/build.js --check
+
+# 3. the live contract, through a real container: start the daemon, then
+load_project
+mcwsd daemon --plugin plugins/proxmox-lxc.js \
+  --proxmox-api-url https://pve02.crumpton.org:8006 --proxmox-node pve02 \
+  --proxmox-storage local-lvm \
+  --proxmox-ostemplate local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst \
+  --proxmox-bridge vmbr0 --proxmox-ssh-key /Users/bear/.ssh/opnsense_ed25519 \
+  --debug --workspace-auth-mode strict --port 8060
+tests/run_live_full_test.py --instance wsd.wsd
+```
+
+Level 3 provisions a workspace, exercises exec / files / background jobs /
+artifacts, and destroys it. Two details decide whether it can work at all:
+
+- **`MCWSD_TOKEN` must be exported before the daemon starts.** Workspace tokens
+  are HMACs keyed by the admin token, and a daemon started without it mints a
+  random admin token for that run only — so the token in
+  `~/.config/llmcf/plugins.json` stops matching. `load_project` exports it (and
+  `PVE_API_TOKEN`) from the operator's `gkm` store.
+- **`--port` must match `wsd_base_url`** in the same config, and
+  `--plugin plugins/proxmox-lxc.js` is relative to the repo root.
+
+[`tests/PROXMOX_TESTING.md`](tests/PROXMOX_TESTING.md) is the full guide: the
+live run step by step, what a healthy run looks like, what the live run proves
+that the offline tests cannot, and what none of the three levels covers
+(concurrency, TTL prune, failure injection, `recover`, static/pool addressing,
+non-root login).
