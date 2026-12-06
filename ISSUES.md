@@ -120,7 +120,7 @@ There was a second, less obvious casualty. Because the supervisor kept the **fir
 
 ### The cap runs in awk, because a shell cannot truncate a long line
 
-The first version of this fix truncated with the shell's `printf '%.*s'`, whose precision POSIX defines as the maximum number of *bytes* written for `%s`. That is correct on Linux and macOS and was wrong on OpenBSD. Running the suite on the real hosts (`tests/run_all.py` / `FULL_TEST_SUITE.md`) showed:
+The first version of this fix truncated with the shell's `printf '%.*s'`, whose precision POSIX defines as the maximum number of *bytes* written for `%s`. That is correct on Linux and macOS and was wrong on OpenBSD. Running the suite on the real hosts (`tests/run_all.py`) showed:
 
 ```
 $ ./backend.test -test.run TestLogCapStillDrainsAfterLimit   # OpenBSD 7.9
@@ -731,3 +731,23 @@ Four distinct faults were stacked on top of each other, and fixing any one alone
 
 **Hygiene note:** while diagnosing this, both tokens were printed in full to the session transcript (`od -c` of the file, and a masked-`awk` that only masked values over 20 chars on the second pass). If that transcript is retained or shared, rotate both tokens.
 
+
+---
+
+## Test Harness
+
+### The harness covers podman and docker but not Proxmox
+
+`tests/run_all.py` drives two home daemons (`HOME_DAEMONS`: podman scoped on bbgamer, docker strict on bbgamer) and the five fixed VMs. The Proxmox LXC backend is exercised by no tier.
+
+This was an explicit requirement of the original harness brief ("ProxMox requires the ProxMox token loaded") and is the last one still unmet. It is not a small addition: `PROXMOX-SETUP.md` says the plugin needs `--proxmox-*` flags and the `pve02` host, so it cannot follow the home tier's "start a daemon on bbgamer and tunnel to it" shape — it needs its own daemon-spec entry, the token sourced the way `forge.env` is sourced for the commit tier, and a preflight check that the Proxmox API answers before the tier runs. Without that preflight, an unloaded token looks like a provisioning bug in the plugin rather than a missing credential.
+
+**Impact:** Low for releases (the plugin has its own tests and is not the default backend), medium for confidence: the four remaining backends are covered and this one silently is not.
+
+### Deploying a new build to the fixed hosts is still manual
+
+Every run of `tests/run_all.py --tiers fixed` tests whatever binary each VM was last started with, and nothing compares that to `HEAD`. Keeping the six hosts current is a hand-run sequence: cross-build six binaries, `scp` them to bbgamer, `scp` them on to each VM, install with that host's escalation (`sudo`/`doas`, `/usr/local/bin` vs `/usr/pkg/bin`, `rc.d` vs `svcadm`), restart, then verify each with `mcwsd version`. It takes about ten minutes and it is easy to skip — a run reported as "20 passed" against a build six commits old is not the result anyone thinks they got.
+
+The original brief asked for this to be automated and preferred not to hand-roll shell scripts ("Ansible is okay to use but options for delivery and automation need to be thought out"). Ansible is the obvious candidate but is heavier than the problem: six hosts, one binary each, five of them reachable only through bbgamer. A `--deploy` mode on `run_all.py` that reuses `FIXED_VMS` (which already carries each host's escalation method) would need no new dependency and would put the version check next to the run that depends on it.
+
+**Impact:** Medium — a stale binary makes a green run meaningless in a way that is invisible from the summary line.

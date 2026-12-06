@@ -1,4 +1,4 @@
-# Commit + PR across forges — setup & provisioning
+# Commit + PR across forges — the commit tier
 
 This is the operator guide for the harness's **commit** tier (`tests/run_all.py
 --tiers commit`). It exercises `commit_and_pr` (provision a workspace from a
@@ -12,20 +12,34 @@ The tier runs in two modes:
 | **collect** (default) | `run_all.py --tiers commit` | Probes each target: is the forge API reachable, does the ssh key authenticate (and can it write), and which API token is still missing. Prints provisioning steps. **Pushes nothing.** |
 | **live** | `run_all.py --tiers commit --commit-live` | For every target that is READY, actually pushes a branch and opens a PR/MR. NEEDS targets are skipped with the reason. |
 
-Right now (before provisioning) a **collect** run reports:
+## What a healthy collect run looks like
+
+All four targets provisioned, as they are now:
 
 ```
-[skip] github/freebsd              https read failed (make public); https→ssh convert; write ok
-                                   NEEDS repo readable over https (make it public)
-[skip] forgejo/forge.crumpton.org  api 200; needs token for clone+push (https); NEEDS MCWSD_FORGEJO_TOKEN
-[skip] gitea/git.crumpton.org      api 200; ssh read ok; write ok; NEEDS MCWSD_GITEA_TOKEN
-[skip] gitlab/gitlab.crumpton.org  api 401; ssh read ok; write ok; NEEDS MCWSD_GITLAB_TOKEN
+### tier: commit (collect-only: no pushes)
+  [PASS] commit/github/freebsd :: readiness
+        vm daemon (credentials live on the VM); api 200; https read ok (public); https→ssh convert; write ok
+  [PASS] commit/forgejo/forge.crumpton.org :: readiness
+        api 200; clone+push via token (https)
+  [PASS] commit/gitea/git.crumpton.org :: readiness
+        api 200; ssh read ok; write ok
+  [PASS] commit/gitlab/gitlab.crumpton.org :: readiness
+        api 401; ssh read ok; write ok
+
+  All commit/PR targets have their credentials; nothing to provision.
 ```
 
-So: the gitea/gitlab **ssh read+write** already works from the jump host; the
-GitHub **ssh push (convert) works too** — the only things missing are the **API
-token** each forge needs to open the PR/MR, plus **making the GitHub repo
-public** so its https clone works (see below).
+Anything else is a regression to chase, not a setup step. Two rows are worth
+reading carefully when they change:
+
+- **gitlab `api 401`** is expected and harmless. The probe reaches the API but
+  presents no GitLab PAT; the **push is ssh and works**, and a live run's merge
+  request uses `MCWSD_GITLAB_TOKEN` from `forge.env`, which the probe does not
+  consult. A `NEEDS MCWSD_GITLAB_TOKEN` row *is* a problem.
+- **github `https read ok (public)`** — if this flips to a read failure, the
+  test repo has been made private again and the clone will fail before the
+  convert-on-push is ever reached. See the convert node below.
 
 ## Targets
 
@@ -72,7 +86,7 @@ needs a token and no key.
 **Every forge still needs an API token**, even the ssh ones: opening the PR/MR
 is an API call, not a git operation.
 
-## What you need to provision
+## Provisioning a new target (setup history)
 
 All three non-GitHub tokens go in **one file on bbgamer**:
 
@@ -89,7 +103,9 @@ MCWSD_GITLAB_TOKEN=...    # gitlab token, api scope,         on crumptonorg/node
 
 The harness sources this file into each throwaway daemon's environment (the
 daemon passes startup validation with it), and uses it to report which tokens
-are still missing.
+are still missing. **The daemon does not read this file itself** — whatever
+starts it must source it (`set -a; . ~/.config/mcwsd/forge.env; set +a`), which
+is why the harness does so explicitly.
 
 ### Per-forge token creation
 
@@ -105,10 +121,15 @@ are still missing.
   (already working).
 - **GitHub** — no token to add on bbgamer; `freebsd` already has `GITHUB_TOKEN`
   + `id_ed25519`. Its token needs pull-request write on
-  `davidcrumpton/mcwsd-test-commit` (see `ISSUES.md`). **The one thing you must
-  do:** make `davidcrumpton/mcwsd-test-commit` **public** (Settings → General →
-  Visibility → Public), keeping freebsd's ssh key as a collaborator with write.
-  Without public read the https clone fails before the convert-on-push runs.
+  `davidcrumpton/mcwsd-test-commit` (see `ISSUES.md`). The repo must be
+  **public** (Settings → General → Visibility → Public), keeping freebsd's ssh
+  key as a collaborator with write. Without public read the https clone fails
+  before the convert-on-push runs.
+
+Beware two similarly named forges: `forge.crumpton.org` is **Forgejo** and
+`git.crumpton.org` is **Gitea**. Their tokens are not interchangeable, and a
+token paired with the wrong host returns 401 from a perfectly valid token — see
+`ISSUES.md`, "GitHub commit/PR daemon (freebsd) has an invalid `GITHUB_TOKEN`".
 
 ### SSH keys (gitea, gitlab, and the GitHub convert push)
 

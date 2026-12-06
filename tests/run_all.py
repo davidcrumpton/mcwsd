@@ -6,7 +6,7 @@ Why this exists
 The live testing used to be manual: start a daemon by hand on a host, export a
 couple of variables, remember whether you wanted a forge URL or a blank
 workspace, and repeat for each OS. This file is the single entry point that
-does all of it in one command, and it is the file FULL_TEST_SUITE.md asks for.
+does all of it in one command.
 
 The shape of the problem (validated on the real hosts, 2026-12)
 ---------------------------------------------------------------
@@ -40,9 +40,9 @@ commit    commit+PR across forge families (GitHub, Forgejo, Gitea, GitLab), one
           actually push a branch and open a real PR/MR for each READY target.
           Runs in one client process so the strict-mode workspace token binds.
 
-"With a forge URL" vs "without" (FULL_TEST_SUITE.md requirement 1 and 2) is the
-blank-vs-repo axis of the home tier: a blank workspace needs no forge at all,
-and the repo workspace clones a public forgejo repository anonymously.
+"With a forge URL" vs "without" is the blank-vs-repo axis of the home tier: a
+blank workspace needs no forge at all, and the repo workspace clones a public
+forgejo repository anonymously.
 
 Exit codes
 ----------
@@ -86,7 +86,7 @@ DEFAULT_REF = "main"
 # The GitHub repo for the commit+PR test, as an HTTPS url ON PURPOSE: freebsd is
 # the ONE daemon with --git-push-url-policy=convert, so provisioning from an
 # https url exercises the https->ssh rewrite on push (the whole point -- see
-# COMMIT_PR_TESTING.md). The clone reads anonymously over https, so this repo
+# tests/COMMIT_PR_TESTING.md). The clone reads anonymously over https, so this repo
 # MUST be public; push/PR then use freebsd's id_ed25519 + GITHUB_TOKEN (token
 # needs pull-request write; see ISSUES.md). Do not change this to an ssh url.
 DEFAULT_COMMIT_REPO = "https://github.com/davidcrumpton/mcwsd-test-commit.git"
@@ -96,7 +96,7 @@ DEFAULT_COMMIT_REPO = "https://github.com/davidcrumpton/mcwsd-test-commit.git"
 COMMIT_HOST = "freebsd"
 
 # ---------------------------------------------------------------------------
-# Commit/PR targets -- one per forge family. See COMMIT_PR_TESTING.md.
+# Commit/PR targets -- one per forge family. See tests/COMMIT_PR_TESTING.md.
 #
 # Both the provisioning *clone* and the *push* run host-side in the daemon
 # process (internal/backend: provision.go cloneRepo, backend.go PushAndOpenMR),

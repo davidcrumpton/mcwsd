@@ -30,9 +30,38 @@ rather than failing with eighty import errors.
 `go test ./...` is unaffected: `tests/` contains no Go files, so the Go tool
 skips it.
 
+## The full matrix (`run_all.py`)
+
+`python -m tests` is the offline suite only. The live matrix — real daemons on
+real operating systems — is a separate entry point in this directory:
+
+```sh
+tests/run_all.py --tiers offline   # just the offline suite (~15 s)
+tests/run_all.py --tiers home      # bbgamer podman/docker daemons (~1 min)
+tests/run_all.py --tiers fixed     # the five OS VMs
+tests/run_all.py --tiers commit    # commit+PR probe per forge (pushes nothing)
+tests/run_all.py --tiers all       # everything (~15 min)
+tests/run_all.py --list            # what each tier would do
+```
+
+Its docstring is the reference for tiers, tunnels and exit codes; run it with
+`--help` for the modifiers. Two things it assumes, both documented at the top of
+the file: the *client* runs here with this repo's `venv/`, and every remote
+daemon is reached through an `ssh -L` tunnel forwarded by `bbgamer`.
+
+| tier | needs | guide |
+|------|-------|-------|
+| `offline` | nothing | this file |
+| `home` | `bbgamer`, podman + docker | — |
+| `fixed` | the five VMs, `ssh` to `bbgamer` | — |
+| `commit` | forge tokens in `bbgamer:~/.config/mcwsd/forge.env` | [COMMIT_PR_TESTING.md](COMMIT_PR_TESTING.md) |
+
+The matrix tests whatever binary each daemon is *running*, not the one in this
+checkout. Check `mcwsd version` against `HEAD` before trusting a green run.
+
 ## Coverage
 
-82 recorded cases, each mapped to a test. `case_inventory.py` is the inventory
+99 recorded cases, each mapped to a test. `case_inventory.py` is the inventory
 of record; `test_inventory.py` is the gate that keeps it honest.
 
 | Section | Positive | Negative | Cases |
@@ -44,10 +73,11 @@ of record; `test_inventory.py` is the gate that keeps it honest.
 | 5. Artifacts | 3 | 1 | **4** |
 | 6. Background jobs | 5 | 2 | **7** |
 | 7. `commit_and_pr` | 1 | 3 | **4** |
-| 8. CLI script contract (`test_mcwsd_cli.py`) | 11 | 6 | **17** |
+| 8. CLI script contract (`test_mcwsd_cli.py`) | 12 | 6 | **18** |
 | 9. Function-test script contract (`test_mcwsd_functions.py`) | 7 | 3 | **10** |
 | 10. Transport & error reporting | 0 | 4 | **4** |
-| **Total** | **51** | **31** | **82** |
+| 11. Live runner (`run_live_full_test.py`) | 10 | 6 | **16** |
+| **Total** | **62** | **37** | **99** |
 
 Section 10 is negative by design (error reporting has no happy path) and is
 declared as such in `case_inventory.NEGATIVE_ONLY_SECTIONS`.
@@ -65,6 +95,9 @@ tests/                                   # repo root, next to internal/ and pkg/
   test_functions_positive.py test_mcwsd_functions.py         (section 9)
   test_functions_negative.py test_mcwsd_functions.py         (section 9)
   test_live.py               opt-in, real daemon
+  run_live_full_test.py      live stages, config from the wsd plugin (section 11)
+  run_all.py                 the whole matrix: offline / home / fixed / commit
+  COMMIT_PR_TESTING.md       operator guide for the commit tier
   support/
     fake_daemon.py           in-process HTTP daemon speaking the real contract
     harness.py               subprocess runners + a Tools client factory
