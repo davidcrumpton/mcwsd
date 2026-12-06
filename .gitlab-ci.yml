@@ -161,7 +161,12 @@ release-check:
   # Full history: the changelog is generated from it.
   variables:
     GIT_DEPTH: "0"
-  image: goreleaser/goreleaser:v2.20.5
+  # The goreleaser image's ENTRYPOINT *is* goreleaser, so without this override
+  # GitLab's `sh -c '<script>'` becomes `goreleaser sh -c ...` and dies with
+  # "unknown shorthand flag: 'c' in -c".
+  image:
+    name: goreleaser/goreleaser:v2.20.5
+    entrypoint: [""]
   script:
     # Publishing, SBOMs and signing are disabled so this needs no credentials.
     # It still parses every pipe and renders the archive, package, formula and
