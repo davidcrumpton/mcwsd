@@ -48,16 +48,32 @@ Two more were in that category:
   the directory is quiescent. Recorded in
   [ISSUES.md](ISSUES.md#a-cancel-returned-while-the-jobs-supervisor-was-still-writing).
 - [ ] **`TestBackgroundJobLifecycle`** ([`process_test.go:215`](internal/backend/process_test.go#L215))
-  is a *different* failure and the one to look at first, because it is an
-  assertion, not teardown: `process_test.go:254: final status = "failed", want
-  succeeded`, for a command that ends in `printf 'bye\n'` and exits 0. Either
-  the daemon recorded a non-zero exit for a job that succeeded, or the job hit
-  an internal timeout under load. That distinction is not yet known.
+  is a *different* failure and the remaining one, because it is an assertion,
+  not teardown: `final status = "failed", want succeeded`, for a command that
+  ends in `printf 'bye\n'` and exits 0.
+
+  Still open, but no longer blind. The test's deadline was `15s` against a
+  `15s` `jobStartTimeout`, and `startedAt` is stamped before the deadline is
+  computed, so the daemon's verdict always won and the test could never print
+  its own "job did not finish". It now waits `2 * jobStartTimeout` and, on
+  failure, reports the elapsed time, the recorded exit code and the job's raw
+  state files (`launched`, `shim`, `pid`, `pgid`, `exit_code`, `status`).
+
+  That is what settles the open question, and the next OpenBSD failure answers
+  it without further guessing: `exit_code` present with a non-zero value means
+  the shell itself exited non-zero (141 for SIGPIPE, say), while `exit_code`
+  absent alongside a recorded exit code of `1` means the daemon forced the
+  failure — `gone`, or still `starting` past `jobStartTimeout`. Nothing has
+  been changed to fix it yet, deliberately: the mechanism is not known, and a
+  change that made either path less likely would only hide it.
 
 Three runs produced three different failing tests (run 1: the documented one
 plus `TestJobPerWorkspaceLimit`; the retry: `TestBackgroundJobLifecycle`), and
-all three pass 3x locally on darwin. So this is load/timing on a 2-CPU shell
-executor, not a logic bug that reproduces anywhere else.
+all three passed 3x locally on darwin at the time. `TestJobPerWorkspaceLimit`
+has since been made to fail 3 runs in 3 on darwin by giving its job a
+SIGTERM-ignoring descendant (see above), so the teardown class is no longer
+darwin-invisible; the remaining one is still load/timing on a 2-CPU shell
+executor and reproduces nowhere else yet.
 
 It matters more now than it did: `bsd-test` has no `allow_failure`, and
 `only_allow_merge_if_pipeline_succeeds` is now `true` on the project. A job

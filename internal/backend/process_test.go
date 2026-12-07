@@ -212,6 +212,29 @@ func pollProcess(t *testing.T, b *Backend, ws *internal.Workspace, id, cursor st
 	}
 }
 
+// jobDirState renders a job's raw state files for a failure message.
+//
+// Which of them exist, and what they say, is what separates the two ways a job
+// can end up reported as failed: the supervisor writing a non-zero exit_code of
+// its own (the shell it ran really did exit non-zero, e.g. 141 for SIGPIPE), or
+// the daemon concluding the supervisor died without recording one -- "gone", or
+// "starting" past jobStartTimeout -- which records exit code 1 with no
+// exit_code file at all. Without this, a failure says only "failed".
+func jobDirState(b *Backend, ws *internal.Workspace, id string) string {
+	jobDir := workspaceJobDir(ws.ID) + "/" + id
+	tr := b.workspaces[ws.ID].handle.Transport
+	parts := make([]string, 0, 6)
+	for _, name := range []string{"launched", "shim", "pid", "pgid", "exit_code", "status"} {
+		data, err := tr.ReadFile(context.Background(), jobDir+"/"+name)
+		if err != nil {
+			parts = append(parts, name+"=<absent>")
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%q", name, strings.TrimSpace(string(data))))
+	}
+	return "job state: " + strings.Join(parts, " ")
+}
+
 func TestBackgroundJobLifecycle(t *testing.T) {
 	b, ws := newJobTestBackend(t)
 	ctx := context.Background()
@@ -233,7 +256,14 @@ func TestBackgroundJobLifecycle(t *testing.T) {
 	var collected strings.Builder
 	cursor := ""
 	var lastStatus internal.ProcessStatus
-	deadline := time.Now().Add(15 * time.Second)
+	var exitCode int
+	started := time.Now()
+	// Deliberately well past jobStartTimeout. The daemon fails a job that has
+	// not started after that long, and startedAt is stamped before this
+	// deadline is computed, so a deadline of the same order (it was 15s
+	// against a 15s jobStartTimeout) lets the daemon's verdict always win and
+	// hides which of the two the test observed.
+	deadline := started.Add(2 * jobStartTimeout)
 	for {
 		res, err := b.GetProcessStatus(ctx, ws, info.ID, cursor)
 		if err != nil {
@@ -242,16 +272,21 @@ func TestBackgroundJobLifecycle(t *testing.T) {
 		collected.WriteString(res.Output)
 		cursor = res.Cursor
 		lastStatus = res.Status
+		exitCode = res.ExitCode
 		if cursor == "done" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("job did not finish; status=%s", res.Status)
+			t.Fatalf("job did not finish after %s; status=%s exit=%d; %s",
+				time.Since(started).Round(time.Millisecond), res.Status, res.ExitCode,
+				jobDirState(b, ws, info.ID))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if lastStatus != internal.ProcessSucceeded {
-		t.Fatalf("final status = %q, want succeeded", lastStatus)
+		t.Fatalf("final status = %q, want succeeded (after %s, exit %d); %s\ncollected output:\n%s",
+			lastStatus, time.Since(started).Round(time.Millisecond), exitCode,
+			jobDirState(b, ws, info.ID), collected.String())
 	}
 
 	got := collected.String()
