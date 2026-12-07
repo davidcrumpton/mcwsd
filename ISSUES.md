@@ -180,6 +180,18 @@ Pre-existing and still open. It fails about 2 runs in 3 on OpenBSD with `TempDir
 
 ---
 
+### A Cancel Returned While the Job's Supervisor Was Still Writing
+
+`TestJobPerWorkspaceLimit` failed on the OpenBSD runner with `TempDir RemoveAll cleanup: unlinkat .../proc-<id>: directory not empty`. The job it starts is `sleep 30`, killed by the test's deferred `KillProcess`, so the process still writing was not the job — it was the job's supervisor.
+
+The supervisor does not always die with the job it supervises. The launcher uses `setsid(1)` where it exists, which makes the supervisor its own session leader and therefore the leader of the group the kill signals. OpenBSD and macOS have only the `setsid(2)` syscall and no `setsid(1)` binary, so the launcher falls back to `nohup` and the supervisor enables job control instead, recording the *child's* process group in `pgid`. Signalling that group therefore leaves the supervisor alive in its own group, where it goes on to drain the stream readers, remove the fifos and write `exit_code`/`status` into the job directory. `KillProcess` returned as soon as its pid-wait loop broke, so those writes could land after the caller had already begun cleaning up: `t.TempDir()`'s `RemoveAll` in the test, `removeWorkspaceJobDir`'s `rm -rf` on a workspace destroy in production. Confirmed by hand on the no-setsid path — `shim=19693`, `pid=19703`, `pgid=19703` — the supervisor is not in the group that was killed.
+
+**Fix:** `cancelProcess` now waits, bounded by `jobSupervisorExitWait`, for the supervisor's recorded pid to disappear before it finalizes the record. A cancel that returns now means the job is stopped *and* its directory is quiescent, and the output tail captured immediately afterwards is the complete one rather than whatever had been flushed. The wait costs one extra probe in the common case, because the supervisor is usually already gone.
+
+**Reproduced on darwin.** It needs a job with a descendant that ignores SIGTERM and holds the job's output fds, plus a job whose process group was not recorded — `pgid=<absent>` is common enough in the test backend to have been observed in a plain run. Only the child pid is signalled then, so the descendant keeps the supervisor's stream readers from seeing EOF and the supervisor outlives the kill by its two-second watchdog. `TestKillProcessWaitsForSupervisorExit` uses exactly that command and fails 3 runs in 3 without the wait and passes 3 in 3 with it. `TestWaitForJobSupervisorExit` pins the wait's semantics directly against a stand-in process, so it fails if the wait ever reports a running supervisor as gone.
+
+---
+
 ### A Retained Tail's `ts` Is the Capture Instant, Not the Write Time
 
 Each log record's `ts` is set by `time.Now()` when the daemon *encodes* the line, and the raw stream files carry no timing information at all. While polling that is close to the write time, but `captureJobTail` reads the whole retained tail at one moment, so every record is stamped as it is encoded — microseconds apart, however far apart the lines were really written. A job that printed `early`, slept a second, then printed `late` produces two retained records about **18 µs** apart. The sub-millisecond precision is fabricated: it reads as a write time and is not one.

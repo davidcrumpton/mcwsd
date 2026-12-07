@@ -668,6 +668,86 @@ func (b *Backend) waitForJobStateFile(ctx context.Context, wsState *workspaceSta
 	}
 }
 
+// jobSupervisorExitWait bounds how long a cancel waits for the job's supervisor
+// to exit once the job has been signalled. The supervisor's own drain is bounded
+// by the two-second watchdog it starts after its child exits, so this only has to
+// cover that plus scheduling.
+const jobSupervisorExitWait = jobKillGrace
+
+// jobSupervisorState reports whether the process that recorded itself in the
+// job's "shim" file is still running. "absent" means the supervisor never got as
+// far as writing it, so there is nothing to wait for.
+//
+// The liveness test is the same one probeProcess uses, and for the same reason:
+// kill -0 fails for both "no such process" and "not permitted to signal it" (a
+// probe may run as a different user than the supervisor), so ps is the fallback.
+func (b *Backend) jobSupervisorState(ctx context.Context, wsState *workspaceState, jobDir string) (string, error) {
+	script := fmt.Sprintf(
+		`d=%s
+if [ ! -f "$d/shim" ]; then
+  printf 'absent\n'
+  exit 0
+fi
+spid=$(cat "$d/shim" 2>/dev/null)
+case "$spid" in
+''|*[!0-9]*)
+  printf 'absent\n' ;;
+*)
+  if kill -0 "$spid" 2>/dev/null || ps -p "$spid" >/dev/null 2>&1; then
+    printf 'alive\n'
+  else
+    printf 'dead\n'
+  fi ;;
+esac`, shellQuote(jobDir))
+
+	res, err := wsState.handle.Transport.Exec(ctx, []string{"sh", "-c", script}, wsState.handle.WorkDir, nil)
+	if err != nil {
+		return "", err
+	}
+	if res == nil {
+		return "", fmt.Errorf("supervisor probe returned no result")
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("supervisor probe failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	state := strings.TrimSpace(res.Stdout)
+	if state != "alive" && state != "dead" && state != "absent" {
+		return "", fmt.Errorf("supervisor probe returned %q", state)
+	}
+	return state, nil
+}
+
+// waitForJobSupervisorExit blocks until the job's supervisor is no longer
+// running, giving up after timeout or when the context ends. It returns true
+// when the supervisor is confirmed gone.
+//
+// This exists because the supervisor does not always die with the job. The
+// launch uses setsid(1) where it exists, which makes the supervisor its own
+// session leader and therefore the leader of the group the kill signals — but
+// OpenBSD and macOS have only the setsid(2) syscall, so the launcher falls back
+// to nohup and the supervisor enables job control instead, recording the
+// *child's* group in "pgid". Signalling that group then leaves the supervisor
+// alive in its own group, draining the stream readers, removing the fifos and
+// writing exit_code/status into the job directory. Verified by hand on the
+// no-setsid path: shim=19693, pid=19703, pgid=19703.
+func (b *Backend) waitForJobSupervisorExit(ctx context.Context, wsState *workspaceState, jobDir string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		state, err := b.jobSupervisorState(ctx, wsState, jobDir)
+		if err == nil && (state == "dead" || state == "absent") {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
 // killJobProcessGroupAfterLaunch signals a job whose launch reply was lost, so
 // the daemon does not know whether the runtime started the supervisor.
 //
@@ -1573,6 +1653,16 @@ func (b *Backend) cancelProcess(wsState *workspaceState, proc *managedProcess, t
 	defer cancel()
 	if _, err := wsState.handle.Transport.Exec(killCtx, []string{"sh", "-c", buildKillCommand(jobDir)}, wsState.handle.WorkDir, nil); err != nil {
 		logger.Warn("process_kill_failed", "process_id", proc.id, "error", err)
+	}
+
+	// On the no-setsid path the kill above does not reach the supervisor (see
+	// waitForJobSupervisorExit), so it may still be draining readers and
+	// writing exit_code/status into the job directory. Returning now would
+	// leave that directory being written to after the cancel has been
+	// reported, which races a workspace teardown's rm -rf and a test's
+	// TempDir cleanup, and can capture an incomplete output tail below.
+	if !b.waitForJobSupervisorExit(killCtx, wsState, jobDir, jobSupervisorExitWait) {
+		logger.Warn("process_cancel_supervisor_survived", "process_id", proc.id)
 	}
 
 	// Capture whatever output the job produced and persist the terminal state

@@ -36,12 +36,17 @@ at [ISSUES.md:177](ISSUES.md#L177) — a `t.TempDir()` cleanup race where a
 background goroutine is still writing job logs when the test returns,
 "fails about 2 runs in 3 on OpenBSD", and "also fails on unmodified `HEAD`".
 
-Two more are **not** documented anywhere, and are the same class or worse:
+Two more were in that category:
 
-- [ ] **`TestJobPerWorkspaceLimit`** ([`process_test.go:760`](internal/backend/process_test.go#L760))
-  fails identically: `TempDir RemoveAll cleanup: unlinkat .../proc-<id>:
+- `TestJobPerWorkspaceLimit` ([`process_test.go:760`](internal/backend/process_test.go#L760))
+  failed identically: `TempDir RemoveAll cleanup: unlinkat .../proc-<id>:
   directory not empty`. It starts `sleep 30` jobs, so a process is still
-  alive inside the temp dir at cleanup.
+  alive inside the temp dir at cleanup. **Closed:** the process was the job's
+  supervisor, which on the no-setsid path is not in the group the kill signals
+  and outlived it to write `exit_code`/`status` into the job directory.
+  `KillProcess` now waits for it to exit before returning, so a cancel means
+  the directory is quiescent. Recorded in
+  [ISSUES.md](ISSUES.md#a-cancel-returned-while-the-jobs-supervisor-was-still-writing).
 - [ ] **`TestBackgroundJobLifecycle`** ([`process_test.go:215`](internal/backend/process_test.go#L215))
   is a *different* failure and the one to look at first, because it is an
   assertion, not teardown: `process_test.go:254: final status = "failed", want
