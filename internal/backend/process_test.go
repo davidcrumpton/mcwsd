@@ -212,6 +212,29 @@ func pollProcess(t *testing.T, b *Backend, ws *internal.Workspace, id, cursor st
 	}
 }
 
+// jobDirState renders a job's raw state files for a failure message.
+//
+// Which of them exist, and what they say, is what separates the two ways a job
+// can end up reported as failed: the supervisor writing a non-zero exit_code of
+// its own (the shell it ran really did exit non-zero, e.g. 141 for SIGPIPE), or
+// the daemon concluding the supervisor died without recording one -- "gone", or
+// "starting" past jobStartTimeout -- which records exit code 1 with no
+// exit_code file at all. Without this, a failure says only "failed".
+func jobDirState(b *Backend, ws *internal.Workspace, id string) string {
+	jobDir := workspaceJobDir(ws.ID) + "/" + id
+	tr := b.workspaces[ws.ID].handle.Transport
+	parts := make([]string, 0, 6)
+	for _, name := range []string{"launched", "shim", "pid", "pgid", "exit_code", "status"} {
+		data, err := tr.ReadFile(context.Background(), jobDir+"/"+name)
+		if err != nil {
+			parts = append(parts, name+"=<absent>")
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%q", name, strings.TrimSpace(string(data))))
+	}
+	return "job state: " + strings.Join(parts, " ")
+}
+
 func TestBackgroundJobLifecycle(t *testing.T) {
 	b, ws := newJobTestBackend(t)
 	ctx := context.Background()
@@ -233,7 +256,14 @@ func TestBackgroundJobLifecycle(t *testing.T) {
 	var collected strings.Builder
 	cursor := ""
 	var lastStatus internal.ProcessStatus
-	deadline := time.Now().Add(15 * time.Second)
+	var exitCode int
+	started := time.Now()
+	// Deliberately well past jobStartTimeout. The daemon fails a job that has
+	// not started after that long, and startedAt is stamped before this
+	// deadline is computed, so a deadline of the same order (it was 15s
+	// against a 15s jobStartTimeout) lets the daemon's verdict always win and
+	// hides which of the two the test observed.
+	deadline := started.Add(2 * jobStartTimeout)
 	for {
 		res, err := b.GetProcessStatus(ctx, ws, info.ID, cursor)
 		if err != nil {
@@ -242,16 +272,21 @@ func TestBackgroundJobLifecycle(t *testing.T) {
 		collected.WriteString(res.Output)
 		cursor = res.Cursor
 		lastStatus = res.Status
+		exitCode = res.ExitCode
 		if cursor == "done" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("job did not finish; status=%s", res.Status)
+			t.Fatalf("job did not finish after %s; status=%s exit=%d; %s",
+				time.Since(started).Round(time.Millisecond), res.Status, res.ExitCode,
+				jobDirState(b, ws, info.ID))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if lastStatus != internal.ProcessSucceeded {
-		t.Fatalf("final status = %q, want succeeded", lastStatus)
+		t.Fatalf("final status = %q, want succeeded (after %s, exit %d); %s\ncollected output:\n%s",
+			lastStatus, time.Since(started).Round(time.Millisecond), exitCode,
+			jobDirState(b, ws, info.ID), collected.String())
 	}
 
 	got := collected.String()
@@ -325,6 +360,136 @@ func TestBackgroundJobCancelKeepsRecord(t *testing.T) {
 	}
 	if res.Status != internal.ProcessCancelled {
 		t.Fatalf("record lost after kill: status=%q", res.Status)
+	}
+}
+
+// waitForJobSupervisorExit is what makes the guarantee above hold, so pin its
+// semantics directly rather than relying on winning the race end to end: it must
+// not report the supervisor gone while the process is still running, and must
+// notice as soon as it has exited.
+//
+// The "shim" file is written here by hand with the pid of a process this test
+// owns, which is the same thing the supervisor does with its own pid.
+func TestWaitForJobSupervisorExit(t *testing.T) {
+	b, ws := newJobTestBackend(t)
+	ctx := context.Background()
+	wsState := b.workspaces["ws-test"]
+
+	// A stand-in supervisor: alive until this test kills it.
+	helper := exec.Command("sleep", "30")
+	if err := helper.Start(); err != nil {
+		t.Fatalf("start stand-in supervisor: %v", err)
+	}
+	defer func() {
+		helper.Process.Kill()
+		helper.Wait()
+	}()
+
+	jobDir := workspaceJobDir(ws.ID) + "/proc-standin"
+	realDir := wsState.handle.Transport.(*localTransport).rewrite(jobDir)
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir job dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "shim"), []byte(fmt.Sprintf("%d\n", helper.Process.Pid)), 0o644); err != nil {
+		t.Fatalf("write shim: %v", err)
+	}
+
+	state, err := b.jobSupervisorState(ctx, wsState, jobDir)
+	if err != nil {
+		t.Fatalf("jobSupervisorState: %v", err)
+	}
+	if state != "alive" {
+		t.Fatalf("state = %q, want alive", state)
+	}
+
+	if b.waitForJobSupervisorExit(ctx, wsState, jobDir, 200*time.Millisecond) {
+		t.Fatal("reported the supervisor gone while it was still running")
+	}
+
+	// Reap it before checking: a zombie still answers kill -0, so waiting is
+	// what distinguishes "exited" from "still running".
+	helper.Process.Kill()
+	helper.Wait()
+
+	if !b.waitForJobSupervisorExit(ctx, wsState, jobDir, 5*time.Second) {
+		t.Fatal("did not notice the supervisor had exited")
+	}
+
+	// A job whose supervisor never identified itself has nothing to wait for.
+	if err := os.Remove(filepath.Join(realDir, "shim")); err != nil {
+		t.Fatalf("remove shim: %v", err)
+	}
+	if !b.waitForJobSupervisorExit(ctx, wsState, jobDir, 200*time.Millisecond) {
+		t.Fatal("reported a supervisor still running when none had recorded itself")
+	}
+}
+
+// A cancel must not return while the job's supervisor is still writing into the
+// job directory.
+//
+// On the no-setsid path (OpenBSD and macOS have only the setsid(2) syscall, no
+// setsid(1) binary) the supervisor enables job control and records the *child's*
+// group in "pgid", so it is not in the group the kill signals. It lives on to
+// drain the stream readers, remove the fifos and write exit_code/status. A
+// KillProcess that returned first left those writes to race the caller's
+// cleanup -- t.TempDir's RemoveAll in a test, a workspace teardown's rm -rf in
+// production -- which is what made TestJobPerWorkspaceLimit fail on OpenBSD
+// with "unlinkat .../proc-<id>: directory not empty".
+//
+// The job below is built to make the supervisor really outlive the kill rather
+// than to win a narrow race: a descendant that ignores SIGTERM holds the job's
+// output fds, and when the job's process group was not recorded (pgid=<absent>,
+// which this backend produces often enough to have been seen in a plain run)
+// only the child pid is signalled. The descendant then keeps the supervisor's
+// stream readers from seeing EOF, so the supervisor lives until its two-second
+// watchdog. Without the wait this fails 3 runs in 3; with it, it passes 3 in 3.
+func TestKillProcessWaitsForSupervisorExit(t *testing.T) {
+	b, ws := newJobTestBackend(t)
+	ctx := context.Background()
+
+	// A descendant that ignores SIGTERM and holds the job's output fds. When
+	// the job's process group is not recorded (see the pgid note above) only
+	// the child pid is signalled, so this descendant survives and keeps the
+	// supervisor's stream readers from seeing EOF -- which is exactly what
+	// keeps the supervisor alive after the kill. It exits on its own after
+	// five seconds, so a run that does not wait cannot leak it.
+	info, err := b.StartProcess(ctx, ws, internal.StartProcessRequest{
+		Command: `sh -c 'trap "" TERM; sleep 5' & sleep 30`,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+
+	wsState := b.workspaces["ws-test"]
+	jobDir := workspaceJobDir(ws.ID) + "/" + info.ID
+
+	// Wait for the supervisor to identify itself, so what follows is a
+	// statement about a real process rather than a missing state file.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		state, err := b.jobSupervisorState(ctx, wsState, jobDir)
+		if err == nil && state == "alive" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("supervisor never started: state=%q err=%v", state, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if err := b.KillProcess(ctx, ws, info.ID); err != nil {
+		t.Fatalf("KillProcess: %v", err)
+	}
+
+	// Checked immediately, with no polling: KillProcess is the thing under
+	// test, and giving the supervisor more time here would hide exactly the
+	// window this is about.
+	state, err := b.jobSupervisorState(ctx, wsState, jobDir)
+	if err != nil {
+		t.Fatalf("jobSupervisorState after kill: %v", err)
+	}
+	if state == "alive" {
+		t.Fatal("supervisor still running after KillProcess returned; it is still writing into the job directory")
 	}
 }
 

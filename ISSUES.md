@@ -174,9 +174,37 @@ The daemon is behaving as designed. `GetProcessStatus` deliberately does not emi
 
 ---
 
-### `TestDestroyReportsConflictWhenProvisionWillNotStop` Is Flaky on OpenBSD
+### `TestDestroyReportsConflictWhenProvisionWillNotStop` Was Flaky on OpenBSD
 
-Pre-existing and still open. It fails about 2 runs in 3 on OpenBSD with `TempDir RemoveAll cleanup: unlinkat .../job-logs: directory not empty`, and it also fails on unmodified `HEAD`. A background goroutine is still writing job logs into the test's temp directory when the test returns, so `t.TempDir()`'s cleanup races it. Not addressed here: the fix is to make the test wait for that goroutine, which is a separate change from the cap work, and it is recorded so the OpenBSD run is not mistaken for a regression.
+It failed about 2 runs in 3 on OpenBSD with `TempDir RemoveAll cleanup: unlinkat .../job-logs: directory not empty`, and failed on unmodified `HEAD` too.
+
+The writer was the provision job's own goroutine. `startProvisionJob` finished a pipeline by recording the terminal status and *then* persisting the record:
+
+```go
+job.finish(...)            // terminal status now visible to a poll
+b.saveProvisionEntry(job)  // writes job-logs/<id>.tail
+```
+
+A poll that sees a terminal status returns immediately — that is the job API's contract, and `waitForJob` relies on it — so the test returned while the goroutine still had the store write ahead of it. `jobs.Store.writeTailLocked` does `MkdirAll(job-logs)`, writes `<id>.tail.tmp` and renames it, so it can recreate the directory `t.TempDir()`'s `RemoveAll` had just emptied. `unlinkat` on a directory that has become non-empty again is the error that was observed.
+
+The disk record lagged in production too, and that half matters more than the flake: a daemon restart inside the window recovers a **cancelled** provision as **failed**, because `RecoverJobs` marks any non-terminal provision job failed rather than probing it. The job API said cancelled; `jobs.json` still said running; the restart believed the file.
+
+**Fix:** the terminal status is now persisted before it is published. `finish` decides the state into a new `terminal` field without touching `status`, `saveProvisionEntry` writes that state through `effectiveStatusLocked`, and `publishTerminalStatus` flips `status` afterwards. All four terminal call sites and the panic handler go through the new `finishProvisionJob`, which performs exactly those three steps in that order. A poll can therefore no longer observe a finished job whose record is not yet written, and nothing touches the store after the status is published.
+
+Regression tests: `TestProvisionJobTerminalStatusIsPersistedBeforePublished` pins the ordering in three steps (it fails if `finish` publishes directly, which is what the old code did) and asserts that `finishProvisionJob` is those three steps. `TestDestroyReportsConflictWhenProvisionWillNotStop` now also asserts, at the point the poll reports the job finished, that the persisted record already carries that status — the exact moment the OpenBSD failure happened.
+
+
+---
+
+### A Cancel Returned While the Job's Supervisor Was Still Writing
+
+`TestJobPerWorkspaceLimit` failed on the OpenBSD runner with `TempDir RemoveAll cleanup: unlinkat .../proc-<id>: directory not empty`. The job it starts is `sleep 30`, killed by the test's deferred `KillProcess`, so the process still writing was not the job — it was the job's supervisor.
+
+The supervisor does not always die with the job it supervises. The launcher uses `setsid(1)` where it exists, which makes the supervisor its own session leader and therefore the leader of the group the kill signals. OpenBSD and macOS have only the `setsid(2)` syscall and no `setsid(1)` binary, so the launcher falls back to `nohup` and the supervisor enables job control instead, recording the *child's* process group in `pgid`. Signalling that group therefore leaves the supervisor alive in its own group, where it goes on to drain the stream readers, remove the fifos and write `exit_code`/`status` into the job directory. `KillProcess` returned as soon as its pid-wait loop broke, so those writes could land after the caller had already begun cleaning up: `t.TempDir()`'s `RemoveAll` in the test, `removeWorkspaceJobDir`'s `rm -rf` on a workspace destroy in production. Confirmed by hand on the no-setsid path — `shim=19693`, `pid=19703`, `pgid=19703` — the supervisor is not in the group that was killed.
+
+**Fix:** `cancelProcess` now waits, bounded by `jobSupervisorExitWait`, for the supervisor's recorded pid to disappear before it finalizes the record. A cancel that returns now means the job is stopped *and* its directory is quiescent, and the output tail captured immediately afterwards is the complete one rather than whatever had been flushed. The wait costs one extra probe in the common case, because the supervisor is usually already gone.
+
+**Reproduced on darwin.** It needs a job with a descendant that ignores SIGTERM and holds the job's output fds, plus a job whose process group was not recorded — `pgid=<absent>` is common enough in the test backend to have been observed in a plain run. Only the child pid is signalled then, so the descendant keeps the supervisor's stream readers from seeing EOF and the supervisor outlives the kill by its two-second watchdog. `TestKillProcessWaitsForSupervisorExit` uses exactly that command and fails 3 runs in 3 without the wait and passes 3 in 3 with it. `TestWaitForJobSupervisorExit` pins the wait's semantics directly against a stand-in process, so it fails if the wait ever reports a running supervisor as gone.
 
 ---
 

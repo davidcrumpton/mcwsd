@@ -43,6 +43,11 @@ type provisionJob struct {
 	log         []byte
 	maxLogBytes int64
 	finalized   bool
+	// terminal is the state the job will report once its record is persisted.
+	// It is set by finish and published into status by publishTerminalStatus;
+	// until then observers keep seeing the pre-terminal status. See
+	// finishProvisionJob for why the two are not the same instant.
+	terminal internal.ProcessStatus
 }
 
 // provisionRun is the cancellation handle for a provisioning pipeline that is
@@ -117,7 +122,9 @@ func (j *provisionJob) compactLogLocked() {
 	j.log = j.log[:n]
 }
 
-// finish records the job's terminal state exactly once.
+// finish records the job's terminal state exactly once. It does not publish it:
+// the status an observer polls stays pre-terminal until publishTerminalStatus
+// runs, which is what finishProvisionJob orders against the store write.
 func (j *provisionJob) finish(ws *internal.Workspace, err error, status internal.ProcessStatus) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -125,7 +132,7 @@ func (j *provisionJob) finish(ws *internal.Workspace, err error, status internal
 		return
 	}
 	j.finalized = true
-	j.status = status
+	j.terminal = status
 	j.endedAt = time.Now()
 	j.workspace = ws
 	if err != nil {
@@ -138,18 +145,39 @@ func (j *provisionJob) finish(ws *internal.Workspace, err error, status internal
 	}
 }
 
+// publishTerminalStatus makes the state finish recorded visible to observers.
+// It must only be called once the record has been persisted.
+func (j *provisionJob) publishTerminalStatus() {
+	j.mu.Lock()
+	if j.terminal != "" {
+		j.status = j.terminal
+	}
+	j.mu.Unlock()
+}
+
+// effectiveStatusLocked is the state the job is in for the purposes of its
+// persisted record: the terminal state as soon as it is decided, even though
+// observers still see the pre-terminal status. Caller must hold j.mu.
+func (j *provisionJob) effectiveStatusLocked() internal.ProcessStatus {
+	if j.terminal != "" {
+		return j.terminal
+	}
+	return j.status
+}
+
 // exitCodeLocked reports the job's exit code by status. Caller must hold j.mu.
 // A pipeline the daemon itself stopped reports the same conventional codes a
 // shell job does (124 timed out, 137 cancelled), so a client cannot tell the
 // two kinds of job apart by exit status alone.
 func (j *provisionJob) exitCodeLocked() int {
-	switch j.status {
+	status := j.effectiveStatusLocked()
+	switch status {
 	case internal.ProcessSucceeded:
 		return 0
 	case internal.ProcessTimedOut, internal.ProcessCancelled:
-		return exitCodeForTerminal(j.status)
+		return exitCodeForTerminal(status)
 	}
-	if isTerminalProcessStatus(j.status) {
+	if isTerminalProcessStatus(status) {
 		return 1
 	}
 	return 0
@@ -161,6 +189,29 @@ func (b *Backend) lookupProvisionJob(jobID string) (*provisionJob, bool) {
 	defer b.provMu.Unlock()
 	job, ok := b.provisionJobs[jobID]
 	return job, ok
+}
+
+// finishProvisionJob records the job's terminal state exactly once, persists it,
+// and only then publishes it to observers.
+//
+// The order is the point. A poll that sees a terminal status returns at once —
+// that is the job API's contract — so publishing before the store write leaves a
+// window in which the daemon reports the job finished while its record on disk
+// still says "running", and in which the record's tail file is created after the
+// caller already believes the job is done. Both halves are real:
+//
+//   - The disk record lags. A restart inside that window recovers a cancelled
+//     provision as failed, because RecoverJobs marks any non-terminal provision
+//     job failed rather than probing it.
+//   - The tail write lands late. jobs.Store.writeTailLocked creates job-logs/
+//     and writes a file there, so a caller that cleaned up as soon as the poll
+//     returned races it. That is what failed
+//     TestDestroyReportsConflictWhenProvisionWillNotStop on OpenBSD with
+//     "TempDir RemoveAll cleanup: unlinkat .../job-logs: directory not empty".
+func (b *Backend) finishProvisionJob(job *provisionJob, ws *internal.Workspace, err error, status internal.ProcessStatus) {
+	job.finish(ws, err, status)
+	b.saveProvisionEntry(job)
+	job.publishTerminalStatus()
 }
 
 // saveProvisionEntry persists a provision job to the host-side store.
@@ -175,10 +226,12 @@ func (b *Backend) saveProvisionEntry(job *provisionJob) {
 		WorkspaceID: job.workspaceID,
 		Command:     command,
 		SessionID:   b.sessionID,
-		Status:      job.status,
-		ExitCode:    job.exitCodeLocked(),
-		StartedAt:   job.startedAt,
-		EndedAt:     job.endedAt,
+		// effectiveStatusLocked, not status: the terminal state is persisted
+		// before it is published (see finishProvisionJob).
+		Status:    job.effectiveStatusLocked(),
+		ExitCode:  job.exitCodeLocked(),
+		StartedAt: job.startedAt,
+		EndedAt:   job.endedAt,
 		// The in-memory log is bounded by --job-log-max-bytes; the persisted
 		// tail is capped much lower, like every other retained job tail.
 		LogTail: truncateLogTail(string(job.log)),
@@ -312,8 +365,7 @@ func (b *Backend) startProvisionJob(ctx context.Context, spec internal.Workspace
 		defer func() {
 			if r := recover(); r != nil {
 				logger.Warn("provision_panicked", "workspace_id", job.workspaceID, "panic", r)
-				job.finish(nil, fmt.Errorf("provisioning panicked: %v", r), internal.ProcessFailed)
-				b.saveProvisionEntry(job)
+				b.finishProvisionJob(job, nil, fmt.Errorf("provisioning panicked: %v", r), internal.ProcessFailed)
 			}
 		}()
 		job.mu.Lock()
@@ -330,20 +382,19 @@ func (b *Backend) startProvisionJob(ctx context.Context, spec internal.Workspace
 		switch {
 		case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
 			logger.Warn("provision_timed_out", "workspace_id", job.workspaceID, "timeout", timeout)
-			job.finish(nil, fmt.Errorf("provisioning timed out after %s", timeout), internal.ProcessTimedOut)
+			b.finishProvisionJob(job, nil, fmt.Errorf("provisioning timed out after %s", timeout), internal.ProcessTimedOut)
 		case errors.Is(jobCtx.Err(), context.Canceled):
 			// Cancelled, not failed: a destroy (or a shutdown) asked for this,
 			// and a client must be able to tell the two apart. The exit code
 			// reported for it is the conventional 137 (see exitCodeLocked).
 			logger.Warn("provision_cancelled", "workspace_id", job.workspaceID)
-			job.finish(nil, fmt.Errorf("provisioning cancelled: %w", jobCtx.Err()), internal.ProcessCancelled)
+			b.finishProvisionJob(job, nil, fmt.Errorf("provisioning cancelled: %w", jobCtx.Err()), internal.ProcessCancelled)
 		case err != nil:
 			logger.Warn("provision_failed", "workspace_id", job.workspaceID, "error", err)
-			job.finish(nil, err, internal.ProcessFailed)
+			b.finishProvisionJob(job, nil, err, internal.ProcessFailed)
 		default:
-			job.finish(ws, nil, internal.ProcessSucceeded)
+			b.finishProvisionJob(job, ws, nil, internal.ProcessSucceeded)
 		}
-		b.saveProvisionEntry(job)
 	}()
 
 	return job, nil

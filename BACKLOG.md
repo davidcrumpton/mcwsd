@@ -6,34 +6,6 @@ review is [FINDINGS.md](FINDINGS.md), and all six of its findings are closed.
 
 Status: `[ ]` open · `[~]` in progress.
 
-## Dependencies
-
-- [ ] **Bump `golang.org/x/text` to v0.39.0 (GO-2026-5970).** The advisory is
-  an infinite loop on invalid input. It is reachable in our binary, not merely
-  present: `govulncheck` traces it to
-  [`internal/script/provisioner.go:202`](internal/script/provisioner.go#L202),
-  where `CleanupOrphans` exports a value the plugin returned —
-  `val.Export()` — and goja normalises the string through `norm.Form.Append`.
-  A plugin that hands back a string this bug cannot parse spins that goroutine
-  forever; the call has no timeout of its own, so the orphan sweep never
-  returns.
-
-  The fix is one indirect dependency: `go get golang.org/x/text@v0.39.0`
-  ([go.mod:20](go.mod#L20)), the first release that carries the fix. Newer
-  versions exist (v0.44.0 is current) but the smallest bump that clears the
-  advisory is the smallest change to have to reason about; taking the newest
-  is a separate decision and belongs in its own commit if it is wanted at all.
-
-  Acceptance is the scanner's own output, not a local build: `govulncheck
-  ./...` must exit 0. It exits 3 today with the trace above.
-
-  Follow-up, same commit: [`.gitlab-ci.yml:124`](.gitlab-ci.yml#L124) is
-  `allow_failure: true` so a fresh CVE cannot block an unrelated fix, with the
-  comment saying to tighten it "once the x/text bump below lands". There is
-  nothing below — the bump is this entry. Make the job blocking and correct
-  that comment in the same change that bumps the module, so the pipeline starts
-  enforcing what it currently only advises.
-
 ## Tests that time themselves
 
 Closed by measurement rather than by a code change, recorded because the
@@ -59,32 +31,59 @@ test is near it.
 Surfaced on 2026-12-06 by retrying `bsd-test` for an unrelated MR, so the
 sample is small and the evidence below is what was actually observed.
 
-One is already recorded: `TestDestroyReportsConflictWhenProvisionWillNotStop`
-at [ISSUES.md:177](ISSUES.md#L177) — a `t.TempDir()` cleanup race where a
-background goroutine is still writing job logs when the test returns,
-"fails about 2 runs in 3 on OpenBSD", and "also fails on unmodified `HEAD`".
+Both teardown failures are now closed, and both were the same mistake in
+different places: something was still writing into the test's temp directory
+when the test returned.
 
-Two more are **not** documented anywhere, and are the same class or worse:
-
-- [ ] **`TestJobPerWorkspaceLimit`** ([`process_test.go:760`](internal/backend/process_test.go#L760))
-  fails identically: `TempDir RemoveAll cleanup: unlinkat .../proc-<id>:
+- `TestDestroyReportsConflictWhenProvisionWillNotStop`
+  ([ISSUES.md](ISSUES.md#testdestroyreportsconflictwhenprovisionwillnotstop-was-flaky-on-openbsd))
+  — the provision job's goroutine published its terminal status before
+  persisting the record, so a poll returned while the store write (which
+  recreates `job-logs/`) was still ahead of it. The status is now persisted
+  first. That also fixed a real defect: a restart inside that window recovered
+  a cancelled provision as failed.
+- `TestJobPerWorkspaceLimit` ([`process_test.go:760`](internal/backend/process_test.go#L760))
+  failed identically: `TempDir RemoveAll cleanup: unlinkat .../proc-<id>:
   directory not empty`. It starts `sleep 30` jobs, so a process is still
-  alive inside the temp dir at cleanup.
+  alive inside the temp dir at cleanup. **Closed:** the process was the job's
+  supervisor, which on the no-setsid path is not in the group the kill signals
+  and outlived it to write `exit_code`/`status` into the job directory.
+  `KillProcess` now waits for it to exit before returning, so a cancel means
+  the directory is quiescent. Recorded in
+  [ISSUES.md](ISSUES.md#a-cancel-returned-while-the-jobs-supervisor-was-still-writing).
+
+The remaining item is a different failure and the only one left open:
+
 - [ ] **`TestBackgroundJobLifecycle`** ([`process_test.go:215`](internal/backend/process_test.go#L215))
-  is a *different* failure and the one to look at first, because it is an
-  assertion, not teardown: `process_test.go:254: final status = "failed", want
-  succeeded`, for a command that ends in `printf 'bye\n'` and exits 0. Either
-  the daemon recorded a non-zero exit for a job that succeeded, or the job hit
-  an internal timeout under load. That distinction is not yet known.
+  is an *assertion*, not teardown: `final status = "failed", want succeeded`,
+  for a command that ends in `printf 'bye\n'` and exits 0.
+
+  Still open, but no longer blind. The test's deadline was `15s` against a
+  `15s` `jobStartTimeout`, and `startedAt` is stamped before the deadline is
+  computed, so the daemon's verdict always won and the test could never print
+  its own "job did not finish". It now waits `2 * jobStartTimeout` and, on
+  failure, reports the elapsed time, the recorded exit code and the job's raw
+  state files (`launched`, `shim`, `pid`, `pgid`, `exit_code`, `status`).
+
+  That is what settles the open question, and the next OpenBSD failure answers
+  it without further guessing: `exit_code` present with a non-zero value means
+  the shell itself exited non-zero (141 for SIGPIPE, say), while `exit_code`
+  absent alongside a recorded exit code of `1` means the daemon forced the
+  failure — `gone`, or still `starting` past `jobStartTimeout`. Nothing has
+  been changed to fix it yet, deliberately: the mechanism is not known, and a
+  change that made either path less likely would only hide it.
 
 Three runs produced three different failing tests (run 1: the documented one
 plus `TestJobPerWorkspaceLimit`; the retry: `TestBackgroundJobLifecycle`), and
-all three pass 3x locally on darwin. So this is load/timing on a 2-CPU shell
-executor, not a logic bug that reproduces anywhere else.
+all three passed 3x locally on darwin at the time. `TestJobPerWorkspaceLimit`
+has since been made to fail 3 runs in 3 on darwin by giving its job a
+SIGTERM-ignoring descendant (see above), so the teardown class is no longer
+darwin-invisible; the remaining one is still load/timing on a 2-CPU shell
+executor and reproduces nowhere else yet.
 
 It matters more now than it did: `bsd-test` has no `allow_failure`, and
-`only_allow_merge_if_pipeline_succeeds` is now `true` on the project. A job
-that fails two runs in three therefore blocks roughly that share of merge
-requests. Fixing the tests (make each wait for its goroutines before
-returning) is the honest fix; `allow_failure: true` would switch off OpenBSD
-coverage entirely, which is a target platform, so it is not a substitute.
+`only_allow_merge_if_pipeline_succeeds` is now `true` on the project, so a
+failing test blocks roughly that share of merge requests. Fixing the tests is
+the honest fix and is what was done for the two above; `allow_failure: true`
+would switch off OpenBSD coverage entirely, which is a target platform, so it
+is not a substitute.
