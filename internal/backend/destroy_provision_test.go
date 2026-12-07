@@ -271,6 +271,17 @@ func TestDestroyReportsConflictWhenProvisionWillNotStop(t *testing.T) {
 	if destroyed := stub.destroyedIDs(); len(destroyed) != 1 {
 		t.Fatalf("runtime destroys after release = %v, want exactly one", destroyed)
 	}
+
+	// The record must already be on disk by the time a poll reports the job
+	// finished. Publishing the terminal status first would leave the tail write
+	// to land after this point — after the caller has begun cleaning up, which
+	// is exactly what raced t.TempDir()'s RemoveAll on OpenBSD and produced
+	// "unlinkat .../job-logs: directory not empty".
+	if e, ok := b.jobStore.Get(res.JobID); !ok || e.Status != final.Status {
+		t.Fatalf("persisted record = %+v (found=%v), want status %q: "+
+			"the terminal status was published before the record was written",
+			e, ok, final.Status)
+	}
 }
 
 // TestDestroyStopsBlockingProvision covers the same contract for a blocking

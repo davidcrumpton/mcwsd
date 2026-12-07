@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -184,6 +185,83 @@ func TestProvisionJobPersisted(t *testing.T) {
 	}
 	if e.WorkspaceID != res.WorkspaceID {
 		t.Fatalf("job workspace = %q, want %q", e.WorkspaceID, res.WorkspaceID)
+	}
+}
+
+// A provision job's terminal status must not be published to observers until its
+// record has been persisted.
+//
+// Both orders look the same from outside, which is why this needs pinning. A poll
+// that sees a terminal status returns at once, so publishing first leaves a
+// window where the job API says "cancelled" while jobs.json still says "running"
+// — and where the record's tail file is created afterwards, inside a job-logs/
+// directory the caller has already started removing. That window is what failed
+// TestDestroyReportsConflictWhenProvisionWillNotStop on OpenBSD.
+//
+// Tested in three steps rather than end to end because the window is
+// microseconds wide on a fast machine: repetition cannot be relied on to open it,
+// but the ordering itself is deterministic and is what actually has to hold.
+func TestProvisionJobTerminalStatusIsPersistedBeforePublished(t *testing.T) {
+	b := newProvisionTestBackend(t)
+	store, err := jobs.NewStore(filepath.Join(t.TempDir(), "jobs.json"))
+	if err != nil {
+		t.Fatalf("jobs store: %v", err)
+	}
+	b.jobStore = store
+
+	job := &provisionJob{
+		id:          "prov-order",
+		workspaceID: "ws-order",
+		status:      internal.ProcessRunning,
+		startedAt:   time.Now(),
+		maxLogBytes: 1024,
+	}
+
+	// Step 1: finish decides the terminal state but must not publish it.
+	job.finish(nil, errors.New("pipeline exploded"), internal.ProcessFailed)
+	if got := b.provisionJobStatus(job, ""); isTerminalProcessStatus(got.Status) {
+		t.Fatalf("status %q published before the record was persisted", got.Status)
+	}
+
+	// Step 2: the record being written already carries the terminal state, so a
+	// restart in this window does not recover the job as still running.
+	b.saveProvisionEntry(job)
+	e, ok := store.Get(job.id)
+	if !ok {
+		t.Fatalf("job %s was not persisted", job.id)
+	}
+	if e.Status != internal.ProcessFailed {
+		t.Fatalf("persisted status = %q, want %q", e.Status, internal.ProcessFailed)
+	}
+	if e.ExitCode != 1 {
+		t.Fatalf("persisted exit code = %d, want 1", e.ExitCode)
+	}
+
+	// Step 3: only now does an observer see it finished, with the matching code.
+	job.publishTerminalStatus()
+	got := b.provisionJobStatus(job, "")
+	if got.Status != internal.ProcessFailed {
+		t.Fatalf("status after publish = %q, want %q", got.Status, internal.ProcessFailed)
+	}
+	if got.ExitCode != 1 {
+		t.Fatalf("exit code after publish = %d, want 1", got.ExitCode)
+	}
+
+	// finishProvisionJob is the only path the daemon takes, so it must be the
+	// three steps above in that order — this is what stops them drifting apart.
+	direct := &provisionJob{
+		id:          "prov-direct",
+		workspaceID: "ws-direct",
+		status:      internal.ProcessRunning,
+		startedAt:   time.Now(),
+		maxLogBytes: 1024,
+	}
+	b.finishProvisionJob(direct, nil, errors.New("boom"), internal.ProcessFailed)
+	if got := b.provisionJobStatus(direct, ""); got.Status != internal.ProcessFailed {
+		t.Fatalf("status after finishProvisionJob = %q, want %q", got.Status, internal.ProcessFailed)
+	}
+	if e, ok := store.Get(direct.id); !ok || e.Status != internal.ProcessFailed {
+		t.Fatalf("finishProvisionJob did not persist the terminal record: %+v (found=%v)", e, ok)
 	}
 }
 

@@ -31,13 +31,17 @@ test is near it.
 Surfaced on 2026-12-06 by retrying `bsd-test` for an unrelated MR, so the
 sample is small and the evidence below is what was actually observed.
 
-One is already recorded: `TestDestroyReportsConflictWhenProvisionWillNotStop`
-at [ISSUES.md:177](ISSUES.md#L177) — a `t.TempDir()` cleanup race where a
-background goroutine is still writing job logs when the test returns,
-"fails about 2 runs in 3 on OpenBSD", and "also fails on unmodified `HEAD`".
+Both teardown failures are now closed, and both were the same mistake in
+different places: something was still writing into the test's temp directory
+when the test returned.
 
-Two more were in that category:
-
+- `TestDestroyReportsConflictWhenProvisionWillNotStop`
+  ([ISSUES.md](ISSUES.md#testdestroyreportsconflictwhenprovisionwillnotstop-was-flaky-on-openbsd))
+  — the provision job's goroutine published its terminal status before
+  persisting the record, so a poll returned while the store write (which
+  recreates `job-logs/`) was still ahead of it. The status is now persisted
+  first. That also fixed a real defect: a restart inside that window recovered
+  a cancelled provision as failed.
 - `TestJobPerWorkspaceLimit` ([`process_test.go:760`](internal/backend/process_test.go#L760))
   failed identically: `TempDir RemoveAll cleanup: unlinkat .../proc-<id>:
   directory not empty`. It starts `sleep 30` jobs, so a process is still
@@ -47,10 +51,12 @@ Two more were in that category:
   `KillProcess` now waits for it to exit before returning, so a cancel means
   the directory is quiescent. Recorded in
   [ISSUES.md](ISSUES.md#a-cancel-returned-while-the-jobs-supervisor-was-still-writing).
+
+The remaining item is a different failure and the only one left open:
+
 - [ ] **`TestBackgroundJobLifecycle`** ([`process_test.go:215`](internal/backend/process_test.go#L215))
-  is a *different* failure and the remaining one, because it is an assertion,
-  not teardown: `final status = "failed", want succeeded`, for a command that
-  ends in `printf 'bye\n'` and exits 0.
+  is an *assertion*, not teardown: `final status = "failed", want succeeded`,
+  for a command that ends in `printf 'bye\n'` and exits 0.
 
   Still open, but no longer blind. The test's deadline was `15s` against a
   `15s` `jobStartTimeout`, and `startedAt` is stamped before the deadline is
@@ -76,8 +82,8 @@ darwin-invisible; the remaining one is still load/timing on a 2-CPU shell
 executor and reproduces nowhere else yet.
 
 It matters more now than it did: `bsd-test` has no `allow_failure`, and
-`only_allow_merge_if_pipeline_succeeds` is now `true` on the project. A job
-that fails two runs in three therefore blocks roughly that share of merge
-requests. Fixing the tests (make each wait for its goroutines before
-returning) is the honest fix; `allow_failure: true` would switch off OpenBSD
-coverage entirely, which is a target platform, so it is not a substitute.
+`only_allow_merge_if_pipeline_succeeds` is now `true` on the project, so a
+failing test blocks roughly that share of merge requests. Fixing the tests is
+the honest fix and is what was done for the two above; `allow_failure: true`
+would switch off OpenBSD coverage entirely, which is a target platform, so it
+is not a substitute.
