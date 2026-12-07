@@ -407,34 +407,69 @@ class InfraError(Exception):
 # ---------------------------------------------------------------------------
 
 
+def ctl_path(lport):
+    """Control socket for the forward on `lport`. One forward, one socket."""
+    return f"/tmp/mcwsd-ctl-{lport}"
+
+
+def reclaim_forward(jump, lport):
+    """Close a forward we own on `lport`, if one is still there.
+
+    Used both to make room for a new forward and to leave one behind on
+    --keep. ``-O exit`` talks to the master through its own socket, so it
+    cannot reach a process that is not ours. A missing socket is the normal
+    case and is not an error.
+    """
+    sh(["ssh", "-S", ctl_path(lport), "-O", "exit", jump], timeout=10)
+    try:
+        os.unlink(ctl_path(lport))
+    except OSError:
+        pass
+
+
 class Tunnel:
     """An `ssh -L` forward through the jump host, torn down on exit.
 
     The far end is whatever the *jump host* can reach: ``127.0.0.1:<dport>`` for
     a home daemon, ``<vm>:<dport>`` for a fixed VM.
+
+    The forward is held by an ssh master with its own control socket, so it is
+    closed by naming *that socket* -- ``ssh -S <socket> -O exit`` -- and never
+    by matching a pattern against every process on the box. ``pkill -f <spec>``
+    is the wrong tool here twice over: the spec also appears in the command line
+    of whatever shell typed it, so it kills the caller, and it cannot tell this
+    forward from an identical one someone else opened.
     """
 
-    def __init__(self, jump, lport, remote_host, dport):
+    def __init__(self, jump, lport, remote_host, dport, *, keep=False):
         self.jump = jump
         self.lport = lport
         self.remote_host = remote_host
         self.dport = dport
+        self.keep = keep
         self._opened = False
 
     @property
     def url(self):
         return f"http://127.0.0.1:{self.lport}"
 
+    @property
+    def ctl(self):
+        """Our control socket. Short: a unix socket path is capped near 104 bytes."""
+        return ctl_path(self.lport)
+
     def open(self):
-        # Kill any stale forward on this exact spec first, so a crashed prior
-        # run cannot shadow the new one.
-        sh(["pkill", "-f", self._pattern()], timeout=10)
+        # Reclaim our own socket from a crashed or --keep'd prior run, so the
+        # forward we are about to make cannot collide with a dead one.
+        reclaim_forward(self.jump, self.lport)
         rc, out = sh(
             [
                 "ssh", "-f", "-N",
                 "-o", "BatchMode=yes",
                 "-o", "ExitOnForwardFailure=yes",
                 "-o", "ConnectTimeout=10",
+                "-o", "ControlMaster=yes",
+                "-o", f"ControlPath={self.ctl}",
                 "-L", f"127.0.0.1:{self.lport}:{self.remote_host}:{self.dport}",
                 self.jump,
             ],
@@ -445,18 +480,19 @@ class Tunnel:
         self._opened = True
         return self
 
-    def _pattern(self):
-        return f"L 127.0.0.1:{self.lport}:{self.remote_host}:{self.dport}"
-
     def close(self):
         if self._opened:
-            sh(["pkill", "-f", self._pattern()], timeout=10)
+            reclaim_forward(self.jump, self.lport)
             self._opened = False
 
     def __enter__(self):
         return self.open()
 
     def __exit__(self, *exc):
+        if self.keep:
+            print(f"  (kept tunnel {self.url} -> {self.remote_host}:{self.dport})", flush=True)
+            print(f"  (close it with: ssh -S {self.ctl} -O exit {self.jump})", flush=True)
+            return False
         self.close()
         return False
 
@@ -494,19 +530,24 @@ def wait_ready(url, token, *, timeout=40):
 class HomeDaemon:
     """A daemon launched out of the repo on the jump host, reached by tunnel."""
 
-    def __init__(self, spec, jump, remote_repo, token):
+    def __init__(self, spec, jump, remote_repo, token, *, keep=False):
         self.spec = spec
         self.jump = jump
         self.remote_repo = remote_repo
         self.token = token
         self.name = spec["name"]
+        self.keep = keep
         # Target names carry a forge/host slash (e.g. "forgejo/docker-vm"); a raw
         # slash would turn the pid/log path into a nonexistent subdirectory.
         safe = self.name.replace("/", "-")
         self.pidfile = f"/tmp/mcwsd-{safe}.pid"
         self.logfile = f"/tmp/mcwsd-{safe}.log"
+        # A forward kept by an earlier --keep run still holds the port, and
+        # free_local_port would quietly hand us an ephemeral one instead. Drop
+        # ours first so the port we pick is the port in the table.
+        reclaim_forward(jump, spec["lport"])
         self.lport = free_local_port(spec["lport"])
-        self.tunnel = Tunnel(jump, self.lport, "127.0.0.1", spec["dport"])
+        self.tunnel = Tunnel(jump, self.lport, "127.0.0.1", spec["dport"], keep=keep)
 
     def start(self):
         # Idempotent: stop a stale instance from a previous run first.
@@ -529,14 +570,32 @@ class HomeDaemon:
         if rc != 0:
             raise InfraError(f"could not launch {self.name} on {self.jump}: {out.strip()}")
 
-    def stop(self):
-        ssh(
-            self.jump,
-            f"p=$(cat {self.pidfile} 2>/dev/null); "
-            f"[ -n \"$p\" ] && kill $p 2>/dev/null; sleep 1; "
-            f"[ -n \"$p\" ] && kill -9 $p 2>/dev/null; rm -f {self.pidfile}",
-            timeout=20,
+    def stop_command(self):
+        """Shell that stops this daemon -- but only if the pid is still its own.
+
+        The pidfile can outlive the process it named, and the kernel recycles
+        pids, so a bare ``kill $(cat pidfile)`` can land on an unrelated
+        process. This checks the pid's command line for both the plugin and the
+        port it was launched with before signalling anything.
+
+        One definition, used by stop() *and* by the line printed for --keep, so
+        what an operator pastes is exactly what the harness would have run.
+        If the check cannot be made (no ps, no args) nothing is killed: the
+        failure direction is a daemon left running, not a stray kill.
+        """
+        return (
+            f'p=$(cat {self.pidfile} 2>/dev/null); '
+            f'if [ -n "$p" ]; then '
+            f'args=$(ps -p "$p" -o args= 2>/dev/null); '
+            f'if echo "$args" | grep -qF -- "mcwsd daemon --plugin {self.spec["plugin"]}" '
+            f'&& echo "$args" | grep -qF -- "--port {self.spec["dport"]}"; then '
+            f'kill $p 2>/dev/null; sleep 1; kill -9 $p 2>/dev/null; '
+            f'else echo "pid $p is no longer {self.name}; not killing it"; fi; '
+            f'fi; rm -f {self.pidfile}'
         )
+
+    def stop(self):
+        ssh(self.jump, self.stop_command(), timeout=20)
 
     def log_tail(self, lines=25):
         _, out = ssh(self.jump, f"tail -n {lines} {self.logfile} 2>/dev/null")
@@ -548,6 +607,11 @@ class HomeDaemon:
         return self
 
     def __exit__(self, *exc):
+        if self.keep:
+            print(f"  (kept {self.name} on {self.jump}:{self.spec['dport']} -> {self.tunnel.url})", flush=True)
+            print(f"  (stop it with: ssh {self.jump} '{self.stop_command()}')", flush=True)
+            print(f"  (close the tunnel with: ssh -S {self.tunnel.ctl} -O exit {self.jump})", flush=True)
+            return False
         self.tunnel.close()
         self.stop()
         return False
@@ -700,7 +764,7 @@ def run_home(report, args, python):
 
     for spec in HOME_DAEMONS:
         token = "wsd-" + secrets.token_hex(16)
-        daemon = HomeDaemon(spec, args.jump, args.remote_repo, token)
+        daemon = HomeDaemon(spec, args.jump, args.remote_repo, token, keep=args.keep)
         try:
             with daemon:
                 ok, msg = wait_ready(daemon.tunnel.url, token)
@@ -716,20 +780,20 @@ def run_home(report, args, python):
                 for repo in repos:
                     stage_full_test(report, "home", daemon.name, python,
                                     daemon.tunnel.url, token, repo=repo,
-                                    log_dir=args.log_dir)
+                                    keep=args.keep, log_dir=args.log_dir)
                     if args.deep:
                         stage_live_suite(report, "home", daemon.name, python,
                                          daemon.tunnel.url, token, repo=repo,
                                          log_dir=args.log_dir)
         except InfraError as exc:
             # __enter__ may have raised after start() but before the tunnel came
-            # up, in which case __exit__ never ran; make sure nothing is left.
-            daemon.stop()
-            daemon.tunnel.close()
+            # up, in which case __exit__ never ran; make sure nothing is left --
+            # unless --keep asked for exactly that, in which case the daemon is
+            # the only thing worth looking at.
+            if not args.keep:
+                daemon.stop()
+                daemon.tunnel.close()
             report.add("home", daemon.name, "infra", FAIL, str(exc))
-        finally:
-            if args.keep:
-                print(f"  (kept {daemon.name} on {args.jump}:{spec['dport']} -> {daemon.tunnel.url})")
 
 
 def read_vm_token(jump, host, esc, token_cmd, *, timeout=30):
@@ -765,8 +829,10 @@ def run_fixed(report, args, python):
             report.add("fixed", name, "admin token", SKIP, reason)
             continue
 
-        lport = free_local_port(19000 + dport % 1000)
-        tunnel = Tunnel(args.jump, lport, host, dport)
+        preferred = 19000 + dport % 1000
+        reclaim_forward(args.jump, preferred)
+        lport = free_local_port(preferred)
+        tunnel = Tunnel(args.jump, lport, host, dport, keep=args.keep)
         try:
             with tunnel:
                 ok, msg = wait_ready(tunnel.url, token, timeout=20)
@@ -775,7 +841,7 @@ def run_fixed(report, args, python):
                     continue
                 report.add("fixed", name, "daemon ready", PASS, msg)
                 stage_full_test(report, "fixed", name, python, tunnel.url, token,
-                                log_dir=args.log_dir)
+                                keep=args.keep, log_dir=args.log_dir)
         except InfraError as exc:
             report.add("fixed", name, "infra", SKIP, str(exc))
 
@@ -828,14 +894,18 @@ try:
 except Exception as exc:
     print("COMMIT_RESULT FAIL exception: " + str(exc)[:300])
 finally:
-    try:
-        t.destroy_workspace(ws)
-    except Exception:
-        pass
+    if os.environ.get("COMMIT_KEEP"):
+        print("kept workspace: " + ws)
+    else:
+        try:
+            t.destroy_workspace(ws)
+        except Exception:
+            pass
 '''
 
 
-def stage_commit_pr(report, tier, target, python, base_url, token, repo, *, ref=DEFAULT_REF):
+def stage_commit_pr(report, tier, target, python, base_url, token, repo, *, ref=DEFAULT_REF,
+                    keep=False):
     label = "commit-and-pr"
     t0 = time.time()
     tmp = Path(tempfile.mkdtemp(prefix="wsd-commit-"))
@@ -846,6 +916,8 @@ def stage_commit_pr(report, tier, target, python, base_url, token, repo, *, ref=
         env["MCWSD_TOOLS_DIR"] = str(CLI_SCRIPT.parent)
         env["COMMIT_REPO"] = repo
         env["COMMIT_REF"] = ref
+        if keep:
+            env["COMMIT_KEEP"] = "1"
         rc, out = sh([python, str(driver)], env=env, cwd=str(REPO_ROOT), timeout=1800)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1041,14 +1113,16 @@ def run_commit_vm(report, args, python, t):
     if not token:
         report.add("commit", t["name"], "admin token", SKIP, "could not read the admin token")
         return
-    lport = free_local_port(19000 + dport % 1000)
-    with Tunnel(args.jump, lport, host, dport) as tunnel:
+    preferred = 19000 + dport % 1000
+    reclaim_forward(args.jump, preferred)
+    lport = free_local_port(preferred)
+    with Tunnel(args.jump, lport, host, dport, keep=args.keep) as tunnel:
         ok, msg = wait_ready(tunnel.url, token, timeout=20)
         if not ok:
             report.add("commit", t["name"], "daemon ready", SKIP, msg)
             return
         stage_commit_pr(report, "commit", t["name"], python, tunnel.url, token,
-                        t["repo"], ref=args.ref)
+                        t["repo"], ref=args.ref, keep=args.keep)
 
 
 def run_commit_home(report, args, python, t):
@@ -1057,7 +1131,7 @@ def run_commit_home(report, args, python, t):
     spec["extra_args"] = t["extra_args"]
     spec["env_file"] = FORGE_ENV_FILE
     token = "wsd-" + secrets.token_hex(16)
-    daemon = HomeDaemon(spec, args.jump, args.remote_repo, token)
+    daemon = HomeDaemon(spec, args.jump, args.remote_repo, token, keep=args.keep)
     try:
         with daemon:
             ok, msg = wait_ready(daemon.tunnel.url, token, timeout=40)
@@ -1068,10 +1142,11 @@ def run_commit_home(report, args, python, t):
                 return
             report.add("commit", t["name"], "daemon ready", PASS, msg)
             stage_commit_pr(report, "commit", t["name"], python, daemon.tunnel.url, token,
-                            t["repo"], ref=args.ref)
+                            t["repo"], ref=args.ref, keep=args.keep)
     except InfraError as exc:
-        daemon.stop()
-        daemon.tunnel.close()
+        if not args.keep:
+            daemon.stop()
+            daemon.tunnel.close()
         report.add("commit", t["name"], "infra", SKIP, str(exc))
 
 
@@ -1178,7 +1253,9 @@ examples:
     parser.add_argument("--ref", default=DEFAULT_REF, help=f"Repo ref (default: {DEFAULT_REF})")
     parser.add_argument("--no-forge", action="store_true", help="Only run blank-workspace combos")
     parser.add_argument("--deep", action="store_true", help="Also run tests.test_live per daemon")
-    parser.add_argument("--keep", action="store_true", help="Leave daemons/tunnels running (debug)")
+    parser.add_argument("--keep", action="store_true",
+                        help="Leave daemons, tunnels and client workspaces running (debug); "
+                             "the next run reclaims the ports")
     parser.add_argument("--jump", default=DEFAULT_JUMP, help=f"SSH jump host (default: {DEFAULT_JUMP})")
     parser.add_argument("--remote-repo", default=DEFAULT_REMOTE_REPO,
                         help=f"Repo dir on the jump host (default: {DEFAULT_REMOTE_REPO})")
