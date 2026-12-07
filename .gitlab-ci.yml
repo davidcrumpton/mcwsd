@@ -114,14 +114,21 @@ govulncheck:
     - go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
     - govulncheck ./...
   # GitLab Free has no dependency scanning (that is Ultimate), so this stands
-  # in for it. Advisory, not blocking: a fresh CVE in the standard library
-  # must not stop an unrelated security fix from shipping. Tighten to blocking
-  # once the x/text bump below lands and the tree is known clean.
+  # in for it, and it blocks. It is the only thing that can tell a reachable
+  # advisory from one that is merely present in the module graph -- GO-2026-5970
+  # was the former, reachable through goja's string normalisation in
+  # internal/script, and nothing else in the pipeline would have said so.
   #
-  # As written this already earned its keep: it reports GO-2026-5970
-  # (golang.org/x/text infinite loop, reachable from internal/script via goja),
-  # fixed by bumping x/text v0.37.0 -> v0.39.0.
-  allow_failure: true
+  # It already earned its keep: it reported GO-2026-5970 (golang.org/x/text
+  # infinite loop, reachable from internal/script via goja), which the x/text
+  # v0.37.0 -> v0.39.0 bump in go.mod fixed. The tree is clean as of that bump,
+  # so this now enforces rather than advises.
+  #
+  # When a new advisory lands, it is a real finding: bump the dependency in the
+  # change that needs to ship, as that commit did. `allow_failure: true` here
+  # would switch the check off for every advisory, not just the inconvenient
+  # one, so it is not the escape hatch -- if a bump genuinely has to wait,
+  # record why in BACKLOG.md and restore this line with the reason.
 
 python:
   stage: verify

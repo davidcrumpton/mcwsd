@@ -6,34 +6,6 @@ review is [FINDINGS.md](FINDINGS.md), and all six of its findings are closed.
 
 Status: `[ ]` open · `[~]` in progress.
 
-## Dependencies
-
-- [ ] **Bump `golang.org/x/text` to v0.39.0 (GO-2026-5970).** The advisory is
-  an infinite loop on invalid input. It is reachable in our binary, not merely
-  present: `govulncheck` traces it to
-  [`internal/script/provisioner.go:202`](internal/script/provisioner.go#L202),
-  where `CleanupOrphans` exports a value the plugin returned —
-  `val.Export()` — and goja normalises the string through `norm.Form.Append`.
-  A plugin that hands back a string this bug cannot parse spins that goroutine
-  forever; the call has no timeout of its own, so the orphan sweep never
-  returns.
-
-  The fix is one indirect dependency: `go get golang.org/x/text@v0.39.0`
-  ([go.mod:20](go.mod#L20)), the first release that carries the fix. Newer
-  versions exist (v0.44.0 is current) but the smallest bump that clears the
-  advisory is the smallest change to have to reason about; taking the newest
-  is a separate decision and belongs in its own commit if it is wanted at all.
-
-  Acceptance is the scanner's own output, not a local build: `govulncheck
-  ./...` must exit 0. It exits 3 today with the trace above.
-
-  Follow-up, same commit: [`.gitlab-ci.yml:124`](.gitlab-ci.yml#L124) is
-  `allow_failure: true` so a fresh CVE cannot block an unrelated fix, with the
-  comment saying to tighten it "once the x/text bump below lands". There is
-  nothing below — the bump is this entry. Make the job blocking and correct
-  that comment in the same change that bumps the module, so the pipeline starts
-  enforcing what it currently only advises.
-
 ## Tests that time themselves
 
 Closed by measurement rather than by a code change, recorded because the
